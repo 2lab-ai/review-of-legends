@@ -499,19 +499,25 @@ approves nothing until the key is set on the host. It exists because the review 
 `COMMENT` review cannot satisfy a ruleset's required approving review; the approver's can, when
 the account has write access.
 
-A review **passes** when all of these hold, the same bar as the App's own `APPROVE`:
+A review **passes** when all of these hold:
 
 - every agent selected for the repository returned a result (no quorum shortfall);
 - no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks;
 - no required agent failed its verdict;
-- the review is not partial: every file in the review scope was read in full (a file cut by
-  `max_diff_chars` or sent without a patch blocks; files left out by the scope do not).
+- **every changed file of the pull request was reviewed**: the agents read each one in full. Any
+  file on the review's "not read in full" list blocks approval, whatever the reason: cut because
+  the PR is larger than `max_diff_chars`, cut by GitHub, sent without a patch, binary, or left out
+  by the review scope (generated, documentation, vendored, `review_scope.exclude`, secret paths).
+  A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
+  of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
+  Secret paths are never reviewed, so a pull request that touches one is never approved.
 
 What happens after a review is **posted** (never in a dry run, never when the POST failed or its
 outcome is unknown):
 
 - **Passes:** the service reads the PR again with the App. It approves only when the head is still
-  the reviewed commit, the PR is open and not a draft, and the approver did not open it. Then it
+  the reviewed commit, the PR is open and not a draft, GitHub counts no more changed files than the
+  review read, and the approver did not open it. Then it
   lists the PR's reviews with the approver key and posts `APPROVE` pinned to the reviewed commit
   (`gh api --method POST repos/<repo>/pulls/<n>/reviews`, `commit_id` set), unless the approver
   already approved that commit. A retried review of the same head does not approve twice.

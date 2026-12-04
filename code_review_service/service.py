@@ -7540,8 +7540,12 @@ def review_pr(
                     all_agents_succeeded=all_agents_succeeded,
                     blocking_findings=has_p0_p1_findings(findings) or blocked_by_raw_p0_p1,
                     required_failed=bool(verdict_failures),
-                    partial=review_scope.is_partial(not_read),
+                    # Only a pull request whose every changed file the agents read in
+                    # full is approved: a file cut for size, sent without a patch or
+                    # left out by the scope blocks it.
+                    not_read=not_read,
                 ),
+                files_total=len(files),
                 stored=recorder.setting(approver.SETTING),
                 current_pr=lambda: client.get_pr(number),
                 version=version,

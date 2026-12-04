@@ -199,16 +199,16 @@ class SettleTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.config: Dict[str, Any] = {"repositories": ["o/r"]}
         self.logs: List[str] = []
-        self.pr = {"head": {"sha": HEAD}, "state": "open", "draft": False}
+        self.pr = {"head": {"sha": HEAD}, "state": "open", "draft": False, "changed_files": 3}
 
     def key(self) -> None:
         approver.write_token(self.dir / "approver.token", FINE)
 
-    def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None) -> str:
+    def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3) -> str:
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, pr_author=author,
-            reasons=list(reasons), stored=stored, current_pr=lambda: self.pr, version="v1.4.0",
-            log=self.logs.append, runner=fake,
+            reasons=list(reasons), files_total=files_total, stored=stored, current_pr=lambda: self.pr,
+            version="v1.4.0", log=self.logs.append, runner=fake,
         )
 
     def test_a_passing_review_is_approved_at_its_head(self) -> None:
@@ -240,6 +240,14 @@ class SettleTest(unittest.TestCase):
             note = self.settle(fake)
             self.assertEqual(fake.posts(), [], change)
             self.assertTrue(note.startswith("Not approved"), note)
+
+    def test_a_file_list_shorter_than_the_pr_is_not_approved(self) -> None:
+        """GitHub lists at most 3000 files: a review that saw fewer than the PR has reviewed part of it."""
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, files_total=2)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("2 of the 3 changed files", note)
 
     def test_the_approver_does_not_approve_its_own_pull_request(self) -> None:
         self.key()
@@ -311,22 +319,39 @@ class SettleTest(unittest.TestCase):
 
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, pr_author="dev",
-            reasons=[], stored=None, current_pr=broken, version="v", log=self.logs.append, runner=FakeGh(),
+            reasons=[], files_total=3, stored=None, current_pr=broken, version="v", log=self.logs.append,
+            runner=FakeGh(),
         )
         self.assertIn("see the service log", note)
 
     def test_blockers_name_every_reason(self) -> None:
         self.assertEqual(approver.blockers(all_agents_succeeded=True, blocking_findings=False,
-                                           required_failed=False, partial=False), [])
+                                           required_failed=False, not_read=[]), [])
         self.assertEqual(len(approver.blockers(all_agents_succeeded=False, blocking_findings=True,
-                                               required_failed=True, partial=True)), 4)
+                                               required_failed=True, not_read=[("a", "budget")])), 4)
+
+    def test_any_file_not_reviewed_in_full_blocks_whatever_the_reason(self) -> None:
+        """Too large for the diff budget, cut by GitHub, no patch, binary, or left out by
+        the review scope: only a pull request whose every file was reviewed is approved."""
+        for reason in ("budget", "cut-patch", "no-patch", "binary", "documentation", "generated",
+                       "vendored", "configured", "secret"):
+            reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False,
+                                        required_failed=False, not_read=[("x", reason)])
+            self.assertEqual(reasons, [f"1 changed file(s) not reviewed in full ({reason} 1)"], reason)
+        reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False,
+                                    not_read=[("a.md", "documentation"), ("b.md", "documentation"), ("big.py", "budget")])
+        self.assertEqual(reasons, ["3 changed file(s) not reviewed in full (budget 1, documentation 2)"])
 
 
 class ReviewPrWiringTest(unittest.TestCase):
     """review_pr settles approval once, after a confirmed POST, with the review's verdict."""
 
-    def _review(self, findings: List[Dict[str, Any]]):
+    def _review(self, findings: List[Dict[str, Any]], extra_files: Optional[List[Dict[str, Any]]] = None):
         from tests.test_progress_comment import _FakeClient
+
+        class Client(_FakeClient):
+            def list_files(self, number):
+                return super().list_files(number) + list(extra_files or [])
 
         config = {
             "agents": [{"id": i, "prompt_path": "x"} for i in "abc"],
@@ -335,7 +360,7 @@ class ReviewPrWiringTest(unittest.TestCase):
             "marker": svc.MARKER, "summary_marker": svc.SUMMARY_MARKER, "progress_marker": svc.PROGRESS_MARKER,
             "progress_comment": {"enabled": True}, "executive_summary": {"enabled": False},
         }
-        client = _FakeClient()
+        client = Client()
         calls: List[Dict[str, Any]] = []
 
         def settle(**kwargs):
@@ -359,9 +384,19 @@ class ReviewPrWiringTest(unittest.TestCase):
         self.assertEqual(calls[0]["reasons"], [])
         self.assertEqual((calls[0]["repo"], calls[0]["number"], calls[0]["head_sha"], calls[0]["pr_author"]),
                          ("owner/repo", 3, "abc123456789", "dev"))
+        self.assertEqual(calls[0]["files_total"], 1)
         # The App's own review stays a COMMENT (approval.enabled is off).
         self.assertEqual(client.review_events, ["COMMENT"])
         self.assertIn("Approved by approver-bot", client.progress_bodies[-1])
+
+    def test_a_file_the_agents_did_not_read_settles_with_a_reason(self) -> None:
+        """A documentation file left out by the review scope: the review passes, but not every
+        file was reviewed, so it is not approved."""
+        readme = {"filename": "README.md", "status": "modified", "additions": 1, "deletions": 0, "changes": 1,
+                  "patch": "@@ -1,1 +1,2 @@\n context\n+added\n"}
+        _, calls = self._review([], extra_files=[readme])
+        self.assertEqual(calls[0]["reasons"], ["1 changed file(s) not reviewed in full (documentation 1)"])
+        self.assertEqual(calls[0]["files_total"], 2)
 
     def test_a_p1_finding_settles_with_a_reason(self) -> None:
         finding = {"title": "[P1] broken", "body": "b", "priority": 1, "severity": "high",

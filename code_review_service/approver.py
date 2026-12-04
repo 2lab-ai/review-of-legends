@@ -1,7 +1,8 @@
 """Automatic approval through a separate approver key, with the GitHub CLI.
 
 When a posted review passes (every agent finished, no P0/P1, no failed required
-verdict, nothing left unread), the daemon approves the reviewed head as another
+verdict, and every changed file of the pull request read in full by the agents),
+the daemon approves the reviewed head as another
 GitHub account: ``gh api`` with that account's key, pinned to the reviewed
 commit. The key is set up beforehand (``approver set``) and lives outside the
 tree, mode 0600; nothing else reads it and no agent ever sees it.
@@ -367,9 +368,16 @@ def repository_access(gh_bin: str, token: str, repo: str, **kwargs: Any) -> Tupl
 
 
 def blockers(
-    *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, partial: bool
+    *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]]
 ) -> List[str]:
-    """Why this review does not pass; [] when it does."""
+    """Why this review does not pass; [] when it does.
+
+    ``not_read`` (review_scope.files_not_read) lists every changed file the
+    agents did not read in full, for any reason: cut by the diff budget or by
+    GitHub, sent without a patch, binary, or left out by the review scope
+    (generated, documentation, vendored, configured, secret). Only a pull
+    request whose every file was reviewed is approved, so any entry blocks.
+    """
     reasons = []
     if not all_agents_succeeded:
         reasons.append("not every agent finished")
@@ -377,15 +385,19 @@ def blockers(
         reasons.append("a P0/P1 finding")
     if required_failed:
         reasons.append("a required reviewer failed")
-    if partial:
-        reasons.append("the review is partial (files not read in full)")
+    if not_read:
+        counts: Dict[str, int] = {}
+        for _, reason in not_read:
+            counts[reason] = counts.get(reason, 0) + 1
+        detail = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+        reasons.append(f"{len(not_read)} changed file(s) not reviewed in full ({detail})")
     return reasons
 
 
 def approval_body(version: str, head_sha: str) -> str:
     return (
-        f"Approved automatically by Review of Legends {version}: every reviewer agent passed "
-        f"on `{head_sha[:12]}` (no P0/P1 finding, no failed required reviewer)."
+        f"Approved automatically by Review of Legends {version}: every changed file was reviewed "
+        f"and every reviewer agent passed on `{head_sha[:12]}` (no P0/P1 finding, no failed required reviewer)."
     )
 
 
@@ -398,6 +410,7 @@ def settle(
     head_sha: str,
     pr_author: str,
     reasons: List[str],
+    files_total: Optional[int],
     stored: Any,
     current_pr: Callable[[], Dict[str, Any]],
     version: str,
@@ -462,6 +475,11 @@ def settle(
             return "Not approved: the pull request moved on since this review (new head, closed or merged)."
         if current.get("draft") is True:
             return "Not approved: the pull request is a draft."
+        # GitHub lists at most 3000 files of a pull request: a list shorter than
+        # its count was not reviewed whole.
+        changed = current.get("changed_files")
+        if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
+            return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
         reviews = list_reviews(gh_bin, token, repo, number, **kwargs)
         if any(
             str(review.get("login", "")).lower() == login.lower()

@@ -329,7 +329,7 @@ def configuration(directory: Path, repos: list[str], app: dict, endpoint: str, k
 
 def configure_approver(path: Path) -> None:
     """Offer the auto-approve key: without one a passing review is not approved."""
-    print("Auto-approve: a review that passes (every agent finished, no P0/P1) approves the pull request as a")
+    print("Auto-approve: a review that passes (every file reviewed, every agent finished, no P0/P1) approves the PR as a")
     print("second GitHub account, through gh with that account's key. It is on for every repository by default;")
     print("nothing is approved until the key is set. Use a fine-grained token limited to the reviewed repositories")
     print("with Pull requests: Read and write (GitHub has no approve-only permission).")
