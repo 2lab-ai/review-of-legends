@@ -549,12 +549,13 @@ def withdraw_stale(
             return ""
         message = f"Review of Legends: a new head {head_sha[:12]} is under review; this approval was for an earlier commit."
         dismissed, failures = _dismiss_all(gh_bin, token, repo, number, stale, message, runner=runner)
-        if failures:
-            log(f"{prefix}: WARNING could not dismiss a stale approval by {login}: {failures[0]}")
         if dismissed:
             log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of earlier commits before reviewing {head_sha[:12]}")
-            return f"Dismissed {dismissed} approval(s) by {login} of earlier commits."
-        return ""
+        if failures:
+            log(f"{prefix}: WARNING could not dismiss a stale approval by {login}: {failures[0]}")
+            return (f"An approval by {login} of an earlier commit could not be dismissed ({failures[0]}); "
+                    "dismiss it by hand.")
+        return f"Dismissed {dismissed} approval(s) by {login} of earlier commits." if dismissed else ""
     except Exception as exc:  # noqa: BLE001 - never stops a review
         log(f"{prefix}: WARNING checking earlier approvals failed: {exc!r}")
         return ""
@@ -584,6 +585,7 @@ def settle(
     current_pr: Callable[[], Dict[str, Any]],
     current_files: Callable[[], List[Dict[str, Any]]],
     reviewer_login: Callable[[], str],
+    classic_protection: Callable[[], bool],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool = True,
@@ -604,7 +606,8 @@ def settle(
     try:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
-            stored, current_pr, current_files, reviewer_login, version, log, stored_readable, runner, prefix,
+            stored, current_pr, current_files, reviewer_login, classic_protection, version, log, stored_readable,
+            runner, prefix,
         )
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -629,6 +632,7 @@ def _settle(
     current_pr: Callable[[], Dict[str, Any]],
     current_files: Callable[[], List[Dict[str, Any]]],
     reviewer_login: Callable[[], str],
+    classic_protection: Callable[[], bool],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool,
@@ -693,14 +697,34 @@ def _settle(
     kept = stale_approvals_kept(gh_bin, token, repo, base_ref, **kwargs)
     if kept:
         return f"Not approved: {kept}."
+    # Classic branch protection is not visible to the key (it needs Administration):
+    # its review settings cannot be verified, so a branch that has it is not approved.
+    if classic_protection():
+        return (f"Not approved: {base_ref} has classic branch protection, whose stale-approval setting cannot "
+                "be verified; move its review rule into a ruleset with \"Dismiss stale pull request approvals\".")
     if any(review.get("commit_id") == head_sha
            for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
-    posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
+    try:
+        posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
+    except ApproverError as exc:
+        if exc.status is not None and exc.status < 500 and exc.status not in (408, 429):
+            raise  # refused: nothing was created
+        # The outcome is unknown (a timeout, a reset, a 5xx): find the approval if it landed.
+        try:
+            found = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
+                     if review.get("commit_id") == head_sha]
+        except ApproverError as again:
+            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome: {exc}; {again}")
+            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); check the PR's "
+                    "reviews and dismiss it by hand if it landed.")
+        if not found:
+            raise
+        posted = found[-1]
     log(f"{prefix}: approved {head_sha[:12]} as {login}")
-    # A push or a retarget between the checks above and the POST: the approval
-    # must not cover what was not reviewed. When that cannot be confirmed, it is
-    # taken back too.
+    # A push, a retarget or a base that moved between the checks above and the
+    # POST: the approval must not cover what was not reviewed. When that cannot
+    # be confirmed, it is taken back too.
     try:
         after = current_pr()
         why = ""
@@ -708,6 +732,8 @@ def _settle(
             why = f"the head moved to {_head(after)[:12]}"
         elif _base(after) != base_ref:
             why = f"the pull request now targets {_base(after)}"
+        elif diff_identity(current_files()) != reviewed_diff:
+            why = "the pull request's diff changed"
     except Exception as exc:  # noqa: BLE001 - unknown is treated as moved
         why = f"the pull request could not be read again ({exc})"
     if why:

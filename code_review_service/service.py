@@ -6720,10 +6720,12 @@ def review_pr(
         # An approval by the approver account stands only for the commit whose review
         # passed: approvals of other commits go before this head is reviewed, whether or
         # not its review is ever posted. Best effort, never raises; nothing without a key.
-        approver.withdraw_stale(
+        stale_note = approver.withdraw_stale(
             config=config, config_dir=config_path.parent, repo=client.repo, number=number,
             head_sha=str(head_sha), current_pr=lambda: client.get_pr(number), log=log,
         )
+    else:
+        stale_note = ""
     # Whether this repository gets the visual outline and its UI diff: the
     # dashboard's per-repository choice, else visual_outline.repositories, else
     # visual_outline.enabled (ui_diff.repository_settings). Read once.
@@ -7232,7 +7234,9 @@ def review_pr(
                             except OSError as exc:
                                 log(f"{repo} pr #{number}: WARNING state save after a failed review failed: {exc}")
                     note = f"{note} {auto_retry_note(config, entry)}"
-                progress("Review not posted", note=" ".join([note, *status_notes]))
+                # An earlier approval that could not be dismissed is said here too:
+                # without a posted review, settle never runs to say it.
+                progress("Review not posted", note=" ".join(filter(None, [note, stale_note, *status_notes])))
                 # Preserve the run directory (prompts, per-agent stdout/stderr,
                 # response files) so the operator can inspect why agents failed,
                 # but remove the full cloned source to avoid filling service-local
@@ -7567,6 +7571,7 @@ def review_pr(
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),
                 reviewer_login=lambda: client.bot_login(),
+                classic_protection=lambda: classic_branch_protection(client, str((pr.get("base") or {}).get("ref") or "")),
                 version=version,
                 log=log,
             )
@@ -7574,7 +7579,7 @@ def review_pr(
             # lifecycle, the approval and any status trouble.
             posted_notes = " ".join(
                 ([f"{required_note}."] if required_note else [])
-                + [note for note in (threads_note, resolved_note, approval_note) if note]
+                + [note for note in (threads_note, resolved_note, stale_note, approval_note) if note]
                 + status_notes
             )
             if summary_body:
@@ -8089,6 +8094,18 @@ def run_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"agent runner endpoint: {base_url} -> reachable")
     return 0 if (token_ok or bool(app)) and app_ok and runner_ok and endpoint_ok else 2
+
+
+def classic_branch_protection(client: GitHubClient, branch: str) -> bool:
+    """Whether ``branch`` has classic branch protection (read with the review account's token).
+
+    ``protected`` is also true for a ruleset; ``protection.enabled`` is the classic switch.
+    """
+    value = client.request("GET", f"repos/{client.repo}/branches/{urllib.parse.quote(branch, safe='')}")
+    protection = value.get("protection") if isinstance(value, dict) else None
+    if not isinstance(protection, dict) or not isinstance(protection.get("enabled"), bool):
+        raise ServiceError(f"GitHub returned no protection state for {branch}")
+    return protection["enabled"]
 
 
 def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: bool = False) -> bool:

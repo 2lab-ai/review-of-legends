@@ -515,17 +515,20 @@ A review **passes** when all of these hold:
 **Before a head is reviewed**, the approver's approvals of any other commit of the PR are
 dismissed, while that head is still the PR's head (a queued review of an older head touches
 nothing). An approval stands only for the commit whose review passed, so it does not outlive a
-push even when the new head's review is never posted (quorum, a required agent, an error).
+push even when the new head's review is never posted (quorum, a required agent, an error). A
+dismissal GitHub refuses is named on the progress comment, posted review or not.
 
 **Only where GitHub itself drops a stale approval.** Taking an approval back after a push is not
 fast enough: a person with write access can push and merge (or auto-merge can) before the next
 watch. So the approver approves only on a base branch whose active ruleset either requires no
 approval, or has the `pull_request` rule's *Dismiss stale pull request approvals when new commits
 are pushed* or *Require approval of the most recent reviewable push* on. It reads the rules with
-its key (`GET /repos/<repo>/rules/branches/<base>`). Rules it cannot read approve nothing. Classic
-branch protection is not visible to the key; on such a branch turn on its *Dismiss stale pull
-request approvals* too. `approver status` prints, for each repository's default branch, whether
-an approval there outlives a push.
+its key (`GET /repos/<repo>/rules/branches/<base>`). Rules it cannot read approve nothing.
+Classic branch protection keeps its review settings behind the Administration permission, which
+neither the key nor the App has. So a base branch with classic protection (`protection.enabled`
+on `GET /repos/<repo>/branches/<base>`, read with the App) is not approved. Move its review rule
+into a ruleset. `approver status` prints, for each repository's default branch, whether an
+approval there outlives a push.
 
 What happens after a review is **posted** (never in a dry run, never when the POST failed or its
 outcome is unknown):
@@ -538,10 +541,13 @@ outcome is unknown):
   belongs to neither the PR's author nor the account that posts the reviews. Then it
   lists the PR's reviews with the approver key and posts `APPROVE` pinned to the reviewed commit
   (`gh api --method POST repos/<repo>/pulls/<n>/reviews`, `commit_id` set), unless the approver
-  already approved that commit. A retried review of the same head does not approve twice. The PR
-  is read once more after the POST. When a push or a retarget landed meanwhile, or the PR cannot be
-  read, the approval is withdrawn at once. When that fails too, the progress comment says the
-  approval still stands and must be dismissed by hand. When the dashboard's choices cannot be read (its store is locked or did not open), nothing
+  already approved that commit. A retried review of the same head does not approve twice. A POST
+  whose outcome is unknown (a timeout, a reset, a 5xx) is reconciled: the PR's reviews are read
+  again and an approval that landed is treated as posted. If they cannot be read, the progress
+  comment asks for a check by hand. The PR and its files are read once more after the POST. When a
+  push, a retarget or a changed diff landed meanwhile, or the PR cannot be read, the approval is
+  withdrawn at once. When that fails too, the progress comment says the approval still stands and
+  must be dismissed by hand. When the dashboard's choices cannot be read (its store is locked or did not open), nothing
   is approved: the dashboard may have switched the repository off.
 - **Does not pass:** when the head is still the reviewed commit, every `APPROVED` review the
   approver left on the PR, on any commit, is dismissed with the reasons, whatever the switch says

@@ -2258,7 +2258,10 @@ def create_app(
     ) -> Dict[str, Any]:
         # Whether the approver key exists (never read here): a switch that is on
         # approves nothing without it, and the page says so.
-        key_present = approver.token_path(config, paths["config_path"].parent).is_file()
+        try:
+            key_present: Optional[bool] = approver.token_path(config, paths["config_path"].parent).is_file()
+        except (OSError, RuntimeError):  # an unreadable directory or a symlink loop: unknown, not an error
+            key_present = None
         rows = [
             {
                 # Validated owner/name, never passed through sanitize_text: its

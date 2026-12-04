@@ -4619,6 +4619,22 @@ class RepositoryAutoApproveTest(AppTestCase):
         # Unknown is off, as the service reads it, even with a key and the config's on.
         self.assertEqual(self.rows(payload)["acme-corp/Gamma"], {"enabled": False, "source": "unreadable", "key": True})
 
+    def test_a_change_needs_the_saved_choices_it_edits(self) -> None:
+        """Read as empty, the write would drop other repositories' saved choices."""
+        class Unreadable(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "auto_approve_repositories":
+                    raise OSError("disk I/O error")
+                return super().get_setting(key)
+
+        self.store = Unreadable()
+        client = self.make_client()
+        identity = self.login(client)
+        response = self.put(client, identity, "acme-corp/Gamma", {"enabled": True})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
+
     def test_the_mutation_guards_protect_the_switch(self) -> None:
         client = self.make_client()
         admin = self.login(client)
