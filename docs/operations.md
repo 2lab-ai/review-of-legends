@@ -514,16 +514,20 @@ A review **passes** when all of these hold:
 
 **Before a head is reviewed**, the approver's approvals of any other commit of the PR are
 dismissed, while that head is still the PR's head (a queued review of an older head touches
-nothing). An approval stands only for the commit whose review passed, so it does not outlive a
-push even when the new head's review is never posted (quorum, a required agent, an error). A
-dismissal GitHub refuses is named on the progress comment, posted review or not.
+nothing). A head reviewed again (a forced re-run, a Retrigger) loses its own approval too, until
+the new review passes. An approval stands only for the latest review of the commit it was given
+for, so it does not outlive a push even when the new review is never posted (quorum, a required
+agent, an error). A dismissal GitHub refuses is named on the progress comment, posted review or
+not.
 
 **Only where GitHub itself drops a stale approval.** Taking an approval back after a push is not
 fast enough: a person with write access can push and merge (or auto-merge can) before the next
-watch. So the approver approves only on a base branch whose active ruleset either requires no
-approval, or has the `pull_request` rule's *Dismiss stale pull request approvals when new commits
-are pushed* or *Require approval of the most recent reviewable push* on. It reads the rules with
-its key (`GET /repos/<repo>/rules/branches/<base>`). Rules it cannot read approve nothing.
+watch. So the approver approves only on a base branch whose active rulesets either require no
+approval, or have the `pull_request` rule's *Dismiss stale pull request approvals when new commits
+are pushed* on. *Require approval of the most recent reviewable push* is not enough: with two
+approvals required, one person's approval of the new push plus the stale one would merge it. It
+reads every page of the rules with its key (`GET /repos/<repo>/rules/branches/<base>`). Rules it
+cannot read approve nothing.
 Classic branch protection keeps its review settings behind the Administration permission, which
 neither the key nor the App has. So a base branch with classic protection (`protection.enabled`
 on `GET /repos/<repo>/branches/<base>`, read with the App) is not approved. Move its review rule
@@ -538,13 +542,16 @@ outcome is unknown):
   and not a draft; GitHub counts no more changed files than the review read; the changed files and
   their patches are still the ones reviewed (a retarget or a stacked parent that landed changes
   them under the same head); the base branch drops stale approvals (above); and the approver key
-  belongs to neither the PR's author nor the account that posts the reviews. Then it
+  belongs to neither the PR's author nor the account that posts the reviews. When the base or the
+  diff changed, the approver's approvals of this head are dismissed too: they cover a diff that was
+  not reviewed. Then it
   lists the PR's reviews with the approver key and posts `APPROVE` pinned to the reviewed commit
   (`gh api --method POST repos/<repo>/pulls/<n>/reviews`, `commit_id` set), unless the approver
   already approved that commit. A retried review of the same head does not approve twice. A POST
   whose outcome is unknown (a timeout, a reset, a 5xx) is reconciled: the PR's reviews are read
-  again and an approval that landed is treated as posted. If they cannot be read, the progress
-  comment asks for a check by hand. The PR and its files are read once more after the POST. When a
+  again and an approval that landed is treated as posted. If they cannot be read, or do not list it
+  yet, the outcome stays unknown and the progress comment asks for a check by hand (the next
+  head's review dismisses it if it landed). The PR and its files are read once more after the POST. When a
   push, a retarget or a changed diff landed meanwhile, or the PR cannot be read, the approval is
   withdrawn at once. When that fails too, the progress comment says the approval still stands and
   must be dismissed by hand. When the dashboard's choices cannot be read (its store is locked or did not open), nothing

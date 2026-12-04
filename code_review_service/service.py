@@ -6723,6 +6723,9 @@ def review_pr(
         stale_note = approver.withdraw_stale(
             config=config, config_dir=config_path.parent, repo=client.repo, number=number,
             head_sha=str(head_sha), current_pr=lambda: client.get_pr(number), log=log,
+            # A head reviewed before (a forced re-run, a retrigger) loses its own approval
+            # too until this review passes: it may fail, or never be posted.
+            include_head=already_reviewed,
         )
     else:
         stale_note = ""

@@ -56,7 +56,8 @@ class FakeGh:
         if args[:2] == ["api", "user"]:
             return subprocess.CompletedProcess(argv, 0, self.login + "\n", "")
         if "/rules/branches/" in path:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(self.rules) + "\n", "")
+            # gh --paginate --jq: one pull_request rule per line, across every page.
+            return subprocess.CompletedProcess(argv, 0, "".join(json.dumps(rule) + "\n" for rule in self.rules), "")
         if "/reviews?per_page=100" in path:
             reviews = self.reviews_after_post if self.post_tried and self.reviews_after_post is not None else self.reviews
             lines = "".join(json.dumps(review) + "\n" for review in reviews)
@@ -369,6 +370,20 @@ class SettleTest(unittest.TestCase):
         self.assertIn("could not be withdrawn", note)
         self.assertIn("dismiss it by hand", note)
 
+    def test_a_retarget_dismisses_this_heads_earlier_approval(self) -> None:
+        """The head is the same, the diff is not: an approval of it covers what was not reviewed."""
+        self.key()
+        self.pr = dict(self.pr, base={"ref": "develop"})
+        fake = FakeGh(reviews=[{"id": 4, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/4/dismissals"])
+        self.assertIn("now targets develop", note)
+        self.pr = dict(self.pr, base={"ref": "main"})
+        self.listed = [dict(self.files[0], patch="+y")] + self.files[1:]
+        fake = FakeGh(reviews=[{"id": 4, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        self.assertIn("Dismissed 1", self.settle(fake))
+
     def test_a_diff_that_changed_under_the_same_head_is_not_approved(self) -> None:
         """Retargeted, or a stacked parent landed in the base: same head, another diff."""
         self.key()
@@ -388,8 +403,14 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.posts(), [])
         self.assertIn("Dismiss stale pull request approvals", note)
         self.assertTrue(any("rules/branches/main" in " ".join(call["args"]) for call in fake.calls))
+        # Approval of the last push is not enough: with two approvals required, a person's
+        # approval of the new push plus the stale one would merge it.
+        fake = FakeGh(rules=[dict(keeps, require_last_push_approval=True, required_approving_review_count=2)])
+        self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        rules_call = next(call["args"] for call in fake.calls if "rules/branches" in " ".join(call["args"]))
+        self.assertIn("--paginate", rules_call, "every page of the rules is read")
         for safe in ([dict(keeps, dismiss_stale_reviews_on_push=True)],
-                     [dict(keeps, require_last_push_approval=True)],
                      [dict(keeps, required_approving_review_count=0)],
                      [keeps, dict(keeps, dismiss_stale_reviews_on_push=True)],
                      []):
@@ -414,7 +435,7 @@ class SettleTest(unittest.TestCase):
     def test_a_branch_name_with_a_slash_is_encoded(self) -> None:
         fake = FakeGh()
         approver.stale_approvals_kept("gh", FINE, "o/r", "release/1.0", runner=fake)
-        self.assertIn("repos/o/r/rules/branches/release%2F1.0", fake.calls[0]["args"])
+        self.assertIn("repos/o/r/rules/branches/release%2F1.0?per_page=100", fake.calls[0]["args"])
 
     def test_classic_branch_protection_is_not_approved(self) -> None:
         """Its stale-approval setting is not visible to the key, so it cannot be verified."""
@@ -436,9 +457,11 @@ class SettleTest(unittest.TestCase):
         fake = FakeGh(fail={"--method POST": "Bad Gateway (HTTP 502)"}, reviews_after_post=landed)
         self.settle(fake, current_pr=lambda: reads.pop(0))
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/5/dismissals"])
-        # It did not land: not approved.
+        # Not listed (yet): still unknown, never "not approved".
         fake = FakeGh(fail={"--method POST": "Bad Gateway (HTTP 502)"}, reviews_after_post=[])
-        self.assertTrue(self.settle(fake).startswith("Not approved"))
+        note = self.settle(fake)
+        self.assertIn("unknown outcome", note)
+        self.assertIn("not listed yet", note)
         # A definite refusal is not looked for.
         fake = FakeGh(fail={"--method POST": "Unprocessable Entity (HTTP 422)"}, reviews_after_post=landed)
         self.assertTrue(self.settle(fake).startswith("Not approved"))
@@ -559,6 +582,18 @@ class SettleTest(unittest.TestCase):
                                                  runner=fake), "")
         self.assertEqual(fake.dismissed(), [])
 
+    def test_a_head_reviewed_again_loses_its_own_approval_first(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD,
+                                current_pr=lambda: self.pr, log=self.logs.append, runner=fake)
+        self.assertEqual(fake.dismissed(), [], "a first review keeps the head's own approval")
+        note = approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD,
+                                       current_pr=lambda: self.pr, log=self.logs.append, include_head=True,
+                                       runner=fake)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/2/dismissals"])
+        self.assertIn("Dismissed 1", note)
+
     def test_a_stale_approval_that_cannot_be_dismissed_is_said(self) -> None:
         self.key()
         fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}],
@@ -642,7 +677,7 @@ class ReviewPrWiringTest(unittest.TestCase):
 
     def _review(self, findings: List[Dict[str, Any]], extra_files: Optional[List[Dict[str, Any]]] = None,
                 failing: tuple = (), required: tuple = (), post_error: Optional[Exception] = None,
-                dry_run: bool = False, dashboard: bool = False, stale_note: str = ""):
+                dry_run: bool = False, dashboard: bool = False, stale_note: str = "", reviewed_before: bool = False):
         from tests.test_progress_comment import _FakeClient
 
         events: List[str] = []
@@ -697,9 +732,10 @@ class ReviewPrWiringTest(unittest.TestCase):
                  mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
                  mock.patch.object(approver, "settle", settle), \
                  mock.patch.object(approver, "withdraw_stale", withdraw):
+                state = {"reviewed": {"3": {"head_sha": "abc123456789"}}} if reviewed_before else {"reviewed": {}}
                 try:
-                    svc.review_pr(client, config, Path(tmp) / "config" / "reviewer.json", pr, {"reviewed": {}},
-                                  dry_run=dry_run)
+                    svc.review_pr(client, config, Path(tmp) / "config" / "reviewer.json", pr, state,
+                                  dry_run=dry_run, force=reviewed_before)
                 except svc.ServiceError:
                     pass
         return client, calls, events
@@ -723,6 +759,12 @@ class ReviewPrWiringTest(unittest.TestCase):
         self.assertEqual([(kw["number"], kw["head_sha"]) for kw in self.withdrawn], [(3, "abc123456789")])
         self.assertEqual(events[0], "withdraw")
         self.assertEqual(events[-1], "settle")
+
+    def test_a_head_reviewed_again_withdraws_its_own_approval_before_the_agents(self) -> None:
+        self._review([], reviewed_before=True)
+        self.assertIs(self.withdrawn[0]["include_head"], True)
+        self._review([])
+        self.assertIs(self.withdrawn[0]["include_head"], False)
 
     def test_stale_approvals_are_checked_even_when_the_review_is_never_posted(self) -> None:
         client, calls, events = self._review([], failing=("a", "b"))
@@ -796,7 +838,7 @@ class ApproverCommandTest(unittest.TestCase):
             'case "$*" in\n'
             '  "api user --jq .login") if [ -n "$GH_TOKEN" ]; then echo approver-bot; else echo "${HOST_LOGIN:-host-reviewer}"; fi ;;\n'
             '  *"pulls?per_page=1"*) echo 0 ;;\n'
-            '  *"rules/branches"*) echo "[]" ;;\n'
+            '  *"rules/branches"*) ;;\n'
             '  *".default_branch"*) echo main ;;\n'
             "  *) echo true ;;\n"
             "esac\n"

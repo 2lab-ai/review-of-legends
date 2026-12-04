@@ -404,28 +404,34 @@ def repository_access(gh_bin: str, token: str, repo: str, **kwargs: Any) -> Tupl
 def stale_approvals_kept(gh_bin: str, token: str, repo: str, branch: str, **kwargs: Any) -> Optional[str]:
     """Why an approval on ``branch`` would also cover later, unreviewed pushes, or None.
 
-    Reads the branch's active ruleset rules (``GET /repos/{repo}/rules/branches/{branch}``).
-    A ``pull_request`` rule that requires approvals but neither dismisses stale
-    approvals on push nor requires approval of the last push would let an
-    approval of this head unblock the next one before anything here can take it
-    back. Without such a rule an approval gates nothing, so it is safe. Classic
-    branch protection is not visible to the key and is not checked.
+    Reads the branch's active ruleset rules, every page
+    (``GET /repos/{repo}/rules/branches/{branch}``). A ``pull_request`` rule
+    that requires approvals without dismissing stale approvals on push would let
+    an approval of this head count for the next one before anything here can
+    take it back. "Require approval of the most recent push" is not enough:
+    with two approvals required, one person's approval of the new push plus the
+    stale one would merge it. Without such a rule an approval gates nothing, so
+    it is safe. Classic branch protection is not visible here (see settle).
     """
     out = gh(gh_bin, token, [
-        "api", f"repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}",
-        "--jq", '[.[] | select(.type == "pull_request") | .parameters] | @json',
+        "api", f"repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100", "--paginate",
+        "--jq", '.[] | select(.type == "pull_request") | .parameters | @json',
     ], **kwargs)
-    try:
-        rules = json.loads(out.strip() or "[]")
-    except ValueError:
-        rules = None
-    if not isinstance(rules, list):
-        raise ApproverError(f"GitHub returned no readable rules for {branch}")
-    gated = [rule for rule in rules if isinstance(rule, dict) and int(rule.get("required_approving_review_count") or 0) > 0]
+    rules = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rule = json.loads(line)
+        except ValueError:
+            rule = None
+        if not isinstance(rule, dict):
+            raise ApproverError(f"GitHub returned no readable rules for {branch}")
+        rules.append(rule)
+    gated = [rule for rule in rules if int(rule.get("required_approving_review_count") or 0) > 0]
     if not gated:
         return None
-    if any(rule.get("dismiss_stale_reviews_on_push") is True or rule.get("require_last_push_approval") is True
-           for rule in rules if isinstance(rule, dict)):
+    if any(rule.get("dismiss_stale_reviews_on_push") is True for rule in rules):
         return None
     return (f"the ruleset on {branch} requires an approval but keeps it on later pushes: turn on "
             "\"Dismiss stale pull request approvals when new commits are pushed\"")
@@ -520,9 +526,14 @@ def withdraw_stale(
     head_sha: str,
     current_pr: Callable[[], Dict[str, Any]],
     log: Callable[[str], None],
+    include_head: bool = False,
     runner: Callable[..., Any] = subprocess.run,
 ) -> str:
     """Before a head is reviewed: dismiss the approver's approvals of any other commit.
+
+    ``include_head`` (the head was reviewed before and is reviewed again): its
+    own approvals go too, since an approval stands only for the latest review of
+    a head and this one may fail or never be posted.
 
     An approval covers only the commit whose review passed. Whether or not
     this head's review is ever posted, an approval of an earlier head no longer
@@ -543,11 +554,12 @@ def withdraw_stale(
         login = approver_login(gh_bin, token, runner=runner)
         stale = [
             review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, runner=runner), login)
-            if review.get("commit_id") != head_sha
+            if include_head or review.get("commit_id") != head_sha
         ]
         if not stale:
             return ""
-        message = f"Review of Legends: a new head {head_sha[:12]} is under review; this approval was for an earlier commit."
+        message = (f"Review of Legends: {head_sha[:12]} is under review again." if include_head else
+                   f"Review of Legends: a new head {head_sha[:12]} is under review; this approval was for an earlier commit.")
         dismissed, failures = _dismiss_all(gh_bin, token, repo, number, stale, message, runner=runner)
         if dismissed:
             log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of earlier commits before reviewing {head_sha[:12]}")
@@ -559,6 +571,24 @@ def withdraw_stale(
     except Exception as exc:  # noqa: BLE001 - never stops a review
         log(f"{prefix}: WARNING checking earlier approvals failed: {exc!r}")
         return ""
+
+
+def _take_back_head(
+    gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
+    log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str,
+) -> str:
+    """``note``, after dismissing the approver's approvals of ``head_sha``: they cover a diff that was not reviewed."""
+    mine = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
+            if review.get("commit_id") == head_sha]
+    if not mine:
+        return note
+    dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine,
+                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+    if failures:
+        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]}: {failures[0]}")
+        return f"{note} An earlier approval by {login} could not be dismissed ({failures[0]}): dismiss it by hand."
+    log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of {head_sha[:12]}: {note}")
+    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head."
 
 
 def _head(pr: Dict[str, Any]) -> str:
@@ -683,7 +713,8 @@ def _settle(
     if moved:
         return "Not approved: the pull request moved on since this review (new head, closed or merged)."
     if _base(current) != base_ref:
-        return f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}."
+        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
+                               f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
     if current.get("draft") is True:
         return "Not approved: the pull request is a draft."
     # GitHub lists at most 3000 files of a pull request: a list shorter than
@@ -693,7 +724,8 @@ def _settle(
         return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
     # The same head can carry another diff (a stacked parent landed in the base).
     if diff_identity(current_files()) != reviewed_diff:
-        return "Not approved: the pull request's diff changed since this review (its base moved)."
+        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
+                               "Not approved: the pull request's diff changed since this review (its base moved).")
     kept = stale_approvals_kept(gh_bin, token, repo, base_ref, **kwargs)
     if kept:
         return f"Not approved: {kept}."
@@ -719,7 +751,11 @@ def _settle(
             return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); check the PR's "
                     "reviews and dismiss it by hand if it landed.")
         if not found:
-            raise
+            # GitHub may not list it yet: still unknown. A review of the next head
+            # dismisses it if it landed (withdraw_stale).
+            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome: {exc}; not listed yet")
+            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); it is not listed "
+                    "yet: check the PR's reviews and dismiss it by hand if it landed on a head that moved.")
         posted = found[-1]
     log(f"{prefix}: approved {head_sha[:12]} as {login}")
     # A push, a retarget or a base that moved between the checks above and the
