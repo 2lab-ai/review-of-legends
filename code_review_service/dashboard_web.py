@@ -188,8 +188,8 @@ UNREADABLE_REPOSITORIES = (
 )
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
-    "The auto-approve choices saved here could not be read; the switches show config/reviewer.json, "
-    "and the service falls back to it the same way."
+    "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
+    "(a failing review still dismisses earlier approvals)."
 )
 OUTLINE_SETTINGS_UNREADABLE = (
     "The visual outline choices saved here could not be read; the switches show config/reviewer.json, "
@@ -2253,7 +2253,8 @@ def create_app(
     repositories_lock = anyio.Lock()
 
     def _repository_payload(
-        config: Dict[str, Any], stored: Any, outline_stored: Any = None, approve_stored: Any = None
+        config: Dict[str, Any], stored: Any, outline_stored: Any = None, approve_stored: Any = None,
+        approve_readable: bool = True,
     ) -> Dict[str, Any]:
         # Whether the approver key exists (never read here): a switch that is on
         # approves nothing without it, and the page says so.
@@ -2273,7 +2274,9 @@ def create_app(
                 # source of each answer (ui_diff.repository_settings, as the daemon reads it).
                 "visual_outline": ui_diff.repository_settings(config, row["repo"], outline_stored),
                 # Auto-approve through the approver key, as the daemon reads it (approver.repository_settings).
-                "auto_approve": approver.repository_settings(config, row["repo"], approve_stored, key_present=key_present),
+                "auto_approve": approver.repository_settings(
+                    config, row["repo"], approve_stored, key_present=key_present, readable=approve_readable
+                ),
             }
             for row in svc.merge_repositories(config, stored)
         ]
@@ -2305,6 +2308,7 @@ def create_app(
         a store that cannot be read shows the config's answers and says so.
         A choice the caller just saved is passed in and not read again."""
         errors = []
+        approve_readable = True
         if outline_stored is None:
             outline_stored, unreadable = _saved_choices(ui_diff.SETTING)
             if unreadable:
@@ -2312,8 +2316,9 @@ def create_app(
         if approve_stored is None:
             approve_stored, unreadable = _saved_choices(approver.SETTING)
             if unreadable:
+                approve_readable = False
                 errors.append(AUTO_APPROVE_SETTINGS_UNREADABLE)
-        payload = _repository_payload(config, stored, outline_stored, approve_stored)
+        payload = _repository_payload(config, stored, outline_stored, approve_stored, approve_readable)
         if errors:
             payload["error"] = " ".join(errors)
         return payload
@@ -2600,16 +2605,10 @@ def create_app(
             repositories = {
                 names[name.lower()]: dict(flags) for name, flags in saved.items() if name.lower() in names
             }
-            flags = dict(repositories.get(match["repo"]) or {})
-            for key, flag in body.items():
-                if flag is None:
-                    flags.pop(key, None)
-                else:
-                    flags[key] = flag
-            if flags:
-                repositories[match["repo"]] = flags
-            else:
-                repositories.pop(match["repo"], None)
+            # The body holds exactly "enabled" (checked above); null hands the row back to the config.
+            repositories.pop(match["repo"], None)
+            if body["enabled"] is not None:
+                repositories[match["repo"]] = {"enabled": body["enabled"]}
             try:
                 value = approver.validate_stored({"repositories": repositories}, [row["repo"] for row in rows])
             except ValueError as exc:

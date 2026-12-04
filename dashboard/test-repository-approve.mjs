@@ -18,9 +18,9 @@ import { renderRepositorySettings } from './view-settings.js';
 const PAYLOAD = {
   repositories: [
     { repo: 'acme-corp/web', source: 'config', agents: ['a', 'b', 'c'],
-      auto_approve: { enabled: true, source: 'default', key: false, effective: false } },
+      auto_approve: { enabled: true, source: 'default', key: false } },
     { repo: 'acme-corp/api', source: 'config', agents: ['a', 'b', 'c'],
-      auto_approve: { enabled: false, source: 'dashboard', key: true, effective: false } },
+      auto_approve: { enabled: false, source: 'dashboard', key: true } },
   ],
   allowed_owners: ['acme-corp'],
   max_added: 50,
@@ -54,9 +54,9 @@ describe('repository auto-approve projection', () => {
     const projected = projectRepositorySettings(PAYLOAD);
     assert.deepEqual(projected.repositories[0].auto_approve, PAYLOAD.repositories[0].auto_approve);
     assert.deepEqual(projectAutoApprove({ enabled: 'yes', source: 'elsewhere', key: 'x' }), {
-      enabled: false, source: 'default', key: null, effective: false,
+      enabled: false, source: 'default', key: null,
     });
-    assert.deepEqual(projectAutoApprove(null), { enabled: false, source: 'default', key: null, effective: false });
+    assert.deepEqual(projectAutoApprove(null), { enabled: false, source: 'default', key: null });
   });
 
   it('says what runs and why an enabled switch approves nothing', () => {
@@ -65,6 +65,9 @@ describe('repository auto-approve projection', () => {
     assert.equal(describeAutoApprove(api), 'Auto-approve: off (set here)');
     assert.match(describeAutoApproveBlocker(web), /no approver key/);
     assert.equal(describeAutoApproveBlocker(api), null);
+    const unreadable = { auto_approve: projectAutoApprove({ enabled: false, source: 'unreadable', key: true }) };
+    assert.equal(describeAutoApprove(unreadable), 'Auto-approve: off (saved choice unreadable)');
+    assert.match(describeAutoApproveBlocker(unreadable), /suspended/);
     assert.match(autoApproveNotice('acme-corp/api', api), /Saved for acme-corp\/api: Auto-approve: off/);
     assert.equal(repositoryActionError({ status: 400, title: 'x', detail: 'd' }, 'approve').title,
       'The auto-approve setting was not changed');

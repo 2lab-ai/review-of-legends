@@ -4048,7 +4048,7 @@ class RepositorySettingsTest(AppTestCase):
         outlines = [row.pop("visual_outline") for row in payload["repositories"]]
         approvals = [row.pop("auto_approve") for row in payload["repositories"]]
         # On by default; no approver key next to the test config.
-        self.assertEqual(approvals[0], {"enabled": True, "source": "default", "key": False, "effective": False})
+        self.assertEqual(approvals[0], {"enabled": True, "source": "default", "key": False})
         self.assertEqual(outlines[0], {
             "enabled": False, "enabled_source": "default", "ui_diff": False, "ui_diff_source": "default",
             "ui_diff_available": False, "ui_diff_config": False, "ui_diff_effective": False,
@@ -4550,14 +4550,14 @@ class RepositoryAutoApproveTest(AppTestCase):
         client = self.make_client()
         self.login(client)
         rows = self.rows(client.get("/api/settings/repositories").json())
-        self.assertEqual(rows["acme-corp/Gamma"], {"enabled": True, "source": "default", "key": False, "effective": False})
+        self.assertEqual(rows["acme-corp/Gamma"], {"enabled": True, "source": "default", "key": False})
         self.assertEqual((rows["acme-corp/review-of-legends"]["enabled"], rows["acme-corp/review-of-legends"]["source"]),
                          (False, "config"))
         key = self.config_path.parent / "approver.token"
         key.write_text("github_pat_" + "X" * 40)
         key.chmod(0o600)
         rows = self.rows(client.get("/api/settings/repositories").json())
-        self.assertEqual((rows["acme-corp/Gamma"]["key"], rows["acme-corp/Gamma"]["effective"]), (True, True))
+        self.assertEqual((rows["acme-corp/Gamma"]["key"], rows["acme-corp/Gamma"]["enabled"]), (True, True))
 
     def test_admin_switches_one_repository_and_back_to_the_config(self) -> None:
         client = self.make_client()
@@ -4610,9 +4610,32 @@ class RepositoryAutoApproveTest(AppTestCase):
         self.store = Unreadable()
         client = self.make_client()
         self.login(client)
+        key = self.config_path.parent / "approver.token"
+        key.write_text("github_pat_" + "X" * 40)
+        key.chmod(0o600)
         payload = client.get("/api/settings/repositories").json()
         self.assertEqual(payload["error"], dashboard_web.AUTO_APPROVE_SETTINGS_UNREADABLE)
-        self.assertEqual(self.rows(payload)["acme-corp/Gamma"]["source"], "default")
+        self.assertIn("approves nothing", payload["error"])
+        # Unknown is off, as the service reads it, even with a key and the config's on.
+        self.assertEqual(self.rows(payload)["acme-corp/Gamma"], {"enabled": False, "source": "unreadable", "key": True})
+
+    def test_the_mutation_guards_protect_the_switch(self) -> None:
+        client = self.make_client()
+        admin = self.login(client)
+        body = json.dumps({"enabled": False})
+        for headers in (
+            {"Origin": PUBLIC_URL, "Content-Type": "application/json"},  # no CSRF token
+            dict(self.auth_headers(admin), **{"X-CSRF-Token": "not-the-token"}),
+            dict(self.auth_headers(admin), Origin="https://evil.example"),
+        ):
+            response = client.put("/api/settings/repositories/acme-corp/Gamma/auto-approve", content=body, headers=headers)
+            self.assertEqual(response.status_code, 403, (headers, response.text))
+        anonymous = self.make_client()
+        response = anonymous.put("/api/settings/repositories/acme-corp/Gamma/auto-approve", content=body,
+                                 headers={"Content-Type": "application/json", "Origin": PUBLIC_URL})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
 
 
 # ---------------------------------------------------------------------------

@@ -6722,7 +6722,7 @@ def review_pr(
         # not its review is ever posted. Best effort, never raises; nothing without a key.
         approver.withdraw_stale(
             config=config, config_dir=config_path.parent, repo=client.repo, number=number,
-            head_sha=str(head_sha), log=log,
+            head_sha=str(head_sha), current_pr=lambda: client.get_pr(number), log=log,
         )
     # Whether this repository gets the visual outline and its UI diff: the
     # dashboard's per-repository choice, else visual_outline.repositories, else
@@ -7547,6 +7547,7 @@ def review_pr(
                 repo=client.repo,
                 number=number,
                 head_sha=str(head_sha),
+                base_ref=str((pr.get("base") or {}).get("ref") or ""),
                 pr_author=str((pr.get("user") or {}).get("login", "") or ""),
                 reasons=approver.blockers(
                     all_agents_succeeded=all_agents_succeeded,
@@ -7558,9 +7559,14 @@ def review_pr(
                     not_read=not_read,
                 ),
                 files_total=len(files),
+                # The approval is for this diff: a retarget or a base that moved under
+                # the same head gives another one.
+                reviewed_diff=approver.diff_identity(files),
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),
+                current_files=lambda: client.list_files(number),
+                reviewer_login=lambda: client.bot_login(),
                 version=version,
                 log=log,
             )
@@ -8120,6 +8126,16 @@ def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: b
         for repo in config["repositories"]:
             ok, detail = approver.repository_access(gh_bin, token, repo)
             print(f"approver key: {repo}: {'ok' if ok else 'NO ACCESS'} - {detail}")
+            if not ok:
+                continue
+            try:
+                branch = approver.gh(gh_bin, token, ["api", f"repos/{repo}", "--jq", ".default_branch"]).strip()
+                kept = approver.stale_approvals_kept(gh_bin, token, repo, branch)
+            except approver.ApproverError as exc:
+                print(f"approver key: {repo}: WARNING the branch rules cannot be read ({exc}); nothing is approved")
+                continue
+            print(f"approver key: {repo}@{branch}: "
+                  + (f"WARNING {kept}; nothing is approved there" if kept else "an approval does not outlive a push"))
     return True
 
 
@@ -8157,8 +8173,16 @@ def run_approver(args: argparse.Namespace) -> int:
         login = approver.approver_login(gh_bin, token)
         print(f"approver: {login} ({kind})")
         app = config.get("github_app") or {}
-        if str(app.get("bot_login", "")).lower() == login.lower():
-            raise ServiceError("the approver key belongs to the review bot itself; use another account's key")
+        if app:
+            reviewer = str(app.get("bot_login", ""))
+        else:
+            # Without an App the host's gh login posts the reviews.
+            whoami = run_command([gh_bin, "api", "user", "--jq", ".login"], timeout=30)
+            reviewer = whoami.stdout.strip() if whoami.returncode == 0 else ""
+        if reviewer and reviewer.lower() == login.lower():
+            raise ServiceError(
+                f"the approver key belongs to {login}, the account that posts the reviews; use another account's key"
+            )
         reachable = 0
         for repo in config["repositories"]:
             ok, detail = approver.repository_access(gh_bin, token, repo)

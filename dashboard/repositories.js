@@ -60,15 +60,17 @@ export function projectVisualOutline(raw) {
   };
 }
 
+/** `unreadable`: the choices saved here could not be read, so the service approves nothing. */
+const APPROVE_SOURCES = new Set(['dashboard', 'config', 'default', 'unreadable']);
+
 /** The repository's auto-approve switch, as the service reads it. `key` is
  *  whether the approver key is set on the host (null: unknown). */
 export function projectAutoApprove(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: source.enabled === true,
-    source: OUTLINE_SOURCES.has(source.source) ? source.source : 'default',
+    source: APPROVE_SOURCES.has(source.source) ? source.source : 'default',
     key: typeof source.key === 'boolean' ? source.key : null,
-    effective: source.effective === true,
   };
 }
 
@@ -80,6 +82,7 @@ export function describeAutoApprove(row) {
 /** Why an auto-approve switched on approves nothing, or null. */
 export function describeAutoApproveBlocker(row) {
   const approve = row && row.auto_approve ? row.auto_approve : projectAutoApprove(null);
+  if (approve.source === 'unreadable') return 'Auto-approve is suspended: the choices saved here could not be read.';
   if (!approve.enabled || approve.key !== false) return null;
   return 'Auto-approve is on but no approver key is set on the host (rol approver set), so nothing is approved.';
 }
@@ -90,6 +93,7 @@ export function autoApproveNotice(repo, payloadRow) {
 }
 
 export function describeOutlineSource(source) {
+  if (source === 'unreadable') return 'saved choice unreadable';
   if (source === 'dashboard') return 'set here';
   if (source === 'config') return 'config/reviewer.json';
   return 'config default';

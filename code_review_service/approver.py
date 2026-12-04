@@ -20,12 +20,15 @@ Standard library only; runs on Python 3.9.
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -99,15 +102,19 @@ def stored_repositories(stored: Any) -> Dict[str, Dict[str, bool]]:
 
 
 def repository_settings(
-    config: Dict[str, Any], repo: str, stored: Any = None, key_present: Optional[bool] = None
+    config: Dict[str, Any], repo: str, stored: Any = None, key_present: Optional[bool] = None,
+    readable: bool = True,
 ) -> Dict[str, Any]:
     """Whether ``repo`` is approved automatically, and where that answer came from.
 
-    ``source`` is ``dashboard``, ``config`` (``auto_approve.repositories``) or
-    ``default`` (``auto_approve.enabled``, true when absent). ``key`` says
-    whether the approver key file exists (None: not checked); ``effective`` is
-    the switch gated by the key.
+    ``source`` is ``dashboard``, ``config`` (``auto_approve.repositories``),
+    ``default`` (``auto_approve.enabled``, true when absent) or ``unreadable``:
+    the dashboard's choices could not be read (``readable`` False), and since
+    the dashboard may have switched the repository off, it is off. ``key`` says
+    whether the approver key file exists (None: not checked).
     """
+    if not readable:
+        return {"enabled": False, "source": "unreadable", "key": key_present}
     settings = block(config)
     saved = _lookup(stored_repositories(stored), repo) or {}
     configured = _lookup(settings.get("repositories"), repo) or {}
@@ -117,9 +124,7 @@ def repository_settings(
         enabled, source = configured["enabled"], "config"
     else:
         enabled, source = bool(settings.get("enabled", DEFAULT_ENABLED)), "default"
-    result: Dict[str, Any] = {"enabled": enabled, "source": source, "key": key_present}
-    result["effective"] = bool(enabled and key_present) if key_present is not None else enabled
-    return result
+    return {"enabled": enabled, "source": source, "key": key_present}
 
 
 def service_tree(config_dir: Path) -> Optional[Path]:
@@ -396,6 +401,51 @@ def repository_access(gh_bin: str, token: str, repo: str, **kwargs: Any) -> Tupl
     return True, "pull requests readable; the account has no write access, so its approval does not count toward required reviews"
 
 
+def stale_approvals_kept(gh_bin: str, token: str, repo: str, branch: str, **kwargs: Any) -> Optional[str]:
+    """Why an approval on ``branch`` would also cover later, unreviewed pushes, or None.
+
+    Reads the branch's active ruleset rules (``GET /repos/{repo}/rules/branches/{branch}``).
+    A ``pull_request`` rule that requires approvals but neither dismisses stale
+    approvals on push nor requires approval of the last push would let an
+    approval of this head unblock the next one before anything here can take it
+    back. Without such a rule an approval gates nothing, so it is safe. Classic
+    branch protection is not visible to the key and is not checked.
+    """
+    out = gh(gh_bin, token, [
+        "api", f"repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}",
+        "--jq", '[.[] | select(.type == "pull_request") | .parameters] | @json',
+    ], **kwargs)
+    try:
+        rules = json.loads(out.strip() or "[]")
+    except ValueError:
+        rules = None
+    if not isinstance(rules, list):
+        raise ApproverError(f"GitHub returned no readable rules for {branch}")
+    gated = [rule for rule in rules if isinstance(rule, dict) and int(rule.get("required_approving_review_count") or 0) > 0]
+    if not gated:
+        return None
+    if any(rule.get("dismiss_stale_reviews_on_push") is True or rule.get("require_last_push_approval") is True
+           for rule in rules if isinstance(rule, dict)):
+        return None
+    return (f"the ruleset on {branch} requires an approval but keeps it on later pushes: turn on "
+            "\"Dismiss stale pull request approvals when new commits are pushed\"")
+
+
+def diff_identity(files: List[Dict[str, Any]]) -> str:
+    """One hash of a pull request's changed files and their patches, as GitHub lists them.
+
+    The same head can carry another diff (the PR was retargeted, or a stacked
+    parent landed in its base); approval is for the diff the agents read.
+    """
+    digest = hashlib.sha256()
+    for item in sorted(files, key=lambda f: (str(f.get("filename") or ""), str(f.get("previous_filename") or ""))):
+        patch = str(item.get("patch") or "")
+        row = [str(item.get(key) or "") for key in ("filename", "previous_filename", "status", "sha", "additions", "deletions")]
+        row.append(hashlib.sha256(patch.encode("utf-8", "replace")).hexdigest())
+        digest.update(json.dumps(row).encode("utf-8"))
+    return digest.hexdigest()
+
+
 # --------------------------------------------------------------- the decision
 
 
@@ -418,9 +468,7 @@ def blockers(
     if required_failed:
         reasons.append("a required reviewer failed")
     if not_read:
-        counts: Dict[str, int] = {}
-        for _, reason in not_read:
-            counts[reason] = counts.get(reason, 0) + 1
+        counts = collections.Counter(reason for _, reason in not_read)
         detail = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
         reasons.append(f"{len(not_read)} changed file(s) not reviewed in full ({detail})")
     return reasons
@@ -470,6 +518,7 @@ def withdraw_stale(
     repo: str,
     number: int,
     head_sha: str,
+    current_pr: Callable[[], Dict[str, Any]],
     log: Callable[[str], None],
     runner: Callable[..., Any] = subprocess.run,
 ) -> str:
@@ -478,13 +527,17 @@ def withdraw_stale(
     An approval covers only the commit whose review passed. Whether or not
     this head's review is ever posted, an approval of an earlier head no longer
     stands for the pull request (GitHub keeps it unless a ruleset dismisses
-    stale approvals). Runs whenever a key exists, whatever the switch says.
-    Returns a log-ready note ("" when nothing was dismissed); never raises.
+    stale approvals). Runs whenever a key exists, whatever the switch says, and
+    only while ``head_sha`` is still the PR's head: a queued review of an older
+    head must not take back the approval of a newer one. Returns a note (""
+    when nothing was dismissed); never raises.
     """
     prefix = f"{repo} pr #{number}"
     try:
         token, _ = _usable_token(config, config_dir, prefix, log)
         if token is None:
+            return ""
+        if _head(current_pr()) != head_sha:
             return ""
         gh_bin = str(config.get("gh_bin", "gh"))
         login = approver_login(gh_bin, token, runner=runner)
@@ -507,6 +560,14 @@ def withdraw_stale(
         return ""
 
 
+def _head(pr: Dict[str, Any]) -> str:
+    return str(((pr.get("head") or {}).get("sha")) or "")
+
+
+def _base(pr: Dict[str, Any]) -> str:
+    return str(((pr.get("base") or {}).get("ref")) or "")
+
+
 def settle(
     *,
     config: Dict[str, Any],
@@ -514,11 +575,15 @@ def settle(
     repo: str,
     number: int,
     head_sha: str,
+    base_ref: str,
     pr_author: str,
     reasons: List[str],
     files_total: Optional[int],
+    reviewed_diff: str,
     stored: Any,
     current_pr: Callable[[], Dict[str, Any]],
+    current_files: Callable[[], List[Dict[str, Any]]],
+    reviewer_login: Callable[[], str],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool = True,
@@ -530,14 +595,16 @@ def settle(
     comment ("" when there is nothing to say). Never raises: approval is best
     effort after the review is already posted.
 
-    ``stored_readable`` False means the dashboard's choices could not be read:
-    the switch is then unknown and nothing is approved (dismissal still runs).
+    The approval is for exactly what was reviewed: ``head_sha`` on ``base_ref``
+    with the diff ``reviewed_diff`` (diff_identity of the files the review
+    listed). ``stored_readable`` False means the dashboard's choices could not
+    be read: the switch is then off (dismissal still runs).
     """
     prefix = f"{repo} pr #{number}"
     try:
         return _settle(
-            config, config_dir, repo, number, head_sha, pr_author, reasons, files_total, stored,
-            current_pr, version, log, stored_readable, runner, prefix,
+            config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
+            stored, current_pr, current_files, reviewer_login, version, log, stored_readable, runner, prefix,
         )
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -553,26 +620,30 @@ def _settle(
     repo: str,
     number: int,
     head_sha: str,
+    base_ref: str,
     pr_author: str,
     reasons: List[str],
     files_total: Optional[int],
+    reviewed_diff: str,
     stored: Any,
     current_pr: Callable[[], Dict[str, Any]],
+    current_files: Callable[[], List[Dict[str, Any]]],
+    reviewer_login: Callable[[], str],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool,
     runner: Callable[..., Any],
     prefix: str,
 ) -> str:
-    enabled = repository_settings(config, repo, stored)["enabled"]
-    if not reasons and not enabled:
+    settings = repository_settings(config, repo, stored, readable=stored_readable)
+    if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
         return ""
     token, problem = _usable_token(config, config_dir, prefix, log)
     if problem:
         return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
     if token is None:
         # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
-        if not reasons:
+        if not reasons and settings["enabled"]:
             log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
                 f"at {token_path(config, config_dir)} (approver set)")
         return ""
@@ -580,8 +651,7 @@ def _settle(
     kwargs = {"runner": runner}
     login = approver_login(gh_bin, token, **kwargs)
     current = current_pr()
-    current_head = str(((current.get("head") or {}).get("sha")) or "")
-    moved = current_head != head_sha or current.get("state") not in (None, "open")
+    moved = _head(current) != head_sha or current.get("state") not in (None, "open")
     if reasons:
         # A failing head takes back every approval the approver gave on the PR,
         # whatever the switch says now: an approval stands only for a head that passed.
@@ -597,14 +667,19 @@ def _settle(
             return (f"An earlier approval by {login} could not be dismissed ({failures[0]}); "
                     "dismiss it by hand, this head did not pass.")
         return f"Dismissed {dismissed} earlier approval(s) by {login}: this head did not pass." if dismissed else ""
-    if not stored_readable:
+    if settings["source"] == "unreadable":
         # The dashboard may have switched this repository off; unknown is not on.
         log(f"{prefix}: not approved: the dashboard's auto-approve choices could not be read")
         return "Not approved: the dashboard's auto-approve choices could not be read."
+    reviewer = str(reviewer_login() or "")
+    if reviewer and reviewer.lower() == login.lower():
+        return f"Not approved: the approver key belongs to {login}, the account that posts the reviews."
     if pr_author and pr_author.lower() == login.lower():
         return f"Not approved: {login} (the approver account) opened this pull request."
     if moved:
         return "Not approved: the pull request moved on since this review (new head, closed or merged)."
+    if _base(current) != base_ref:
+        return f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}."
     if current.get("draft") is True:
         return "Not approved: the pull request is a draft."
     # GitHub lists at most 3000 files of a pull request: a list shorter than
@@ -612,19 +687,41 @@ def _settle(
     changed = current.get("changed_files")
     if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
         return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
+    # The same head can carry another diff (a stacked parent landed in the base).
+    if diff_identity(current_files()) != reviewed_diff:
+        return "Not approved: the pull request's diff changed since this review (its base moved)."
+    kept = stale_approvals_kept(gh_bin, token, repo, base_ref, **kwargs)
+    if kept:
+        return f"Not approved: {kept}."
     if any(review.get("commit_id") == head_sha
            for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
     posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
     log(f"{prefix}: approved {head_sha[:12]} as {login}")
-    # A push between the check above and the POST: the approval must not cover the new head.
-    after = current_pr()
-    after_head = str(((after.get("head") or {}).get("sha")) or "")
-    if after_head != head_sha and isinstance(posted.get("id"), int):
-        dismiss(gh_bin, token, repo, number, int(posted["id"]),
-                f"Review of Legends: the head moved to {after_head[:12]} while {head_sha[:12]} was being approved.",
-                **kwargs)
-        log(f"{prefix}: withdrew the approval of {head_sha[:12]}: the head moved to {after_head[:12]}")
-        return f"Approval withdrawn: the head moved to {after_head[:12]} while {head_sha[:12]} was being approved."
+    # A push or a retarget between the checks above and the POST: the approval
+    # must not cover what was not reviewed. When that cannot be confirmed, it is
+    # taken back too.
+    try:
+        after = current_pr()
+        why = ""
+        if _head(after) != head_sha:
+            why = f"the head moved to {_head(after)[:12]}"
+        elif _base(after) != base_ref:
+            why = f"the pull request now targets {_base(after)}"
+    except Exception as exc:  # noqa: BLE001 - unknown is treated as moved
+        why = f"the pull request could not be read again ({exc})"
+    if why:
+        posted_id = posted.get("id")
+        try:
+            if not isinstance(posted_id, int):
+                raise ApproverError("GitHub returned no id for the approval")
+            dismiss(gh_bin, token, repo, number, posted_id,
+                    f"Review of Legends: {why} while {head_sha[:12]} was being approved.", **kwargs)
+        except ApproverError as exc:
+            log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it: {exc}")
+            return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn ({exc}): "
+                    "dismiss it by hand.")
+        log(f"{prefix}: withdrew the approval of {head_sha[:12]}: {why}")
+        return f"Approval withdrawn: {why} while {head_sha[:12]} was being approved."
     url = str(posted.get("html_url") or "")
     return f"Approved by {login} at {head_sha[:12]}." + (f" {url}" if url else "")
