@@ -4046,6 +4046,9 @@ class RepositorySettingsTest(AppTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
         outlines = [row.pop("visual_outline") for row in payload["repositories"]]
+        approvals = [row.pop("auto_approve") for row in payload["repositories"]]
+        # On by default; no approver key next to the test config.
+        self.assertEqual(approvals[0], {"enabled": True, "source": "default", "key": False})
         self.assertEqual(outlines[0], {
             "enabled": False, "enabled_source": "default", "ui_diff": False, "ui_diff_source": "default",
             "ui_diff_available": False, "ui_diff_config": False, "ui_diff_effective": False,
@@ -4517,6 +4520,138 @@ class RepositoryVisualOutlineTest(AppTestCase):
         self.assertEqual(response.status_code, 403)
         self.assertTrue(admin)
         self.assertEqual(self.store.calls_named("set_setting"), [])
+
+
+class RepositoryAutoApproveTest(AppTestCase):
+    """The per-repository auto-approve switch (store key auto_approve_repositories)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config_path.write_text(json.dumps({
+            "repositories": ["acme-corp/Gamma", "acme-corp/review-of-legends"],
+            "agents": [
+                {"id": "a", "prompt_path": "../agents/a.md"},
+                {"id": "b", "prompt_path": "../agents/b.md"},
+                {"id": "c", "prompt_path": "../agents/c.md"},
+            ],
+            "gh_bin": "gh",
+            "auto_approve": {"repositories": {"acme-corp/review-of-legends": {"enabled": False}}},
+        }), encoding="utf-8")
+
+    def put(self, client: TestClient, identity: dict[str, Any], repo: str, body: Any):
+        return client.put(
+            f"/api/settings/repositories/{repo}/auto-approve", content=json.dumps(body), headers=self.auth_headers(identity)
+        )
+
+    def rows(self, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return {row["repo"]: row["auto_approve"] for row in payload["repositories"]}
+
+    def test_the_list_says_each_switch_its_source_and_whether_the_key_is_set(self) -> None:
+        client = self.make_client()
+        self.login(client)
+        rows = self.rows(client.get("/api/settings/repositories").json())
+        self.assertEqual(rows["acme-corp/Gamma"], {"enabled": True, "source": "default", "key": False})
+        self.assertEqual((rows["acme-corp/review-of-legends"]["enabled"], rows["acme-corp/review-of-legends"]["source"]),
+                         (False, "config"))
+        key = self.config_path.parent / "approver.token"
+        key.write_text("github_pat_" + "X" * 40)
+        key.chmod(0o600)
+        rows = self.rows(client.get("/api/settings/repositories").json())
+        self.assertEqual((rows["acme-corp/Gamma"]["key"], rows["acme-corp/Gamma"]["enabled"]), (True, True))
+
+    def test_admin_switches_one_repository_and_back_to_the_config(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        response = self.put(client, identity, "acme-corp/gamma", {"enabled": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["updated"], "acme-corp/Gamma")
+        self.assertEqual(self.rows(payload)["acme-corp/Gamma"]["source"], "dashboard")
+        key, value, updated_by = self.store.calls_named("set_setting")[-1][1]
+        self.assertEqual((key, updated_by), ("auto_approve_repositories", ADMIN_EMAIL))
+        self.assertEqual(value, {"repositories": {"acme-corp/Gamma": {"enabled": False}}})
+        listed = self.rows(client.get("/api/settings/repositories").json())
+        self.assertEqual((listed["acme-corp/Gamma"]["enabled"], listed["acme-corp/Gamma"]["source"]), (False, "dashboard"))
+
+        # The config's off can be overridden on, and each repository keeps its own choice.
+        response = self.put(client, identity, "acme-corp/review-of-legends", {"enabled": True})
+        self.assertEqual(self.store.calls_named("set_setting")[-1][1][1], {"repositories": {
+            "acme-corp/Gamma": {"enabled": False}, "acme-corp/review-of-legends": {"enabled": True},
+        }})
+        response = self.put(client, identity, "acme-corp/Gamma", {"enabled": None})
+        self.assertEqual(self.store.calls_named("set_setting")[-1][1][1],
+                         {"repositories": {"acme-corp/review-of-legends": {"enabled": True}}})
+        response = self.put(client, identity, "acme-corp/review-of-legends", {"enabled": None})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "auto_approve_repositories")
+        row = self.rows(response.json())["acme-corp/review-of-legends"]
+        self.assertEqual((row["enabled"], row["source"]), (False, "config"))
+
+    def test_bad_requests_and_viewers_change_nothing(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        for body in ({}, {"enabled": "yes"}, {"enabled": True, "ui_diff": True}, [True]):
+            response = self.put(client, identity, "acme-corp/Gamma", body)
+            self.assertEqual(response.status_code, 400, (body, response.text))
+        self.assertEqual(self.put(client, identity, "acme-corp/Unknown", {"enabled": True}).status_code, 404)
+        viewer_client = self.make_client()
+        self.oauth.token = {"access_token": "at", "userinfo": dict(VIEWER_USERINFO)}
+        viewer = self.login(viewer_client)
+        self.assertEqual(self.put(viewer_client, viewer, "acme-corp/Gamma", {"enabled": False}).status_code, 403)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+
+    def test_unreadable_saved_choices_show_the_config_and_say_so(self) -> None:
+        class Unreadable(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "auto_approve_repositories":
+                    raise OSError("disk I/O error")
+                return super().get_setting(key)
+
+        self.store = Unreadable()
+        client = self.make_client()
+        self.login(client)
+        key = self.config_path.parent / "approver.token"
+        key.write_text("github_pat_" + "X" * 40)
+        key.chmod(0o600)
+        payload = client.get("/api/settings/repositories").json()
+        self.assertEqual(payload["error"], dashboard_web.AUTO_APPROVE_SETTINGS_UNREADABLE)
+        self.assertIn("approves nothing", payload["error"])
+        # Unknown is off, as the service reads it, even with a key and the config's on.
+        self.assertEqual(self.rows(payload)["acme-corp/Gamma"], {"enabled": False, "source": "unreadable", "key": True})
+
+    def test_a_change_needs_the_saved_choices_it_edits(self) -> None:
+        """Read as empty, the write would drop other repositories' saved choices."""
+        class Unreadable(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "auto_approve_repositories":
+                    raise OSError("disk I/O error")
+                return super().get_setting(key)
+
+        self.store = Unreadable()
+        client = self.make_client()
+        identity = self.login(client)
+        response = self.put(client, identity, "acme-corp/Gamma", {"enabled": True})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
+
+    def test_the_mutation_guards_protect_the_switch(self) -> None:
+        client = self.make_client()
+        admin = self.login(client)
+        body = json.dumps({"enabled": False})
+        for headers in (
+            {"Origin": PUBLIC_URL, "Content-Type": "application/json"},  # no CSRF token
+            dict(self.auth_headers(admin), **{"X-CSRF-Token": "not-the-token"}),
+            dict(self.auth_headers(admin), Origin="https://evil.example"),
+        ):
+            response = client.put("/api/settings/repositories/acme-corp/Gamma/auto-approve", content=body, headers=headers)
+            self.assertEqual(response.status_code, 403, (headers, response.text))
+        anonymous = self.make_client()
+        response = anonymous.put("/api/settings/repositories/acme-corp/Gamma/auto-approve", content=body,
+                                 headers={"Content-Type": "application/json", "Origin": PUBLIC_URL})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@ export function projectRepositoryRow(row) {
     // Why the service skips it (too few agents for the quorum), if it does.
     problem: text(row.problem, 300),
     visual_outline: projectVisualOutline(row.visual_outline),
+    auto_approve: projectAutoApprove(row.auto_approve),
   };
 }
 
@@ -59,7 +60,40 @@ export function projectVisualOutline(raw) {
   };
 }
 
+/** `unreadable`: the choices saved here could not be read, so the service approves nothing. */
+const APPROVE_SOURCES = new Set(['dashboard', 'config', 'default', 'unreadable']);
+
+/** The repository's auto-approve switch, as the service reads it. `key` is
+ *  whether the approver key is set on the host (null: unknown). */
+export function projectAutoApprove(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: source.enabled === true,
+    source: APPROVE_SOURCES.has(source.source) ? source.source : 'default',
+    key: typeof source.key === 'boolean' ? source.key : null,
+  };
+}
+
+export function describeAutoApprove(row) {
+  const approve = row && row.auto_approve ? row.auto_approve : projectAutoApprove(null);
+  return `Auto-approve: ${approve.enabled ? 'on' : 'off'} (${describeOutlineSource(approve.source)})`;
+}
+
+/** Why an auto-approve switched on approves nothing, or null. */
+export function describeAutoApproveBlocker(row) {
+  const approve = row && row.auto_approve ? row.auto_approve : projectAutoApprove(null);
+  if (approve.source === 'unreadable') return 'Auto-approve is suspended: the choices saved here could not be read.';
+  if (!approve.enabled || approve.key !== false) return null;
+  return 'Auto-approve is on but no approver key is set on the host (rol approver set), so nothing is approved.';
+}
+
+export function autoApproveNotice(repo, payloadRow) {
+  if (!payloadRow) return `Saved the auto-approve setting for ${repo}. The next posted review uses it.`;
+  return `Saved for ${repo}: ${describeAutoApprove(payloadRow)}. The next posted review uses it.`;
+}
+
 export function describeOutlineSource(source) {
+  if (source === 'unreadable') return 'saved choice unreadable';
   if (source === 'dashboard') return 'set here';
   if (source === 'config') return 'config/reviewer.json';
   return 'config default';
@@ -183,7 +217,8 @@ export function repositoryActionError(described, action) {
   return {
     ...described,
     title: action === 'remove' ? 'The repository was not removed'
-      : action === 'outline' ? 'The visual outline setting was not changed' : 'The repository was not added',
+      : action === 'outline' ? 'The visual outline setting was not changed'
+        : action === 'approve' ? 'The auto-approve setting was not changed' : 'The repository was not added',
     recovery: described.status >= 500 && !described.detail ? 'Reload the list to see what is in effect, then try again.' : '',
   };
 }

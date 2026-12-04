@@ -1,0 +1,981 @@
+"""Auto-approve through the approver key (code_review_service/approver.py).
+
+A passing posted review approves the reviewed head as a second account, with
+that account's key, through gh; a failing one dismisses that account's earlier
+approvals. Per repository on by default; nothing happens without the key.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+from code_review_service import approver
+from code_review_service import service as svc
+
+HEAD = "a" * 40
+OLD = "b" * 40
+FINE = "github_pat_" + "X" * 40
+CLASSIC = "ghp_" + "Y" * 36
+
+
+class FakeGh:
+    """Stands in for subprocess.run: answers the gh api calls approver makes."""
+
+    def __init__(self, login: str = "approver-bot", reviews: Optional[List[Dict[str, Any]]] = None,
+                 fail: Optional[Dict[str, str]] = None, rules: Optional[List[Dict[str, Any]]] = None,
+                 reviews_after_post: Optional[List[Dict[str, Any]]] = None) -> None:
+        self.login = login
+        self.reviews = reviews or []
+        self.fail = fail or {}
+        self.rules = rules or []
+        self.reviews_after_post = reviews_after_post
+        self.post_tried = False
+        self.calls: List[Dict[str, Any]] = []
+
+    def __call__(self, argv, input=None, env=None, **kwargs):  # noqa: A002 - subprocess.run's name
+        args = argv[1:]
+        self.calls.append({"args": args, "input": input, "env": env})
+        if "--method" in args and "POST" in args:
+            self.post_tried = True
+        for needle, message in self.fail.items():
+            if needle in " ".join(args):
+                return subprocess.CompletedProcess(argv, 1, "", f"gh: {message}")
+        path = args[1] if args[:1] == ["api"] and len(args) > 1 and not args[1].startswith("--") else (
+            args[3] if len(args) > 3 else ""
+        )
+        if args[:2] == ["api", "user"]:
+            return subprocess.CompletedProcess(argv, 0, self.login + "\n", "")
+        if "/rules/branches/" in path:
+            # gh --paginate --jq: one pull_request rule per line, across every page.
+            return subprocess.CompletedProcess(argv, 0, "".join(json.dumps(rule) + "\n" for rule in self.rules), "")
+        if "/reviews?per_page=100" in path:
+            reviews = self.reviews_after_post if self.post_tried and self.reviews_after_post is not None else self.reviews
+            lines = "".join(json.dumps(review) + "\n" for review in reviews)
+            return subprocess.CompletedProcess(argv, 0, lines, "")
+        if "--method" in args and "POST" in args:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"id": 99, "html_url": "https://github.com/x/y/pull/7#r"}), "")
+        if "--method" in args and "PUT" in args:
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+        if path.endswith("/pulls?per_page=1"):
+            return subprocess.CompletedProcess(argv, 0, "0\n", "")
+        return subprocess.CompletedProcess(argv, 0, "true\n", "")
+
+    def posts(self) -> List[Dict[str, Any]]:
+        return [json.loads(call["input"]) for call in self.calls if "POST" in call["args"]]
+
+    def dismissed(self) -> List[str]:
+        return [call["args"][3] for call in self.calls if "PUT" in call["args"]]
+
+
+class SettingsTest(unittest.TestCase):
+    def test_on_by_default_even_without_a_block(self) -> None:
+        settings = approver.repository_settings({}, "o/r")
+        self.assertEqual((settings["enabled"], settings["source"]), (True, "default"))
+
+    def test_dashboard_beats_config_beats_default(self) -> None:
+        config = {"auto_approve": {"enabled": False, "repositories": {"O/R": {"enabled": True}}}}
+        self.assertEqual(approver.repository_settings(config, "o/r")["source"], "config")
+        self.assertTrue(approver.repository_settings(config, "o/r")["enabled"])
+        self.assertFalse(approver.repository_settings(config, "o/other")["enabled"])
+        stored = {"repositories": {"o/r": {"enabled": False}}}
+        settings = approver.repository_settings(config, "o/r", stored)
+        self.assertEqual((settings["enabled"], settings["source"]), (False, "dashboard"))
+
+    def test_unreadable_dashboard_choices_are_off(self) -> None:
+        settings = approver.repository_settings({}, "o/r", None, key_present=True, readable=False)
+        self.assertEqual(settings, {"enabled": False, "source": "unreadable", "key": True})
+
+    def test_validate_refuses_malformed_blocks(self) -> None:
+        base = {"repositories": ["o/r"]}
+        for block in (
+            [],
+            {"enabled": "yes"},
+            {"token_path": ""},
+            {"unknown": 1},
+            {"repositories": []},
+            {"repositories": {"o/typo": {"enabled": True}}},
+            {"repositories": {"o/r": {"enabled": "on"}}},
+            {"repositories": {"o/r": {"other": True}}},
+        ):
+            with self.assertRaises(ValueError, msg=block):
+                approver.validate(dict(base, auto_approve=block))
+        approver.validate(dict(base, auto_approve={"_comment": "x", "enabled": False, "repositories": {"O/R": {"enabled": True}}}))
+
+    def test_load_config_rejects_a_bad_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reviewer.json"
+            path.write_text(json.dumps({
+                "repositories": ["o/r"],
+                "agents": [{"id": i, "prompt_path": "x"} for i in "abc"],
+                "auto_approve": {"repositories": {"o/typo": {"enabled": True}}},
+            }), encoding="utf-8")
+            with self.assertRaises(svc.ServiceError):
+                svc.load_config(path)
+
+    def test_validate_stored_keeps_listed_repositories_only(self) -> None:
+        value = approver.validate_stored({"repositories": {"o/R": {"enabled": False}}}, ["o/r"])
+        self.assertEqual(value, {"repositories": {"o/r": {"enabled": False}}})
+        for bad in ({"repositories": {"o/x": {"enabled": True}}}, {"repositories": {"o/r": {}}}, {"x": {}}):
+            with self.assertRaises(ValueError):
+                approver.validate_stored(bad, ["o/r"])
+
+    def test_shipped_config_turns_it_on(self) -> None:
+        config = json.loads((Path(__file__).resolve().parents[1] / "config" / "reviewer.json").read_text())
+        self.assertIs(config["auto_approve"]["enabled"], True)
+        approver.validate(config)
+
+
+class KeyFileTest(unittest.TestCase):
+    def test_written_private_and_read_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sub" / "approver.token"
+            approver.write_token(path, FINE + "\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(approver.read_token(path), FINE)
+            self.assertTrue(approver.clear_token(path))
+            self.assertIsNone(approver.read_token(path))
+            self.assertFalse(approver.clear_token(path))
+
+    def test_a_file_others_can_read_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "approver.token"
+            path.write_text(FINE)
+            os.chmod(path, 0o644)
+            with self.assertRaises(approver.ApproverError) as caught:
+                approver.read_token(path)
+            self.assertIn("chmod 600", str(caught.exception))
+            self.assertNotIn(FINE, str(caught.exception))
+
+    def test_malformed_keys_are_refused(self) -> None:
+        for text in ("", "short", "two words " + FINE, FINE + "\n" + FINE):
+            with self.assertRaises(approver.ApproverError):
+                approver.check_token_text(text)
+
+    def test_token_path_is_relative_to_the_config(self) -> None:
+        self.assertEqual(approver.token_path({}, Path("/etc/rol")), Path("/etc/rol/approver.token").resolve())
+        config = {"auto_approve": {"token_path": "/srv/keys/a.token"}}
+        self.assertEqual(approver.token_path(config, Path("/etc/rol")), Path("/srv/keys/a.token").resolve())
+
+    def test_the_default_key_never_lands_in_an_installed_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "code_review_service").mkdir(parents=True)
+            (tree / "config").mkdir()
+            default = approver.token_path({}, tree / "config")
+            self.assertEqual(default, (Path.home() / ".config/review-of-legends/approver.token").resolve())
+            self.assertFalse(approver.inside_tree(default, tree / "config"))
+            inside = approver.token_path({"auto_approve": {"token_path": "approver.token"}}, tree / "config")
+            self.assertTrue(approver.inside_tree(inside, tree / "config"))
+
+
+class GhTest(unittest.TestCase):
+    def test_gh_gets_the_key_and_nothing_else_from_the_daemon(self) -> None:
+        fake = FakeGh()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "host-token", "ROL_SECRET": "s"}):
+            approver.approver_login("gh", FINE, runner=fake)
+        env = fake.calls[0]["env"]
+        self.assertEqual(env["GH_TOKEN"], FINE)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertNotIn("ROL_SECRET", env)
+        # A private, empty gh config: the host's gh login is never read or changed.
+        self.assertEqual(env["GH_CONFIG_DIR"], env["HOME"])
+        self.assertNotEqual(env["GH_CONFIG_DIR"], os.path.expanduser("~/.config/gh"))
+        self.assertFalse(os.path.exists(env["GH_CONFIG_DIR"]), "the private config is removed after the call")
+
+    def test_a_failure_carries_the_status_and_never_the_key(self) -> None:
+        def runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", f"gh: Unprocessable {FINE} (HTTP 422)")
+
+        with self.assertRaises(approver.ApproverError) as caught:
+            approver.gh("gh", FINE, ["api", "user"], runner=runner)
+        self.assertEqual(caught.exception.status, 422)
+        self.assertNotIn(FINE, str(caught.exception))
+
+    def test_a_missing_gh_is_an_approver_error(self) -> None:
+        with self.assertRaises(approver.ApproverError):
+            approver.gh("/nonexistent/gh-binary", FINE, ["api", "user"])
+
+    def test_approve_pins_the_reviewed_commit(self) -> None:
+        fake = FakeGh()
+        approver.approve("gh", FINE, "o/r", 7, HEAD, "ok", runner=fake)
+        self.assertEqual(fake.posts(), [{"commit_id": HEAD, "event": "APPROVE", "body": "ok"}])
+        self.assertIn("repos/o/r/pulls/7/reviews", fake.calls[0]["args"])
+
+
+class SettleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.config: Dict[str, Any] = {"repositories": ["o/r"]}
+        self.logs: List[str] = []
+        self.pr = {"head": {"sha": HEAD}, "base": {"ref": "main"}, "state": "open", "draft": False, "changed_files": 3}
+        self.files = [{"filename": f"f{i}.py", "status": "modified", "sha": "s", "patch": "+x"} for i in range(3)]
+        self.listed = list(self.files)
+        self.reviewer = "review-bot[bot]"
+        self.gate: Optional[str] = None
+
+    def key(self) -> None:
+        approver.write_token(self.dir / "approver.token", FINE)
+
+    def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3,
+               stored_readable: bool = True, current_pr=None) -> str:
+        return approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author=author, reasons=list(reasons), files_total=files_total,
+            reviewed_diff=approver.diff_identity(self.files), stored=stored,
+            current_pr=current_pr or (lambda: self.pr), current_files=lambda: self.listed,
+            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
+            log=self.logs.append, stored_readable=stored_readable, runner=fake,
+        )
+
+    def test_a_passing_review_is_approved_at_its_head(self) -> None:
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual([post["commit_id"] for post in fake.posts()], [HEAD])
+        self.assertEqual(fake.posts()[0]["event"], "APPROVE")
+        self.assertIn("Approved by approver-bot", note)
+
+    def test_already_approved_at_this_head_is_not_approved_again(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "Approver-Bot"}])
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("Already approved", note)
+
+    def test_an_approval_of_an_older_head_does_not_count(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.settle(fake)
+        self.assertEqual(len(fake.posts()), 1)
+
+    def test_nothing_is_approved_when_the_pr_moved_on(self) -> None:
+        self.key()
+        base = dict(self.pr)
+        for change in ({"head": {"sha": OLD}}, {"state": "closed"}, {"draft": True}, {"base": {"ref": "develop"}}):
+            self.pr = dict(base, **change)
+            fake = FakeGh()
+            note = self.settle(fake)
+            self.assertEqual(fake.posts(), [], change)
+            self.assertTrue(note.startswith("Not approved"), note)
+
+    def test_a_file_list_shorter_than_the_pr_is_not_approved(self) -> None:
+        """GitHub lists at most 3000 files: a review that saw fewer than the PR has reviewed part of it."""
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, files_total=2)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("2 of the 3 changed files", note)
+
+    def test_the_approver_does_not_approve_its_own_pull_request(self) -> None:
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, author="APPROVER-BOT")
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("opened this pull request", note)
+
+    def test_a_failing_review_dismisses_the_approvers_approvals_only(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[
+            {"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"},
+            {"id": 2, "state": "APPROVED", "commit_id": OLD, "login": "a-person"},
+            {"id": 3, "state": "COMMENTED", "commit_id": HEAD, "login": "approver-bot"},
+        ])
+        note = self.settle(fake, reasons=["a P0/P1 finding"])
+        self.assertEqual(fake.posts(), [])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertIn("Dismissed 1", note)
+        dismissal = [json.loads(call["input"]) for call in fake.calls if "PUT" in call["args"]][0]
+        self.assertEqual(dismissal["event"], "DISMISS")
+        self.assertIn("a P0/P1 finding", dismissal["message"])
+
+    def test_a_failing_review_of_a_head_that_moved_on_dismisses_nothing(self) -> None:
+        self.key()
+        self.pr = {"head": {"sha": OLD}, "state": "open"}
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.assertEqual(self.settle(fake, reasons=["a P0/P1 finding"]), "")
+        self.assertEqual(fake.dismissed(), [])
+
+    def test_a_refused_dismissal_is_said(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}],
+                      fail={"dismissals": "Forbidden (HTTP 403)"})
+        note = self.settle(fake, reasons=["not every agent finished"])
+        self.assertIn("could not be dismissed", note)
+
+    def test_switched_off_approves_nothing_but_still_takes_back_on_fail(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.assertEqual(self.settle(fake, stored={"repositories": {"o/r": {"enabled": False}}}), "")
+        self.config["auto_approve"] = {"enabled": False}
+        self.assertEqual(self.settle(fake), "")
+        self.assertEqual(fake.calls, [], "a passing head with the switch off calls nothing")
+        # An approval given while it was on does not outlive a failing head.
+        note = self.settle(fake, reasons=["a P0/P1 finding"])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertIn("Dismissed 1", note)
+
+    def test_unreadable_dashboard_choices_approve_nothing(self) -> None:
+        """The dashboard may have switched the repository off: unknown is not the config's on."""
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, stored_readable=False)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("could not be read", note)
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.settle(fake, reasons=["a P0/P1 finding"], stored_readable=False)
+        self.assertEqual(len(fake.dismissed()), 1, "dismissal does not need the switch")
+
+    def test_a_push_during_the_approval_withdraws_it(self) -> None:
+        self.key()
+        reads = [dict(self.pr), dict(self.pr, head={"sha": OLD})]
+        fake = FakeGh()
+        note = self.settle(fake, current_pr=lambda: reads.pop(0))
+        self.assertEqual(len(fake.posts()), 1)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/99/dismissals"])
+        self.assertIn("Approval withdrawn", note)
+
+    def test_an_unconfirmed_head_after_the_post_withdraws_the_approval(self) -> None:
+        self.key()
+        reads: List[Any] = [dict(self.pr)]
+
+        def current() -> Dict[str, Any]:
+            if reads:
+                return reads.pop(0)
+            raise RuntimeError("HTTP 502")
+
+        fake = FakeGh()
+        note = self.settle(fake, current_pr=current)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/99/dismissals"])
+        self.assertIn("could not be read again", note)
+
+    def test_a_withdrawal_that_fails_says_the_approval_still_stands(self) -> None:
+        self.key()
+        reads = [dict(self.pr), dict(self.pr, head={"sha": OLD})]
+        fake = FakeGh(fail={"dismissals": "Forbidden (HTTP 403)"})
+        note = self.settle(fake, current_pr=lambda: reads.pop(0))
+        self.assertEqual(len(fake.posts()), 1)
+        self.assertIn("could not be withdrawn", note)
+        self.assertIn("dismiss it by hand", note)
+
+    def test_a_retarget_dismisses_this_heads_earlier_approval(self) -> None:
+        """The head is the same, the diff is not: an approval of it covers what was not reviewed."""
+        self.key()
+        self.pr = dict(self.pr, base={"ref": "develop"})
+        fake = FakeGh(reviews=[{"id": 4, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/4/dismissals"])
+        self.assertIn("now targets develop", note)
+        self.pr = dict(self.pr, base={"ref": "main"})
+        self.listed = [dict(self.files[0], patch="+y")] + self.files[1:]
+        fake = FakeGh(reviews=[{"id": 4, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        self.assertIn("Dismissed 1", self.settle(fake))
+
+    def test_a_diff_that_changed_under_the_same_head_is_not_approved(self) -> None:
+        """Retargeted, or a stacked parent landed in the base: same head, another diff."""
+        self.key()
+        self.listed = [dict(self.files[0], patch="+y")] + self.files[1:]
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("diff changed", note)
+
+    def test_a_post_with_an_unknown_outcome_is_reconciled(self) -> None:
+        self.key()
+        landed = [{"id": 5, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}]
+        fake = FakeGh(fail={"--method POST": "Bad Gateway (HTTP 502)"}, reviews_after_post=landed)
+        note = self.settle(fake)
+        self.assertIn("Approved by approver-bot", note)
+        # It landed, then the head moved: the found approval is the one withdrawn.
+        reads = [dict(self.pr), dict(self.pr, head={"sha": OLD})]
+        fake = FakeGh(fail={"--method POST": "Bad Gateway (HTTP 502)"}, reviews_after_post=landed)
+        self.settle(fake, current_pr=lambda: reads.pop(0))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/5/dismissals"])
+        # Not listed (yet): still unknown, never "not approved".
+        fake = FakeGh(fail={"--method POST": "Bad Gateway (HTTP 502)"}, reviews_after_post=[])
+        note = self.settle(fake)
+        self.assertIn("unknown outcome", note)
+        self.assertIn("not listed yet", note)
+        # A definite refusal is not looked for.
+        fake = FakeGh(fail={"--method POST": "Unprocessable Entity (HTTP 422)"}, reviews_after_post=landed)
+        self.assertTrue(self.settle(fake).startswith("Not approved"))
+        self.assertEqual(sum("/reviews?per_page=100" in " ".join(c["args"]) for c in fake.calls), 1)
+
+    def test_a_post_whose_outcome_cannot_be_checked_says_so(self) -> None:
+        self.key()
+
+        class Gh(FakeGh):
+            def __call__(self, argv, **kwargs):
+                if self.post_tried and "/reviews?per_page=100" in " ".join(argv):
+                    return subprocess.CompletedProcess(argv, 1, "", "gh: timeout")
+                return super().__call__(argv, **kwargs)
+
+        fake = Gh(fail={"--method POST": "connection reset"})
+        note = self.settle(fake)
+        self.assertIn("unknown outcome", note)
+        self.assertIn("dismiss it by hand", note)
+
+    def test_a_diff_that_changed_during_the_post_withdraws_the_approval(self) -> None:
+        self.key()
+        listings = [self.files, [dict(self.files[0], patch="+z")] + self.files[1:]]
+        self.listed = None  # type: ignore[assignment]
+        fake = FakeGh()
+        note = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
+            current_pr=lambda: self.pr, current_files=lambda: listings.pop(0), reviewer_login=lambda: "",
+            approval_gate=lambda: None, version="v", log=self.logs.append, runner=fake,
+        )
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/99/dismissals"])
+        self.assertIn("diff changed", note)
+
+    def test_a_repository_where_an_approval_outlives_a_push_is_not_approved(self) -> None:
+        self.key()
+        self.gate = 'the ruleset "develop" asks for an approval but keeps it on later pushes'
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("keeps it on later pushes", note)
+
+    def test_a_gate_that_cannot_be_read_approves_nothing(self) -> None:
+        self.key()
+
+        def gate() -> Optional[str]:
+            raise svc.ServiceError("GitHub HTTP 403")
+
+        fake = FakeGh()
+        note = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
+            current_pr=lambda: self.pr, current_files=lambda: self.files, reviewer_login=lambda: "",
+            approval_gate=gate, version="v", log=self.logs.append, runner=fake,
+        )
+        self.assertEqual(fake.posts(), [])
+        self.assertTrue(note.startswith("Not approved"), note)
+
+    def test_the_review_account_itself_is_not_an_approver(self) -> None:
+        self.key()
+        self.reviewer = "Approver-Bot"
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("posts the reviews", note)
+
+    def test_a_key_file_that_is_not_text_never_raises(self) -> None:
+        path = self.dir / "approver.token"
+        path.write_bytes(b"\xff\xfe" + b"x" * 30)
+        os.chmod(path, 0o600)
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("not text", note)
+        self.assertIn("not text", self.settle(fake, reasons=["x"]))
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append,
+                                                 runner=fake), "")
+
+    def test_without_a_key_nothing_runs_and_the_log_says_so(self) -> None:
+        fake = FakeGh()
+        self.assertEqual(self.settle(fake), "")
+        self.assertEqual(fake.calls, [])
+        self.assertTrue(any("no approver key" in line for line in self.logs))
+
+    def test_an_unsafe_key_file_is_reported_not_used(self) -> None:
+        path = self.dir / "approver.token"
+        path.write_text(FINE)
+        os.chmod(path, 0o644)
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("chmod 600", note)
+
+    def test_a_gh_failure_never_raises(self) -> None:
+        self.key()
+        fake = FakeGh(fail={"--method POST": "Unprocessable Entity (HTTP 422)"})
+        note = self.settle(fake)
+        self.assertTrue(note.startswith("Not approved"), note)
+
+        def broken() -> Dict[str, Any]:
+            raise RuntimeError("boom")
+
+        note = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff="", stored=None, current_pr=broken,
+            current_files=lambda: [], reviewer_login=lambda: "", approval_gate=lambda: None, version="v",
+            log=self.logs.append, runner=FakeGh(),
+        )
+        self.assertIn("see the service log", note)
+
+    def test_withdraw_stale_dismisses_approvals_of_other_commits_only(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[
+            {"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"},
+            {"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"},
+            {"id": 3, "state": "APPROVED", "commit_id": OLD, "login": "a-person"},
+        ])
+        note = approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                       head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append, runner=fake)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertIn("Dismissed 1", note)
+        # Whatever the switch says, and silently without a key.
+        self.config["auto_approve"] = {"enabled": False}
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append, runner=fake)
+        self.assertEqual(len(fake.dismissed()), 1)
+        (self.dir / "approver.token").unlink()
+        fake = FakeGh()
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append,
+                                                 runner=fake), "")
+        self.assertEqual(fake.calls, [])
+
+    def test_a_queued_review_of_an_older_head_withdraws_nothing(self) -> None:
+        """The PR moved on and the newer head may already be approved: an old head's run keeps out."""
+        self.key()
+        self.pr = dict(self.pr, head={"sha": OLD})
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append,
+                                                 runner=fake), "")
+        self.assertEqual(fake.dismissed(), [])
+
+    def test_a_head_reviewed_again_loses_its_own_approval_first(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD,
+                                current_pr=lambda: self.pr, log=self.logs.append, runner=fake)
+        self.assertEqual(fake.dismissed(), [], "a first review keeps the head's own approval")
+        note = approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD,
+                                       current_pr=lambda: self.pr, log=self.logs.append, include_head=True,
+                                       runner=fake)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/2/dismissals"])
+        self.assertIn("Dismissed 1", note)
+
+    def test_a_stale_approval_that_cannot_be_dismissed_is_said(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}],
+                      fail={"dismissals": "Forbidden (HTTP 403)"})
+        note = approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD,
+                                       current_pr=lambda: self.pr, log=self.logs.append, runner=fake)
+        self.assertIn("dismiss it by hand", note)
+
+    def test_withdraw_stale_never_raises(self) -> None:
+        self.key()
+        fake = FakeGh(fail={"api user": "Bad credentials (HTTP 401)"})
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, current_pr=lambda: self.pr, log=self.logs.append,
+                                                 runner=fake), "")
+        self.assertTrue(any("checking earlier approvals failed" in line for line in self.logs))
+
+    def test_blockers_name_every_reason(self) -> None:
+        self.assertEqual(approver.blockers(all_agents_succeeded=True, blocking_findings=False,
+                                           required_failed=False, not_read=[]), [])
+        self.assertEqual(len(approver.blockers(all_agents_succeeded=False, blocking_findings=True,
+                                               required_failed=True, not_read=[("a", "budget")])), 4)
+
+    def test_any_file_not_reviewed_in_full_blocks_whatever_the_reason(self) -> None:
+        """Too large for the diff budget, cut by GitHub, no patch, binary, or left out by
+        the review scope: only a pull request whose every file was reviewed is approved."""
+        for reason in ("budget", "cut-patch", "no-patch", "binary", "documentation", "generated",
+                       "vendored", "configured", "secret"):
+            reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False,
+                                        required_failed=False, not_read=[("x", reason)])
+            self.assertEqual(reasons, [f"1 changed file(s) not reviewed in full ({reason} 1)"], reason)
+        reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False,
+                                    not_read=[("a.md", "documentation"), ("b.md", "documentation"), ("big.py", "budget")])
+        self.assertEqual(reasons, ["3 changed file(s) not reviewed in full (budget 1, documentation 2)"])
+
+
+class RulesetProblemTest(unittest.TestCase):
+    KEEPS = {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": False,
+             "require_code_owner_review": False, "require_last_push_approval": False}
+
+    def ruleset(self, **params):
+        return {"id": 1, "name": "develop", "rules": [{"type": "deletion"},
+                                                        {"type": "pull_request", "parameters": dict(self.KEEPS, **params)}]}
+
+    def test_an_approval_kept_on_later_pushes_anywhere_is_a_problem(self) -> None:
+        self.assertIn('"develop"', approver.ruleset_problem([self.ruleset()]))
+        # Code owners alone ask for an approval too.
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0,
+                                                                     require_code_owner_review=True)]))
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0,
+                                                                     required_reviewers=[{"minimum_approvals": 1}])]))
+        # Approval of the last push is not enough.
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(require_last_push_approval=True,
+                                                                     required_approving_review_count=2)]))
+
+    def test_stale_dismissal_or_no_approval_is_fine(self) -> None:
+        self.assertIsNone(approver.ruleset_problem([self.ruleset(dismiss_stale_reviews_on_push=True)]))
+        self.assertIsNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0)]))
+        self.assertIsNone(approver.ruleset_problem([{"name": "checks", "rules": [{"type": "required_status_checks"}]}]))
+        self.assertIsNone(approver.ruleset_problem([]))
+        with self.assertRaises(approver.ApproverError):
+            approver.ruleset_problem([True])  # type: ignore[list-item]
+
+
+class ApprovalGateTest(unittest.TestCase):
+    """svc.approval_gate_problem: every active branch ruleset of the repository, and classic protection."""
+
+    class Client:
+        repo = "o/r"
+
+        def __init__(self, listed, details, protected, classic=()):
+            self.listed, self.details, self.protected, self.classic = listed, details, protected, set(classic)
+            self.paths: List[str] = []
+
+        def request(self, method, path, paginate=False):
+            self.paths.append(path)
+            if path.startswith("repos/o/r/rulesets?"):
+                return self.listed
+            if path.startswith("repos/o/r/rulesets/"):
+                return self.details[int(path.split("/")[-1].split("?")[0])]
+            if path.startswith("repos/o/r/branches?protected=true"):
+                return [{"name": name} for name in self.protected]
+            name = urllib.parse.unquote(path.split("/branches/", 1)[1])
+            return {"protected": True, "protection": {"enabled": name in self.classic}}
+
+    def test_an_organization_ruleset_on_another_branch_counts(self) -> None:
+        keeps = {"type": "pull_request", "parameters": {"required_approving_review_count": 1,
+                                                        "dismiss_stale_reviews_on_push": False}}
+        client = self.Client(
+            [{"id": 1, "target": "branch", "enforcement": "active"},
+             {"id": 2, "target": "branch", "enforcement": "evaluate"},
+             {"id": 3, "target": "tag", "enforcement": "active"}],
+            {1: {"id": 1, "name": "org: release branches", "rules": [keeps]}},
+            ["main"],
+        )
+        self.assertIn("org: release branches", svc.approval_gate_problem(client))
+        self.assertIn("repos/o/r/rulesets?includes_parents=true&per_page=100", client.paths)
+        self.assertNotIn("repos/o/r/rulesets/2?includes_parents=true", client.paths, "evaluate mode enforces nothing")
+
+    def test_classic_protection_on_any_branch_is_a_problem(self) -> None:
+        client = self.Client([], {}, ["main", "release/1"], classic=["release/1"])
+        self.assertIn("release/1 has classic branch protection", svc.approval_gate_problem(client))
+        self.assertIn("repos/o/r/branches/release%2F1", client.paths)
+
+    def test_a_repository_whose_approvals_never_outlive_a_push(self) -> None:
+        fresh = {"type": "pull_request", "parameters": {"required_approving_review_count": 1,
+                                                        "dismiss_stale_reviews_on_push": True}}
+        client = self.Client([{"id": 1, "target": "branch", "enforcement": "active"}],
+                             {1: {"id": 1, "name": "main", "rules": [fresh]}}, ["main"])
+        self.assertIsNone(svc.approval_gate_problem(client))
+
+    def test_too_many_protected_branches_to_check(self) -> None:
+        client = self.Client([], {}, [f"b{i}" for i in range(svc.MAX_PROTECTED_BRANCHES_CHECKED + 1)])
+        self.assertIn("protected branches", svc.approval_gate_problem(client))
+
+
+class ClassicProtectionTest(unittest.TestCase):
+    def test_only_the_classic_switch_counts(self) -> None:
+        class Client:
+            repo = "o/r"
+
+            def __init__(self, answer):
+                self.answer = answer
+                self.paths = []
+
+            def request(self, method, path):
+                self.paths.append(path)
+                return self.answer
+
+        ruleset_only = Client({"protected": True, "protection": {"enabled": False}})
+        self.assertFalse(svc.classic_branch_protection(ruleset_only, "release/1"))
+        self.assertEqual(ruleset_only.paths, ["repos/o/r/branches/release%2F1"])
+        self.assertTrue(svc.classic_branch_protection(Client({"protection": {"enabled": True}}), "main"))
+        with self.assertRaises(svc.ServiceError):
+            svc.classic_branch_protection(Client({"protected": True}), "main")
+
+
+class RecorderReadSettingTest(unittest.TestCase):
+    def test_unreadable_only_when_an_attached_store_fails(self) -> None:
+        from code_review_service import dashboard_execution
+
+        class Store:
+            def __init__(self, fail: bool) -> None:
+                self.fail = fail
+
+            def get_setting(self, key):
+                if self.fail:
+                    raise OSError("database is locked")
+                return {"value": {"repositories": {"o/r": {"enabled": False}}}}
+
+        self.assertEqual(dashboard_execution.DashboardRecorder(None).read_setting("k"), (None, True))
+        self.assertEqual(dashboard_execution.DashboardRecorder(Store(True), logger=lambda _m: None).read_setting("k"),
+                         (None, False))
+        self.assertEqual(dashboard_execution.DashboardRecorder(Store(False)).read_setting("k"),
+                         ({"repositories": {"o/r": {"enabled": False}}}, True))
+        self.assertTrue(dashboard_execution.dashboard_configured({"dashboard": {"enabled": True}}))
+        self.assertFalse(dashboard_execution.dashboard_configured({"dashboard": {"enabled": False}}))
+
+
+class ReviewPrWiringTest(unittest.TestCase):
+    """review_pr settles approval once, after a confirmed POST, with the review's verdict."""
+
+    def _review(self, findings: List[Dict[str, Any]], extra_files: Optional[List[Dict[str, Any]]] = None,
+                failing: tuple = (), required: tuple = (), post_error: Optional[Exception] = None,
+                dry_run: bool = False, dashboard: bool = False, stale_note: str = "", reviewed_before: bool = False):
+        from tests.test_progress_comment import _FakeClient
+
+        events: List[str] = []
+
+        class Client(_FakeClient):
+            def list_files(self, number):
+                return super().list_files(number) + list(extra_files or [])
+
+            def get_pr(self, number):
+                return {"head": {"sha": "abc123456789"}, "base": {"ref": "main"}, "state": "open"}
+
+            def create_review(self, number, commit_id, body, comments, event="COMMENT"):
+                if post_error is not None:
+                    self.review_calls += 1
+                    raise post_error
+                return super().create_review(number, commit_id, body, comments, event)
+
+        config = {
+            "agents": [{"id": i, "prompt_path": "x", **({"required": True} if i in required else {})} for i in "abc"],
+            "agent_runner": {"command": ["r", "{model_policy_args}"]},
+            "max_review_comments": 30, "max_diff_chars": 180000, "min_successful_agents": 2,
+            "marker": svc.MARKER, "summary_marker": svc.SUMMARY_MARKER, "progress_marker": svc.PROGRESS_MARKER,
+            "progress_comment": {"enabled": True}, "executive_summary": {"enabled": False},
+            **({"dashboard": {"enabled": True}} if dashboard else {}),
+        }
+        client = Client()
+        calls: List[Dict[str, Any]] = []
+        self.withdrawn: List[Dict[str, Any]] = []
+
+        def settle(**kwargs):
+            events.append("settle")
+            calls.append(kwargs)
+            return "Approved by approver-bot at abc123456789."
+
+        def withdraw(**kwargs):
+            events.append("withdraw")
+            self.withdrawn.append(kwargs)
+            return stale_note
+
+        def run_agent(agent, *a, **k):
+            events.append("agent")
+            if agent["id"] in failing:
+                return {"agent": agent["id"], "error": "timed out"}
+            return {"agent": agent["id"], "summary": "ok", "findings": findings}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config["work_dir"] = str(Path(tmp) / "work")
+            pr = {"number": 3, "head": {"sha": "abc123456789"}, "base": {"sha": "b" * 12, "ref": "main"}, "title": "t",
+                  "body": "", "user": {"login": "dev"}}
+            with mock.patch.object(svc, "run_agent", run_agent), \
+                 mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
+                 mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
+                 mock.patch.object(approver, "settle", settle), \
+                 mock.patch.object(approver, "withdraw_stale", withdraw):
+                state = {"reviewed": {"3": {"head_sha": "abc123456789"}}} if reviewed_before else {"reviewed": {}}
+                try:
+                    svc.review_pr(client, config, Path(tmp) / "config" / "reviewer.json", pr, state,
+                                  dry_run=dry_run, force=reviewed_before)
+                except svc.ServiceError:
+                    pass
+        return client, calls, events
+
+    def test_a_clean_review_settles_with_no_reasons_and_reports_it(self) -> None:
+        client, calls, events = self._review([])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["reasons"], [])
+        self.assertEqual((calls[0]["repo"], calls[0]["number"], calls[0]["head_sha"], calls[0]["pr_author"],
+                          calls[0]["base_ref"]), ("owner/repo", 3, "abc123456789", "dev", "main"))
+        self.assertEqual(calls[0]["files_total"], 1)
+        self.assertEqual(calls[0]["reviewed_diff"], approver.diff_identity(client.list_files(3)))
+        self.assertEqual(calls[0]["reviewer_login"](), "review-of-legends-bot")
+        self.assertTrue(callable(calls[0]["approval_gate"]))
+        # No dashboard here: the switch is the config's, readable.
+        self.assertIs(calls[0]["stored_readable"], True)
+        # The App's own review stays a COMMENT (approval.enabled is off).
+        self.assertEqual(client.review_events, ["COMMENT"])
+        self.assertIn("Approved by approver-bot", client.progress_bodies[-1])
+        # Earlier approvals of other commits are checked once, before any agent runs.
+        self.assertEqual([(kw["number"], kw["head_sha"]) for kw in self.withdrawn], [(3, "abc123456789")])
+        self.assertEqual(events[0], "withdraw")
+        self.assertEqual(events[-1], "settle")
+
+    def test_a_head_reviewed_again_withdraws_its_own_approval_before_the_agents(self) -> None:
+        self._review([], reviewed_before=True)
+        self.assertIs(self.withdrawn[0]["include_head"], True)
+        self._review([])
+        self.assertIs(self.withdrawn[0]["include_head"], False)
+
+    def test_stale_approvals_are_checked_even_when_the_review_is_never_posted(self) -> None:
+        client, calls, events = self._review([], failing=("a", "b"))
+        self.assertEqual(client.review_calls, 0, "quorum not met: nothing posted")
+        self.assertEqual(calls, [])
+        self.assertEqual(events[0], "withdraw")
+
+    def test_a_dashboard_store_that_did_not_open_makes_the_switch_unreadable(self) -> None:
+        """Configured but not attached: the dashboard may have switched the repository off."""
+        _, calls, _ = self._review([], dashboard=True)
+        self.assertIs(calls[0]["stored_readable"], False)
+
+    def test_an_earlier_approval_left_standing_is_said_when_no_review_is_posted(self) -> None:
+        note = "An approval by approver-bot of an earlier commit could not be dismissed (HTTP 403); dismiss it by hand."
+        client, calls, _ = self._review([], failing=("a", "b"), stale_note=note)
+        self.assertEqual(calls, [])
+        self.assertIn("dismiss it by hand", client.progress_bodies[-1])
+
+    def test_an_unposted_or_unconfirmed_review_never_reaches_the_approver(self) -> None:
+        definite = svc.ServiceError("HTTP 422 Unprocessable")
+        definite.status_code = 422
+        unknown = svc.ServiceError("connection reset")
+        unknown.transport_error = True
+        for error in (definite, unknown):
+            client, calls, _ = self._review([], post_error=error)
+            self.assertEqual(client.review_calls, 1, error)
+            self.assertEqual(calls, [], error)
+        _, calls, events = self._review([], dry_run=True)
+        self.assertEqual(calls, [])
+        self.assertNotIn("withdraw", events, "a dry run touches no approval")
+
+    def test_a_failed_agent_settles_with_a_reason(self) -> None:
+        _, calls, _ = self._review([], failing=("c",))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("not every agent finished", calls[0]["reasons"])
+
+    def test_a_required_reviewers_failed_verdict_settles_with_a_reason(self) -> None:
+        finding = {"title": "[P1] broken", "body": "b", "priority": 1, "severity": "high",
+                   "file": "a.py", "line": 2, "confidence": 0.9}
+        _, calls, _ = self._review([finding], required=("a",))
+        self.assertIn("a required reviewer failed", calls[0]["reasons"])
+        self.assertIn("a P0/P1 finding", calls[0]["reasons"])
+
+    def test_a_file_the_agents_did_not_read_settles_with_a_reason(self) -> None:
+        """A documentation file left out by the review scope: the review passes, but not every
+        file was reviewed, so it is not approved."""
+        readme = {"filename": "README.md", "status": "modified", "additions": 1, "deletions": 0, "changes": 1,
+                  "patch": "@@ -1,1 +1,2 @@\n context\n+added\n"}
+        _, calls, _ = self._review([], extra_files=[readme])
+        self.assertEqual(calls[0]["reasons"], ["1 changed file(s) not reviewed in full (documentation 1)"])
+        self.assertEqual(calls[0]["files_total"], 2)
+
+    def test_a_p1_finding_settles_with_a_reason(self) -> None:
+        finding = {"title": "[P1] broken", "body": "b", "priority": 1, "severity": "high",
+                   "file": "x.py", "line": 1, "confidence": 0.9}
+        _, calls, _ = self._review([finding])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("a P0/P1 finding", calls[0]["reasons"])
+
+
+class ApproverCommandTest(unittest.TestCase):
+    """``approver set|status|clear`` against a fake gh on PATH."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.gh = root / "gh"
+        self.gh.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "api user --jq .login") if [ -n "$GH_TOKEN" ]; then echo approver-bot; else echo "${HOST_LOGIN:-host-reviewer}"; fi ;;\n'
+            '  *"pulls?per_page=1"*) echo 0 ;;\n'
+            '  *"rules/branches"*) ;;\n'
+            '  *".default_branch"*) echo main ;;\n'
+            "  *) echo true ;;\n"
+            "esac\n"
+        )
+        self.gh.chmod(0o755)
+        self.config = root / "config" / "reviewer.json"
+        self.config.parent.mkdir()
+        self.config.write_text(json.dumps({
+            "repositories": ["o/r"],
+            "agents": [{"id": i, "prompt_path": "x"} for i in "abc"],
+            "gh_bin": str(self.gh),
+            "auto_approve": {"token_path": "../keys/approver.token"},
+        }), encoding="utf-8")
+        self.key = root / "keys" / "approver.token"
+        self.source = root / "pat.txt"
+        # The host's gh login (no GH_TOKEN) is someone else, whatever the shell running the tests has.
+        environ = mock.patch.dict(os.environ, {"GH_TOKEN": "", "HOST_LOGIN": "host-reviewer"})
+        environ.start()
+        self.addCleanup(environ.stop)
+
+    def run_cli(self, *args: str, gate: Optional[str] = None) -> tuple:
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
+             mock.patch.object(sys, "stdin", io.StringIO("")), \
+             mock.patch.object(svc, "approval_gate_problem", lambda client: gate):
+            code = svc.main(["--config", str(self.config), "approver", *args])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_set_saves_a_fine_grained_key_privately(self) -> None:
+        self.source.write_text(FINE + "\n")
+        code, out = self.run_cli("set", "--token-file", str(self.source))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), 0o600)
+        self.assertEqual(approver.read_token(self.key), FINE)
+        self.assertIn("approver-bot", out)
+        self.assertNotIn(FINE, out)
+        code, out = self.run_cli("status")
+        self.assertEqual(code, 0, out)
+        self.assertIn("approver key: %s -> approver-bot" % self.key.resolve(), out)
+        self.assertIn("o/r: ok", out)
+        self.assertIn("o/r: an approval does not outlive a push", out)
+        code, out = self.run_cli("status", gate='the ruleset "develop" asks for an approval but keeps it on later pushes')
+        self.assertIn('WARNING the ruleset "develop"', out)
+        code, out = self.run_cli("clear")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.key.exists())
+
+    def test_the_account_that_posts_the_reviews_cannot_be_the_approver(self) -> None:
+        """Without an App the host's gh login posts the reviews: its own key is refused."""
+        self.source.write_text(FINE)
+        with mock.patch.dict(os.environ, {"HOST_LOGIN": "approver-bot"}):
+            code, out = self.run_cli("set", "--token-file", str(self.source))
+        self.assertEqual(code, 1)
+        self.assertIn("posts the reviews", out)
+        self.assertFalse(self.key.exists())
+
+    def test_a_key_path_inside_the_installed_tree_is_refused(self) -> None:
+        (self.config.parent.parent / "code_review_service").mkdir()
+        data = json.loads(self.config.read_text())
+        data["auto_approve"] = {"token_path": "approver.token"}
+        self.config.write_text(json.dumps(data))
+        self.source.write_text(FINE)
+        code, out = self.run_cli("set", "--token-file", str(self.source))
+        self.assertEqual(code, 1)
+        self.assertIn("inside the installed tree", out)
+        self.assertFalse((self.config.parent / "approver.token").exists())
+
+    def test_a_classic_token_is_refused_unless_allowed(self) -> None:
+        self.source.write_text(CLASSIC)
+        code, out = self.run_cli("set", "--token-file", str(self.source))
+        self.assertEqual(code, 1)
+        self.assertIn("fine-grained", out)
+        self.assertFalse(self.key.exists())
+        code, out = self.run_cli("set", "--token-file", str(self.source), "--allow-broad-token")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_cli("status")
+        self.assertIn("not a fine-grained token", out)
+
+    def test_status_without_a_key_says_how_to_set_one(self) -> None:
+        code, out = self.run_cli("status")
+        self.assertEqual(code, 0, out)
+        self.assertIn("not set", out)
+        self.assertIn("o/r: on (config default)", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,6 +59,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from . import approver
 from . import contributors
 from . import dashboard_auth
 from . import mentions
@@ -186,6 +187,10 @@ UNREADABLE_REPOSITORIES = (
     "changed. Repair or delete the 'repositories' row in the dashboard store, then try again."
 )
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
+AUTO_APPROVE_SETTINGS_UNREADABLE = (
+    "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
+    "(a failing review still dismisses earlier approvals)."
+)
 OUTLINE_SETTINGS_UNREADABLE = (
     "The visual outline choices saved here could not be read; the switches show config/reviewer.json, "
     "and the service falls back to it the same way."
@@ -2247,7 +2252,16 @@ def create_app(
     # tabs cannot drop each other's change.
     repositories_lock = anyio.Lock()
 
-    def _repository_payload(config: Dict[str, Any], stored: Any, outline_stored: Any = None) -> Dict[str, Any]:
+    def _repository_payload(
+        config: Dict[str, Any], stored: Any, outline_stored: Any = None, approve_stored: Any = None,
+        approve_readable: bool = True,
+    ) -> Dict[str, Any]:
+        # Whether the approver key exists (never read here): a switch that is on
+        # approves nothing without it, and the page says so.
+        try:
+            key_present: Optional[bool] = approver.token_path(config, paths["config_path"].parent).is_file()
+        except (OSError, RuntimeError):  # an unreadable directory or a symlink loop: unknown, not an error
+            key_present = None
         rows = [
             {
                 # Validated owner/name, never passed through sanitize_text: its
@@ -2262,6 +2276,10 @@ def create_app(
                 # The visual outline and its UI diff for this repository, with the
                 # source of each answer (ui_diff.repository_settings, as the daemon reads it).
                 "visual_outline": ui_diff.repository_settings(config, row["repo"], outline_stored),
+                # Auto-approve through the approver key, as the daemon reads it (approver.repository_settings).
+                "auto_approve": approver.repository_settings(
+                    config, row["repo"], approve_stored, key_present=key_present, readable=approve_readable
+                ),
             }
             for row in svc.merge_repositories(config, stored)
         ]
@@ -2277,19 +2295,35 @@ def create_app(
         value = row.get("value") if isinstance(row, dict) else None
         return value if isinstance(value, dict) else None
 
-    def _payload_with_outline(config: Dict[str, Any], stored: Any) -> Dict[str, Any]:
-        """The repository payload with the saved outline choices; a store that
-        cannot be read shows the config's answers and says so."""
-        outline_stored = None
-        unreadable = False
-        if store is not None:
-            try:
-                outline_stored = _outline_value(store.get_setting(ui_diff.SETTING))
-            except Exception:  # noqa: BLE001 - shown from the config instead, with a note
-                unreadable = True
-        payload = _repository_payload(config, stored, outline_stored)
-        if unreadable:
-            payload["error"] = OUTLINE_SETTINGS_UNREADABLE
+    def _saved_choices(key: str) -> Tuple[Any, bool]:
+        """A saved per-repository choice setting's value (or None), and whether it was unreadable."""
+        if store is None:
+            return None, False
+        try:
+            return _outline_value(store.get_setting(key)), False
+        except Exception:  # noqa: BLE001 - shown from the config instead, with a note
+            return None, True
+
+    def _payload_with_outline(
+        config: Dict[str, Any], stored: Any, outline_stored: Any = None, approve_stored: Any = None
+    ) -> Dict[str, Any]:
+        """The repository payload with the saved outline and auto-approve choices;
+        a store that cannot be read shows the config's answers and says so.
+        A choice the caller just saved is passed in and not read again."""
+        errors = []
+        approve_readable = True
+        if outline_stored is None:
+            outline_stored, unreadable = _saved_choices(ui_diff.SETTING)
+            if unreadable:
+                errors.append(OUTLINE_SETTINGS_UNREADABLE)
+        if approve_stored is None:
+            approve_stored, unreadable = _saved_choices(approver.SETTING)
+            if unreadable:
+                approve_readable = False
+                errors.append(AUTO_APPROVE_SETTINGS_UNREADABLE)
+        payload = _repository_payload(config, stored, outline_stored, approve_stored, approve_readable)
+        if errors:
+            payload["error"] = " ".join(errors)
         return payload
 
     def _stored_added_entries(active_store: Any) -> List[Any]:
@@ -2535,7 +2569,61 @@ def create_app(
                     await run_in_threadpool(active_store.delete_setting, ui_diff.SETTING, session["email"])
             except ValueError as exc:
                 raise _bad_request(sanitize_text(f"the choice was rejected by the store: {exc}", 300)) from None
-        payload = await run_in_threadpool(_repository_payload, config, stored_repositories, value)
+        payload = await run_in_threadpool(_payload_with_outline, config, stored_repositories, value)
+        payload["updated"] = match["repo"]
+        return _json(payload)
+
+    # Per-repository auto-approve choice (store key approver.SETTING): the admin
+    # switches automatic approval for one repository; null hands it back to
+    # config/reviewer.json. The daemon reads it after each posted review.
+    async def put_repository_auto_approve(request: Request) -> Response:
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        active_store = require_store()
+        config = await _repository_config()
+        body = await _read_json_object(request)
+        unknown = sorted(str(key) for key in body if key not in approver.FLAGS)
+        if unknown:
+            raise _bad_request("unknown fields: " + ", ".join(unknown))
+        if not body:
+            raise _bad_request("send enabled: true, false, or null to use the config")
+        for key, flag in body.items():
+            if flag is not None and not isinstance(flag, bool):
+                raise _bad_request(f"{key} must be true, false, or null")
+        target = f"{request.path_params['owner']}/{request.path_params['name']}"
+        async with repositories_lock:
+            entries = await run_in_threadpool(_stored_added_entries, active_store)
+            stored_repositories = {"added": entries}
+            rows = svc.merge_repositories(config, stored_repositories)
+            match = next((row for row in rows if row["repo"].lower() == target.lower()), None)
+            if match is None:
+                raise HTTPException(status_code=404, detail=sanitize_text(f"{target} is not on the review list", 300))
+            try:
+                current = await run_in_threadpool(active_store.get_setting, approver.SETTING)
+            except Exception:  # noqa: BLE001 - a change needs the saved choices it edits
+                raise HTTPException(status_code=503, detail=STORE_READ_FAILED) from None
+            saved = approver.stored_repositories(_outline_value(current))
+            # Keep only repositories still on the list, under their listed names.
+            names = {row["repo"].lower(): row["repo"] for row in rows}
+            repositories = {
+                names[name.lower()]: dict(flags) for name, flags in saved.items() if name.lower() in names
+            }
+            # The body holds exactly "enabled" (checked above); null hands the row back to the config.
+            repositories.pop(match["repo"], None)
+            if body["enabled"] is not None:
+                repositories[match["repo"]] = {"enabled": body["enabled"]}
+            try:
+                value = approver.validate_stored({"repositories": repositories}, [row["repo"] for row in rows])
+            except ValueError as exc:
+                raise _bad_request(sanitize_text(str(exc), 300)) from None
+            try:
+                if value["repositories"]:
+                    await run_in_threadpool(active_store.set_setting, approver.SETTING, value, session["email"])
+                else:
+                    await run_in_threadpool(active_store.delete_setting, approver.SETTING, session["email"])
+            except ValueError as exc:
+                raise _bad_request(sanitize_text(f"the choice was rejected by the store: {exc}", 300)) from None
+        payload = await run_in_threadpool(_payload_with_outline, config, stored_repositories, None, value)
         payload["updated"] = match["repo"]
         return _json(payload)
 
@@ -3128,6 +3216,7 @@ def create_app(
         Route("/api/settings/repositories", add_repository, methods=["POST"]),
         Route("/api/settings/repositories/{owner}/{name}", remove_repository, methods=["DELETE"]),
         Route("/api/settings/repositories/{owner}/{name}/visual-outline", put_repository_visual_outline, methods=["PUT"]),
+        Route("/api/settings/repositories/{owner}/{name}/auto-approve", put_repository_auto_approve, methods=["PUT"]),
         Route("/api/settings/admins", get_admin_settings, methods=["GET"]),
         Route("/api/settings/admins", add_admin, methods=["POST"]),
         # ``path``: the server decodes %2F before routing, and an address's local

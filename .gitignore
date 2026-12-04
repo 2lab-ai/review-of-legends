@@ -16,3 +16,5 @@ config/deploy.env
 .claude/*
 !.claude/skills/
 !.claude/skills/**
+# The auto-approve key (approver set) never enters the tree.
+approver.token
