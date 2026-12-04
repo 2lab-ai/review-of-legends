@@ -97,7 +97,7 @@ else:
     from code_review_service import cli, service
     assert Path(cli.__file__).resolve().is_relative_to(installed.resolve())
     app_answers = ['', '', 'Fixture Review'] if scenario == 'new-app' else ['n', str(key), '123', 'fixture-bot[bot]']
-    answers = ([] if scenario == 'reuse' else ['y']) + ['', ''] + app_answers + ['', '', '1', '', '', 'y']
+    answers = ([] if scenario == 'reuse' else ['y']) + ['', ''] + app_answers + ['', '', '1', '', '', '', 'y']
     browser_pool = ThreadPoolExecutor(1)
     callbacks = []
     def browser(url):

@@ -60,6 +60,12 @@
   "approval": {
     "enabled": false
   },
+  "auto_approve": {
+    "_comment": "After a review is posted and passes (every agent finished, no P0/P1 finding raw or placed, no failed required reviewer, no file cut from the diff), approve the pull request at the reviewed commit as a second GitHub account, through gh with that account's key; when a later review of the PR does not pass, that account's earlier approvals are dismissed. enabled: the default for every repository (true when absent); repositories {owner/name: {enabled}} overrides it per repository and the dashboard's Settings switch overrides both. Nothing is approved until the key exists: token_path (relative to this file; keep it outside a deployed tree, mode 600), set up with `approver set`. Use a fine-grained token limited to the reviewed repositories with Pull requests: Read and write (GitHub has no approve-only permission); the account needs write access for its approval to count. See docs/operations.md 'Auto-approve'.",
+    "enabled": true,
+    "token_path": "approver.token",
+    "repositories": {}
+  },
   "contributor_gate": {
     "_comment": "enabled: review a pull request (and approve its waiting fork CI runs) only when its author is an approved contributor: write access, a login in .github/APPROVED_CONTRIBUTORS on the default branch, a verified email at a trusted domain (a *@domain line there, or trusted_email_domains),, trusted_bots, or approved_logins (approved in every gated repository; for private repositories without a list file). Others get one gate comment offering domain verification (dashboard) and the contributor pledge (.github/CONTRIBUTOR_PLEDGE.md). repositories: limit the gate to these owner/name; absent = every review repository. See docs/operations.md 'Contributor gate'.",
     "enabled": false,

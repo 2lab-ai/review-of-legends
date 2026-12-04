@@ -60,6 +60,7 @@ import {
   initialRepositoryDraft,
   nextRepositoryDraft,
   outlineNotice,
+  autoApproveNotice,
   projectRepositorySettings,
   removedNotice,
   repositoryActionError,
@@ -609,6 +610,16 @@ function setVisualOutline(repo, flags) {
   });
 }
 
+/** The auto-approve switch on one repository row: `flags` is {enabled}
+ *  (true/false), or {enabled: null} to hand the row back to the config. */
+function setAutoApprove(repo, flags) {
+  mutateRepositories(`approve:${repo}`, 'approve', () => api.setRepositoryAutoApprove(repo, flags), (payload) => {
+    const projected = projectRepositorySettings(payload);
+    const row = projected.repositories.find((item) => item.repo.toLowerCase() === String(repo).toLowerCase());
+    return autoApproveNotice(row ? row.repo : repo, row);
+  });
+}
+
 /** Typing an address: state plus the controls that depend on it, like the
  *  repository input; a render() per keystroke would rebuild the focused input. */
 function editAdminDraft(value) {
@@ -1048,6 +1059,7 @@ function renderMain() {
         onAdd: addRepository,
         onRemove: removeRepository,
         onOutline: setVisualOutline,
+        onAutoApprove: setAutoApprove,
         onReload: () => loadRepositorySettings(),
       },
       admins: {

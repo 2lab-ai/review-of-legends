@@ -245,7 +245,17 @@ MAX_ADDED_ADMINS = 50
 #: ``{"repositories": {owner/name: {"enabled": bool, "ui_diff": bool}}}``; the web
 #: tier validates it (ui_diff.validate_stored), the store bounds its size.
 VISUAL_OUTLINE_REPOSITORIES_SETTING = "visual_outline_repositories"
-SETTING_KEYS = (MODEL_POLICY_SETTING, REPOSITORIES_SETTING, ADMINS_SETTING, VISUAL_OUTLINE_REPOSITORIES_SETTING)
+#: Per-repository auto-approve choices (approver.SETTING):
+#: ``{"repositories": {owner/name: {"enabled": bool}}}``; the web tier validates
+#: it (approver.validate_stored), the store bounds its size.
+AUTO_APPROVE_REPOSITORIES_SETTING = "auto_approve_repositories"
+SETTING_KEYS = (
+    MODEL_POLICY_SETTING,
+    REPOSITORIES_SETTING,
+    ADMINS_SETTING,
+    VISUAL_OUTLINE_REPOSITORIES_SETTING,
+    AUTO_APPROVE_REPOSITORIES_SETTING,
+)
 #: Per-agent overrides (prompt text, required flag) live under ``agent:<agent id>``.
 AGENT_SETTING_PREFIX = "agent:"
 #: The server-managed agent fields live beside it under ``agent_meta:<agent id>``
@@ -656,7 +666,7 @@ class DashboardStore:
             if len(added) > MAX_ADDED_REPOSITORIES:
                 raise ValueError("setting %s holds %d repositories, limit %d" % (key, len(added), MAX_ADDED_REPOSITORIES))
             limit = self.max_repositories_setting_chars
-        elif key == VISUAL_OUTLINE_REPOSITORIES_SETTING:
+        elif key in (VISUAL_OUTLINE_REPOSITORIES_SETTING, AUTO_APPROVE_REPOSITORIES_SETTING):
             if not isinstance(value.get("repositories"), dict):
                 raise ValueError("setting %s must carry a 'repositories' object" % key)
             limit = self.max_repositories_setting_chars

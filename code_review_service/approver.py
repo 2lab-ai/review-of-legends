@@ -1,0 +1,481 @@
+"""Automatic approval through a separate approver key, with the GitHub CLI.
+
+When a posted review passes (every agent finished, no P0/P1, no failed required
+verdict, nothing left unread), the daemon approves the reviewed head as another
+GitHub account: ``gh api`` with that account's key, pinned to the reviewed
+commit. The key is set up beforehand (``approver set``) and lives outside the
+tree, mode 0600; nothing else reads it and no agent ever sees it.
+
+GitHub has no approve-only permission. The narrowest key that can approve is a
+fine-grained personal access token limited to the chosen repositories with
+**Pull requests: Read and write** (Metadata: Read comes with it). ``approver
+set`` refuses any other kind of token unless told to accept a broader one.
+
+Per repository the switch is on by default: the dashboard's choice, else
+``auto_approve.repositories``, else ``auto_approve.enabled`` (default true).
+Without a key nothing is approved, whatever the switch says.
+
+Standard library only; runs on Python 3.9.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+#: Dashboard store key of the operator's per-repository choices:
+#: ``{"repositories": {"owner/name": {"enabled": bool}}}``.
+SETTING = "auto_approve_repositories"
+FLAGS = ("enabled",)
+MAX_STORED_REPOSITORIES = 200
+DEFAULT_ENABLED = True
+DEFAULT_TOKEN_PATH = "approver.token"
+GH_TIMEOUT_SECONDS = 60
+
+#: Prefixes GitHub gives its tokens. Only a fine-grained token can be limited to
+#: some repositories and to pull requests alone.
+FINE_GRAINED_PREFIX = "github_pat_"
+TOKEN_KINDS = (
+    ("github_pat_", "fine-grained personal access token"),
+    ("ghp_", "classic personal access token"),
+    ("gho_", "OAuth token (gh auth login)"),
+    ("ghu_", "GitHub App user token"),
+    ("ghs_", "GitHub App installation token"),
+)
+_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_]{20,255}$")
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
+_LOGIN_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
+
+
+class ApproverError(Exception):
+    """A gh call or the key failed; the message never carries the key."""
+
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# --------------------------------------------------------------- settings
+
+
+def _repo_key(repo: str) -> str:
+    return str(repo or "").strip().lower()
+
+
+def _lookup(mapping: Any, repo: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(mapping, dict):
+        return None
+    key = _repo_key(repo)
+    for name, value in mapping.items():
+        if _repo_key(name) == key and isinstance(value, dict):
+            return value
+    return None
+
+
+def block(config: Dict[str, Any]) -> Dict[str, Any]:
+    value = config.get("auto_approve")
+    return value if isinstance(value, dict) else {}
+
+
+def stored_repositories(stored: Any) -> Dict[str, Dict[str, bool]]:
+    """The dashboard's per-repository choices, malformed entries left out."""
+    repositories = stored.get("repositories") if isinstance(stored, dict) else None
+    if not isinstance(repositories, dict):
+        return {}
+    kept: Dict[str, Dict[str, bool]] = {}
+    for name, value in repositories.items():
+        if not isinstance(name, str) or not isinstance(value, dict):
+            continue
+        flags = {flag: value[flag] for flag in FLAGS if isinstance(value.get(flag), bool)}
+        if flags:
+            kept[name] = flags
+    return kept
+
+
+def repository_settings(
+    config: Dict[str, Any], repo: str, stored: Any = None, key_present: Optional[bool] = None
+) -> Dict[str, Any]:
+    """Whether ``repo`` is approved automatically, and where that answer came from.
+
+    ``source`` is ``dashboard``, ``config`` (``auto_approve.repositories``) or
+    ``default`` (``auto_approve.enabled``, true when absent). ``key`` says
+    whether the approver key file exists (None: not checked); ``effective`` is
+    the switch gated by the key.
+    """
+    settings = block(config)
+    saved = _lookup(stored_repositories(stored), repo) or {}
+    configured = _lookup(settings.get("repositories"), repo) or {}
+    if isinstance(saved.get("enabled"), bool):
+        enabled, source = saved["enabled"], "dashboard"
+    elif isinstance(configured.get("enabled"), bool):
+        enabled, source = configured["enabled"], "config"
+    else:
+        enabled, source = bool(settings.get("enabled", DEFAULT_ENABLED)), "default"
+    result: Dict[str, Any] = {"enabled": enabled, "source": source, "key": key_present}
+    result["effective"] = bool(enabled and key_present) if key_present is not None else enabled
+    return result
+
+
+def token_path(config: Dict[str, Any], config_dir: Path) -> Path:
+    """Where the approver key lives: ``auto_approve.token_path``, relative to the config file."""
+    value = block(config).get("token_path") or DEFAULT_TOKEN_PATH
+    path = Path(os.path.expandvars(os.path.expanduser(str(value))))
+    if not path.is_absolute():
+        path = config_dir / path
+    return path.resolve()
+
+
+def validate(config: Dict[str, Any]) -> None:
+    """ValueError for a malformed ``auto_approve`` block."""
+    settings = config.get("auto_approve")
+    if settings is None:
+        return
+    if not isinstance(settings, dict):
+        raise ValueError("config.auto_approve must be an object")
+    for key in settings:
+        if key.startswith("_"):
+            continue
+        if key not in ("enabled", "token_path", "repositories"):
+            raise ValueError(f"config.auto_approve has an unknown key: {key}")
+    if "enabled" in settings and not isinstance(settings["enabled"], bool):
+        raise ValueError("config.auto_approve.enabled must be true or false")
+    if "token_path" in settings and not (isinstance(settings["token_path"], str) and settings["token_path"].strip()):
+        raise ValueError("config.auto_approve.token_path must be a non-empty path")
+    repositories = settings.get("repositories")
+    if repositories is None:
+        return
+    if not isinstance(repositories, dict):
+        raise ValueError("config.auto_approve.repositories must be an object keyed by owner/name")
+    known = {_repo_key(name) for name in config.get("repositories") or []}
+    for name, value in repositories.items():
+        if name.startswith("_"):
+            continue
+        if _repo_key(name) not in known:
+            raise ValueError(f"config.auto_approve.repositories names a repository not in config.repositories: {name}")
+        if not isinstance(value, dict):
+            raise ValueError(f"config.auto_approve.repositories[{name}] must be an object")
+        for key, flag in value.items():
+            if key.startswith("_"):
+                continue
+            if key not in FLAGS:
+                raise ValueError(f"config.auto_approve.repositories[{name}] has an unknown key: {key}")
+            if not isinstance(flag, bool):
+                raise ValueError(f"config.auto_approve.repositories[{name}].{key} must be true or false")
+
+
+def validate_stored(value: Any, known_repositories: List[str]) -> Dict[str, Any]:
+    """The dashboard setting as it will be saved, or ValueError (web tier)."""
+    if not isinstance(value, dict) or set(value) != {"repositories"} or not isinstance(value["repositories"], dict):
+        raise ValueError('the setting must be {"repositories": {owner/name: {"enabled": true|false}}}')
+    known = {_repo_key(name): name for name in known_repositories}
+    repositories: Dict[str, Dict[str, bool]] = {}
+    for name, flags in value["repositories"].items():
+        canonical = known.get(_repo_key(name))
+        if canonical is None:
+            raise ValueError(f"{name} is not on the review list")
+        if not isinstance(flags, dict) or not flags or not set(flags) <= set(FLAGS):
+            raise ValueError(f"{name}: only {', '.join(FLAGS)} may be set")
+        if not all(isinstance(flag, bool) for flag in flags.values()):
+            raise ValueError(f"{name}: each flag must be true or false")
+        repositories[canonical] = dict(flags)
+    if len(repositories) > MAX_STORED_REPOSITORIES:
+        raise ValueError(f"at most {MAX_STORED_REPOSITORIES} repositories can carry an auto-approve choice")
+    return {"repositories": repositories}
+
+
+# --------------------------------------------------------------- the key
+
+
+def token_kind(token: str) -> str:
+    for prefix, kind in TOKEN_KINDS:
+        if token.startswith(prefix):
+            return kind
+    return "unrecognised token"
+
+
+def check_token_text(token: str) -> str:
+    """The key stripped, or ApproverError when it is not one line of token characters."""
+    value = str(token or "").strip()
+    if not _TOKEN_PATTERN.fullmatch(value):
+        raise ApproverError("the approver key must be one GitHub token (letters, digits and _, 20-255 characters)")
+    return value
+
+
+def read_token(path: Path) -> Optional[str]:
+    """The key in ``path``, None when there is no file, ApproverError when it is unsafe or malformed.
+
+    Like an ssh key, a file other accounts on the host can read is refused.
+    """
+    try:
+        info = os.stat(str(path))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ApproverError(f"the approver key {path} is not a regular file")
+    if info.st_mode & 0o077:
+        raise ApproverError(f"the approver key {path} is readable by other accounts: chmod 600 it")
+    with open(str(path), "r", encoding="utf-8") as handle:
+        return check_token_text(handle.read())
+
+
+def write_token(path: Path, token: str) -> None:
+    """Save ``token`` to ``path`` with mode 0600 (the directory 0700 when it is created)."""
+    value = check_token_text(token)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=".rol-approver-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(value + "\n")
+        os.replace(name, str(path))
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def clear_token(path: Path) -> bool:
+    try:
+        os.unlink(str(path))
+    except FileNotFoundError:
+        return False
+    return True
+
+
+# --------------------------------------------------------------- gh
+
+
+def gh(
+    gh_bin: str,
+    token: str,
+    args: List[str],
+    input_text: Optional[str] = None,
+    timeout: int = GH_TIMEOUT_SECONDS,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Run ``gh <args>`` as the approver; its stdout, or ApproverError.
+
+    gh gets the key through ``GH_TOKEN`` and an empty private config directory,
+    so the host's own gh login is never read or changed, and nothing else
+    from the daemon's environment reaches it.
+    """
+    with tempfile.TemporaryDirectory(prefix="rol-approver-gh-") as home:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            "HOME": home,
+            "GH_CONFIG_DIR": home,
+            "GH_TOKEN": token,
+            "GH_HOST": "github.com",
+            "GH_PROMPT_DISABLED": "1",
+            "GH_NO_UPDATE_NOTIFIER": "1",
+            "GH_PAGER": "cat",
+            "NO_COLOR": "1",
+        }
+        try:
+            proc = runner(
+                [gh_bin] + list(args),
+                input=input_text,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env=env,
+            )
+        except FileNotFoundError:
+            raise ApproverError(f"{gh_bin} not found: install the GitHub CLI") from None
+        except subprocess.TimeoutExpired:
+            raise ApproverError(f"gh {' '.join(args[:2])} timed out after {timeout}s") from None
+    if proc.returncode:
+        stderr = str(proc.stderr or "").replace(token, "[key]").strip()
+        match = _HTTP_STATUS.search(stderr)
+        status = int(match.group(1)) if match else None
+        line = stderr.splitlines()[-1] if stderr else f"exit {proc.returncode}"
+        raise ApproverError(f"gh {' '.join(args[:2])} failed: {line[:300]}", status=status)
+    return str(proc.stdout or "")
+
+
+def approver_login(gh_bin: str, token: str, **kwargs: Any) -> str:
+    login = gh(gh_bin, token, ["api", "user", "--jq", ".login"], **kwargs).strip()
+    if not _LOGIN_PATTERN.fullmatch(login):
+        raise ApproverError("GitHub returned no login for the approver key")
+    return login
+
+
+def list_reviews(gh_bin: str, token: str, repo: str, number: int, **kwargs: Any) -> List[Dict[str, Any]]:
+    """Every review of the pull request: id, state, commit_id and login."""
+    out = gh(gh_bin, token, [
+        "api", f"repos/{repo}/pulls/{int(number)}/reviews?per_page=100", "--paginate",
+        "--jq", ".[] | {id, state, commit_id, login: (.user.login // \"\")} | @json",
+    ], **kwargs)
+    reviews = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("id"), int):
+            reviews.append(item)
+    return reviews
+
+
+def approve(
+    gh_bin: str, token: str, repo: str, number: int, head_sha: str, body: str, **kwargs: Any
+) -> Dict[str, Any]:
+    """APPROVE the pull request at ``head_sha`` exactly (never at a later head)."""
+    payload = json.dumps({"commit_id": head_sha, "event": "APPROVE", "body": body})
+    out = gh(gh_bin, token, [
+        "api", "--method", "POST", f"repos/{repo}/pulls/{int(number)}/reviews", "--input", "-",
+    ], input_text=payload, **kwargs)
+    try:
+        value = json.loads(out)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def dismiss(gh_bin: str, token: str, repo: str, number: int, review_id: int, message: str, **kwargs: Any) -> None:
+    payload = json.dumps({"message": message, "event": "DISMISS"})
+    gh(gh_bin, token, [
+        "api", "--method", "PUT", f"repos/{repo}/pulls/{int(number)}/reviews/{int(review_id)}/dismissals",
+        "--input", "-",
+    ], input_text=payload, **kwargs)
+
+
+def repository_access(gh_bin: str, token: str, repo: str, **kwargs: Any) -> Tuple[bool, str]:
+    """Whether the key reads the repository's pull requests, and what the account may do there."""
+    try:
+        gh(gh_bin, token, ["api", f"repos/{repo}/pulls?per_page=1", "--jq", "length"], **kwargs)
+    except ApproverError as exc:
+        return False, "no access to its pull requests" + (f" (HTTP {exc.status})" if exc.status else f" ({exc})")
+    try:
+        out = gh(gh_bin, token, ["api", f"repos/{repo}", "--jq", ".permissions.push // false"], **kwargs).strip()
+    except ApproverError:
+        return True, "pull requests readable"
+    if out == "true":
+        return True, "pull requests readable; the account has write access, so its approval counts"
+    return True, "pull requests readable; the account has no write access, so its approval does not count toward required reviews"
+
+
+# --------------------------------------------------------------- the decision
+
+
+def blockers(
+    *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, partial: bool
+) -> List[str]:
+    """Why this review does not pass; [] when it does."""
+    reasons = []
+    if not all_agents_succeeded:
+        reasons.append("not every agent finished")
+    if blocking_findings:
+        reasons.append("a P0/P1 finding")
+    if required_failed:
+        reasons.append("a required reviewer failed")
+    if partial:
+        reasons.append("the review is partial (files not read in full)")
+    return reasons
+
+
+def approval_body(version: str, head_sha: str) -> str:
+    return (
+        f"Approved automatically by Review of Legends {version}: every reviewer agent passed "
+        f"on `{head_sha[:12]}` (no P0/P1 finding, no failed required reviewer)."
+    )
+
+
+def settle(
+    *,
+    config: Dict[str, Any],
+    config_dir: Path,
+    repo: str,
+    number: int,
+    head_sha: str,
+    pr_author: str,
+    reasons: List[str],
+    stored: Any,
+    current_pr: Callable[[], Dict[str, Any]],
+    version: str,
+    log: Callable[[str], None],
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Approve a passing reviewed head, or take back the approver's approval of a failing one.
+
+    Called once per posted review. Returns a one-line note for the progress
+    comment ("" when there is nothing to say). Never raises: approval is best
+    effort after the review is already posted.
+    """
+    prefix = f"{repo} pr #{number}"
+    settings = repository_settings(config, repo, stored)
+    if not settings["enabled"]:
+        return ""
+    gh_bin = str(config.get("gh_bin", "gh"))
+    path = token_path(config, config_dir)
+    try:
+        token = read_token(path)
+    except (ApproverError, OSError) as exc:
+        log(f"{prefix}: WARNING auto-approve skipped: {exc}")
+        return f"Not approved: the approver key cannot be used ({exc})."
+    if token is None:
+        # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
+        if not reasons:
+            log(f"{prefix}: not approved: auto-approve is on but no approver key is set at {path} (approver set)")
+        return ""
+    kwargs = {"runner": runner}
+    try:
+        login = approver_login(gh_bin, token, **kwargs)
+        current = current_pr()
+        current_head = str(((current.get("head") or {}).get("sha")) or "")
+        moved = current_head != head_sha or current.get("state") not in (None, "open")
+        if reasons:
+            if moved:
+                return ""
+            reviews = list_reviews(gh_bin, token, repo, number, **kwargs)
+            mine = [
+                review for review in reviews
+                if str(review.get("login", "")).lower() == login.lower() and review.get("state") == "APPROVED"
+            ]
+            dismissed = 0
+            failures = []
+            message = f"Review of Legends: {head_sha[:12]} did not pass ({'; '.join(reasons)})."
+            for review in mine:
+                try:
+                    dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
+                    dismissed += 1
+                except ApproverError as exc:
+                    failures.append(str(exc))
+            if dismissed:
+                log(f"{prefix}: dismissed {dismissed} approval(s) by {login}: {head_sha[:12]} did not pass")
+            if failures:
+                log(f"{prefix}: WARNING could not dismiss an approval by {login}: {failures[0]}")
+                return (f"An earlier approval by {login} could not be dismissed ({failures[0]}); "
+                        "dismiss it by hand, this head did not pass.")
+            return f"Dismissed {dismissed} earlier approval(s) by {login}: this head did not pass." if dismissed else ""
+        if pr_author and pr_author.lower() == login.lower():
+            return f"Not approved: {login} (the approver account) opened this pull request."
+        if moved:
+            return "Not approved: the pull request moved on since this review (new head, closed or merged)."
+        if current.get("draft") is True:
+            return "Not approved: the pull request is a draft."
+        reviews = list_reviews(gh_bin, token, repo, number, **kwargs)
+        if any(
+            str(review.get("login", "")).lower() == login.lower()
+            and review.get("state") == "APPROVED" and review.get("commit_id") == head_sha
+            for review in reviews
+        ):
+            return f"Already approved by {login} at {head_sha[:12]}."
+        posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
+        log(f"{prefix}: approved {head_sha[:12]} as {login}")
+        url = str(posted.get("html_url") or "")
+        return f"Approved by {login} at {head_sha[:12]}." + (f" {url}" if url else "")
+    except ApproverError as exc:
+        log(f"{prefix}: WARNING auto-approve failed: {exc}")
+        return f"Not approved: {exc}."
+    except Exception as exc:  # noqa: BLE001 - the review is posted; approval never fails it
+        log(f"{prefix}: WARNING auto-approve failed: {exc!r}")
+        return "Not approved: auto-approve failed; see the service log."

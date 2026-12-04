@@ -132,7 +132,7 @@ class SetupTests(unittest.TestCase):
                 stack.enter_context(mock.patch('sys.stdin.isatty', return_value=True))
                 stack.enter_context(mock.patch.object(cli.shutil, 'which', return_value='/fixture/bin'))
                 stack.enter_context(mock.patch.object(cli.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)))
-                stack.enter_context(mock.patch.object(cli, 'yes', side_effect=[True, False, False]))
+                stack.enter_context(mock.patch.object(cli, 'yes', side_effect=[True, False, False, False]))
                 stack.enter_context(mock.patch.object(cli, 'configure_llmux', return_value=('http://localhost:3456', directory/'key2')))
                 stack.enter_context(mock.patch.object(cli, 'configure_app', return_value=app))
                 stack.enter_context(mock.patch.object(cli, 'choose_repos', return_value=['o/b']))
@@ -142,6 +142,24 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(json.loads((directory/'reviewer.json').read_text())['repositories'], ['o/b'])
                 self.assertEqual(next(directory.glob('reviewer.backup-*.json')).read_text(), original)
                 main.assert_called_once_with(['--config', str(directory/'reviewer.json'), 'doctor'])
+
+    def test_setup_offers_the_approver_key_and_survives_a_refused_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'reviewer.json'
+            with mock.patch.object(cli, 'yes', return_value=False), mock.patch.object(service, 'main') as main:
+                cli.configure_approver(path)
+            main.assert_not_called()
+            with mock.patch.object(cli, 'yes', return_value=True), \
+                 mock.patch.object(service, 'main', return_value=1) as main, \
+                 mock.patch('builtins.print') as printed:
+                cli.configure_approver(path)
+            main.assert_called_once_with(['--config', str(path), 'approver', 'set'])
+            self.assertIn('rol approver set', ' '.join(str(call) for call in printed.call_args_list))
+
+    def test_rol_passes_approver_through_to_the_service(self):
+        with mock.patch.object(service, 'main', return_value=0) as main:
+            self.assertEqual(cli.main(['--config', '/x/reviewer.json', 'approver', 'status']), 0)
+        main.assert_called_once_with(['--config', '/x/reviewer.json', 'approver', 'status'])
 
     def test_manifest_callback_rejects_wrong_state_and_saves_registration(self):
         import threading

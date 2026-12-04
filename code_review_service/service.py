@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import anchors
+from . import approver
 from . import contributors
 from . import dashboard_execution
 from . import gate
@@ -354,6 +355,7 @@ def load_config(path: Path) -> dict[str, Any]:
         contributors.gate_settings(config)
         review_scope.validate(config)
         ui_diff.validate(config)
+        approver.validate(config)
     except ValueError as exc:
         raise ServiceError(str(exc)) from None
     dashboard = config.get("dashboard")
@@ -7524,11 +7526,32 @@ def review_pr(
             resolved_note = resolve_review_threads(
                 client, number, thread_plan.resolve, findings, str(head_sha), evidence=evidence
             )
+            # Auto-approve, after a confirmed POST only: a passing head is approved
+            # as the approver account (its own key, through gh), a failing one takes
+            # back that account's earlier approval. Best effort, never raises.
+            approval_note = approver.settle(
+                config=config,
+                config_dir=config_path.parent,
+                repo=client.repo,
+                number=number,
+                head_sha=str(head_sha),
+                pr_author=str((pr.get("user") or {}).get("login", "") or ""),
+                reasons=approver.blockers(
+                    all_agents_succeeded=all_agents_succeeded,
+                    blocking_findings=has_p0_p1_findings(findings) or blocked_by_raw_p0_p1,
+                    required_failed=bool(verdict_failures),
+                    partial=review_scope.is_partial(not_read),
+                ),
+                stored=recorder.setting(approver.SETTING),
+                current_pr=lambda: client.get_pr(number),
+                version=version,
+                log=log,
+            )
             # Appended to the final progress note: the failed verdict, the thread
-            # lifecycle and any status trouble.
+            # lifecycle, the approval and any status trouble.
             posted_notes = " ".join(
                 ([f"{required_note}."] if required_note else [])
-                + [note for note in (threads_note, resolved_note) if note]
+                + [note for note in (threads_note, resolved_note, approval_note) if note]
                 + status_notes
             )
             if summary_body:
@@ -8021,6 +8044,7 @@ def run_doctor(args: argparse.Namespace) -> int:
                 print(f"contributor gate: app {name} permission: {state}")
     else:
         print("contributor gate: off")
+    print_auto_approve(config, config_path.parent)
 
     runner = config.get("agent_runner", {})
     command = runner.get("command") or []
@@ -8042,6 +8066,91 @@ def run_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"agent runner endpoint: {base_url} -> reachable")
     return 0 if (token_ok or bool(app)) and app_ok and runner_ok and endpoint_ok else 2
+
+
+def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: bool = False) -> bool:
+    """The auto-approve lines of doctor and ``approver status``; False when the key is unusable."""
+    path = approver.token_path(config, config_dir)
+    try:
+        token = approver.read_token(path)
+        problem = ""
+    except (approver.ApproverError, OSError) as exc:
+        token, problem = None, str(exc)
+    for repo in config["repositories"]:
+        settings = approver.repository_settings(config, repo, None, key_present=token is not None)
+        source = "config default" if settings["source"] == "default" else "config/reviewer.json"
+        print(f"auto-approve: {repo}: {'on' if settings['enabled'] else 'off'} ({source})")
+    print("auto-approve: the dashboard Settings page can switch it per repository")
+    if problem:
+        print(f"approver key: {path} -> UNUSABLE ({problem})")
+        return False
+    if token is None:
+        print(f"approver key: {path} -> not set; nothing is approved until it is (approver set)")
+        return True
+    gh_bin = str(config.get("gh_bin", "gh"))
+    try:
+        login = approver.approver_login(gh_bin, token)
+    except approver.ApproverError as exc:
+        print(f"approver key: {path} -> FAILED ({exc})")
+        return False
+    print(f"approver key: {path} -> {login} ({approver.token_kind(token)})")
+    if not token.startswith(approver.FINE_GRAINED_PREFIX):
+        print("approver key: WARNING not a fine-grained token: it can do more than approve pull requests")
+    if check_access:
+        for repo in config["repositories"]:
+            ok, detail = approver.repository_access(gh_bin, token, repo)
+            print(f"approver key: {repo}: {'ok' if ok else 'NO ACCESS'} - {detail}")
+    return True
+
+
+def run_approver(args: argparse.Namespace) -> int:
+    """``approver set|status|clear``: the key auto-approve approves with, set up ahead of time."""
+    config_path = expand_path(args.config)
+    config = load_config(config_path)
+    path = approver.token_path(config, config_path.parent)
+    if args.action == "clear":
+        print(f"approver key: {path} -> {'removed' if approver.clear_token(path) else 'was not set'}")
+        return 0
+    if args.action == "status":
+        return 0 if print_auto_approve(config, config_path.parent, check_access=True) else 2
+    # set
+    if args.token_file:
+        text = expand_path(args.token_file).read_text(encoding="utf-8")
+    elif sys.stdin.isatty():
+        import getpass
+
+        text = getpass.getpass(
+            "Approver key (a fine-grained token: chosen repositories, Pull requests: Read and write): "
+        )
+    else:
+        text = sys.stdin.read()
+    try:
+        token = approver.check_token_text(text)
+        kind = approver.token_kind(token)
+        if not token.startswith(approver.FINE_GRAINED_PREFIX) and not args.allow_broad_token:
+            raise ServiceError(
+                f"this is a {kind}, which can do more than approve pull requests. Create a fine-grained token "
+                "(GitHub Settings > Developer settings > Fine-grained tokens): only the reviewed repositories, "
+                "permission Pull requests: Read and write. Or pass --allow-broad-token to keep this one."
+            )
+        gh_bin = str(config.get("gh_bin", "gh"))
+        login = approver.approver_login(gh_bin, token)
+        print(f"approver: {login} ({kind})")
+        app = config.get("github_app") or {}
+        if str(app.get("bot_login", "")).lower() == login.lower():
+            raise ServiceError("the approver key belongs to the review bot itself; use another account's key")
+        reachable = 0
+        for repo in config["repositories"]:
+            ok, detail = approver.repository_access(gh_bin, token, repo)
+            reachable += int(ok)
+            print(f"  {repo}: {'ok' if ok else 'NO ACCESS'} - {detail}")
+        if not reachable:
+            raise ServiceError("the key reads no review repository; give it access to them and run approver set again")
+    except approver.ApproverError as exc:
+        raise ServiceError(f"approver key not saved: {exc}") from None
+    approver.write_token(path, token)
+    print(f"approver key saved: {path} (mode 600). A passing review is approved by {login} from the next review on.")
+    return 0
 
 
 def run_version(args: argparse.Namespace) -> int:
@@ -8070,6 +8179,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     version = subparsers.add_parser("version", help="print the running service version")
     version.set_defaults(func=run_version)
+
+    approver_parser = subparsers.add_parser(
+        "approver", help="set up the key auto-approve uses (a fine-grained token: Pull requests read and write)"
+    )
+    approver_parser.add_argument("action", choices=["set", "status", "clear"])
+    approver_parser.add_argument("--token-file", help="read the key from this file instead of a prompt or stdin")
+    approver_parser.add_argument(
+        "--allow-broad-token", action="store_true", help="accept a key that is not a fine-grained token"
+    )
+    approver_parser.set_defaults(func=run_approver)
     return parser
 
 

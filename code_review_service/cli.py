@@ -327,6 +327,18 @@ def configuration(directory: Path, repos: list[str], app: dict, endpoint: str, k
     return config
 
 
+def configure_approver(path: Path) -> None:
+    """Offer the auto-approve key: without one a passing review is not approved."""
+    print("Auto-approve: a review that passes (every agent finished, no P0/P1) approves the pull request as a")
+    print("second GitHub account, through gh with that account's key. It is on for every repository by default;")
+    print("nothing is approved until the key is set. Use a fine-grained token limited to the reviewed repositories")
+    print("with Pull requests: Read and write (GitHub has no approve-only permission).")
+    if not yes("Set the approver key now (later: rol approver set)", False):
+        return
+    if service.main(["--config", str(path), "approver", "set"]):
+        print("The approver key was not saved; set it later with: rol approver set")
+
+
 def setup() -> int:
     if not sys.stdin.isatty():
         raise service.ServiceError("rol setup needs an interactive terminal.")
@@ -361,6 +373,7 @@ def setup() -> int:
     if service.main(["--config", str(path), "doctor"]):
         raise service.ServiceError("Setup saved, but doctor failed. Fix the reported problem and run rol doctor.")
     print("Setup verified. Starting the bot posts reviews to the selected repositories.")
+    configure_approver(path)
     if yes("Start reviewing now"):
         if shutil.which("brew") and os.environ.get("ROL_HOMEBREW") == "1" and not os.environ.get("ROL_HOME"):
             run(["brew", "services", "start", homebrew_formula()])
@@ -372,7 +385,9 @@ def setup() -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="rol", description="Review of Legends — install once, review continuously")
     parser.add_argument("--config", default=str(home() / "reviewer.json"))
-    parser.add_argument("command", choices=["setup", "doctor", "daemon", "once", "version", "start", "stop", "status"])
+    parser.add_argument(
+        "command", choices=["setup", "doctor", "daemon", "once", "version", "start", "stop", "status", "approver"]
+    )
     args, rest = parser.parse_known_args(argv)
     try:
         if args.command == "setup":

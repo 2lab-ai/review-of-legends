@@ -14,7 +14,8 @@ Connect your own llmux accounts, choose GitHub repositories, and let the bot pos
 - **A contributor gate for public repositories:** review, and approve fork CI for, only approved contributors listed in the repository's own `.github/APPROVED_CONTRIBUTORS`; company accounts get in by verifying their email domain, anyone else by signing a contributor pledge that a maintainer accepts with one merge.
 - **Continuous review without a webhook server:** poll open PRs, skip drafts, review new commits, cap concurrency, and retry failed attempts with backoff.
 - **Your models and rules:** use llmux's ChatGPT/Codex accounts, configure fallback models, tune prompts, and incorporate repository rules from the PR's base revision.
-- **Controlled merge checks:** minimum reviewer quorum and optional required reviewers. Automatic approval is off by default. The `reviewed/<branch>` status records review history, not proof that the latest head passed.
+- **Controlled merge checks:** minimum reviewer quorum and optional required reviewers. The `reviewed/<branch>` status records review history, not proof that the latest head passed.
+- **Auto-approve:** when every reviewer agent passes, a second GitHub account approves the PR at the reviewed commit, through `gh` with that account's own key. It is on for every repository by default and switched per repository in the config or on the dashboard. Nothing is approved until you set the key with `rol approver set`: a fine-grained token limited to the reviewed repositories with *Pull requests: Read and write*. A later commit that fails review dismisses that approval. See [Auto-approve](docs/operations.md#auto-approve).
 - **Optional operator dashboard:** queue, history, retries, model policy, prompts, repository settings, and account usage. Its web/OAuth deployment is separate from the CLI quick start.
 
 ## Install and set up
@@ -58,7 +59,7 @@ cd review-of-legends
 2. Reusing llmux via `llmux env`, or installing `2lab-ai/tap/llmux`; optionally connecting your ChatGPT subscription with `llmux login --codex`. A stopped local server can be started by setup.
 3. Naming and creating your own GitHub App through GitHub's browser manifest flow, automatically saving its key, or importing an existing App. Setup suggests a unique name; you approve the installation on GitHub.
 4. Choosing an installation and the repositories to monitor, selecting a model, and deciding whether to process existing PRs on first start.
-5. Saving private configuration, running diagnostics, and offering to start the review bot. A Homebrew installation starts a background service; a source checkout runs in the foreground.
+5. Saving private configuration, running diagnostics, offering to set the auto-approve key, and offering to start the review bot. A Homebrew installation starts a background service; a source checkout runs in the foreground.
 
 Re-run setup to change the configuration. Existing configuration is backed up; an interrupted App installation resumes from the saved registration. Keep the terminal open during browser authorization. Setup uses no hosted callback service.
 
@@ -74,6 +75,7 @@ rol stop
 rol daemon                        # foreground, also usable with your own supervisor
 rol once --repo owner/repo --pr 42 --dry-run
 rol once --repo owner/repo --pr 42
+rol approver set                  # the key auto-approve approves with (set | status | clear)
 ```
 
 Configuration and credentials live in `~/.config/review-of-legends/`; state and review workspaces live in its `data/` directory. Credentials are written with mode `0600`. They are not stored in the Homebrew Cellar or repository. `ROL_HOME` selects another directory for foreground use. `rol --config /path/reviewer.json daemon` runs an existing deployment configuration.

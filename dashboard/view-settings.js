@@ -16,6 +16,8 @@ import {
   describeAdminRow,
 } from './admins.js';
 import {
+  describeAutoApprove,
+  describeAutoApproveBlocker,
   describeOutlineSource,
   describeRepositoryAgents,
   describeRepositoryProblem,
@@ -167,7 +169,51 @@ function outlineControls(row, index, { readOnly, saving, onOutline }) {
   ]);
 }
 
-function repositoryItem(row, index, { readOnly, saving, now, onRemove, onOutline }) {
+/** The auto-approve switch of one repository (admin), or one line saying
+ *  what runs (read-only). Position-based ids, like the outline switches. */
+function autoApproveControls(row, index, { readOnly, saving, onAutoApprove }) {
+  const approve = row.auto_approve;
+  const blocker = describeAutoApproveBlocker(row);
+  if (readOnly || !onAutoApprove) {
+    return el('div', { class: 'repo__outline' }, [
+      el('span', { class: 'repo__meta quiet', text: describeAutoApprove(row) }),
+      blocker ? el('span', { class: 'repo__meta quiet', text: blocker }) : null,
+    ]);
+  }
+  const busy = saving !== null;
+  return el('div', { class: 'repo__outline' }, [
+    el('div', { class: 'repo__toggles' }, [
+      el('label', {
+        class: 'repo__toggle',
+        for: `repo-approve-${index}`,
+        title: 'Approve the pull request as the approver account when every reviewer agent passes',
+      }, [
+        el('input', {
+          type: 'checkbox',
+          id: `repo-approve-${index}`,
+          checked: approve.enabled,
+          disabled: busy,
+          'aria-busy': saving === `approve:${row.repo}` ? 'true' : null,
+          on: { change: (event) => onAutoApprove(row.repo, { enabled: event.target.checked }) },
+        }),
+        el('span', { text: 'Auto-approve' }),
+        el('span', { class: 'quiet', text: `(${describeOutlineSource(approve.source)})` }),
+      ]),
+      approve.source === 'dashboard' ? el('button', {
+        class: 'button button--quiet',
+        type: 'button',
+        id: `repo-approve-reset-${index}`,
+        disabled: busy,
+        text: 'Use config',
+        'aria-label': `Use config/reviewer.json for auto-approve of ${row.repo}`,
+        on: { click: () => onAutoApprove(row.repo, { enabled: null }) },
+      }) : null,
+    ]),
+    blocker ? el('span', { class: 'repo__meta quiet', text: blocker }) : null,
+  ]);
+}
+
+function repositoryItem(row, index, { readOnly, saving, now, onRemove, onOutline, onAutoApprove }) {
   const removing = saving === row.repo;
   return el('li', { class: 'repo' }, [
     el('div', { class: 'repo__head' }, [
@@ -195,6 +241,7 @@ function repositoryItem(row, index, { readOnly, saving, now, onRemove, onOutline
     }),
     el('span', { class: 'repo__meta quiet', text: describeRepositoryAgents(row) }),
     outlineControls(row, index, { readOnly, saving, onOutline }),
+    autoApproveControls(row, index, { readOnly, saving, onAutoApprove }),
     row.problem ? el('p', { class: 'notice', role: 'status', text: describeRepositoryProblem(row) }) : null,
   ]);
 }
@@ -267,6 +314,7 @@ export function renderRepositorySettings({
   onAdd,
   onRemove,
   onOutline,
+  onAutoApprove,
   onReload,
 }) {
   const body = [
@@ -285,6 +333,7 @@ export function renderRepositorySettings({
       now,
       onRemove,
       onOutline,
+      onAutoApprove,
     }))));
   } else if (model.loaded) {
     body.push(el('p', { class: 'empty', text: 'The service reported no repositories.' }));

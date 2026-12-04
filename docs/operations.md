@@ -23,7 +23,10 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   lifecycle*).
 - A finding's line comes from the code it quotes, not from the line number the agent counted (see
   *Placing findings*).
-- Reviews are submitted as `APPROVE` only when **all** of the following hold; otherwise the service
+- After a posted review passes, a second GitHub account approves the PR at the reviewed commit,
+  through `gh` with that account's key (on per repository by default; nothing is approved until
+  the key is set). See *Auto-approve*.
+- The review itself (as the App) is submitted as `APPROVE` only when **all** of the following hold; otherwise the service
   posts a non-approving `COMMENT` review:
   - `approval.enabled` is `true` in `config/reviewer.json` (default: `false`; opt-in because the
     LLM agents that decide P0/P1 see attacker-influenced PR titles, bodies, and diffs).
@@ -487,6 +490,92 @@ Recommended rulesets (the operator sets them after the deploy), source "Review o
 - A PR that was already open when its repository was first watched is in the baseline, unreviewed,
   so it has no reviewed status until a review of it is posted: its next push starts its first
   review, or an admin retries it from the dashboard.
+
+### Auto-approve
+
+**A review that passes approves the pull request as a second GitHub account, the approver, with
+that account's own key through the GitHub CLI.** It is on for every repository by default and
+approves nothing until the key is set on the host. It exists because the review bot's own
+`COMMENT` review cannot satisfy a ruleset's required approving review; the approver's can, when
+the account has write access.
+
+A review **passes** when all of these hold, the same bar as the App's own `APPROVE`:
+
+- every agent selected for the repository returned a result (no quorum shortfall);
+- no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks;
+- no required agent failed its verdict;
+- the review is not partial: every file in the review scope was read in full (a file cut by
+  `max_diff_chars` or sent without a patch blocks; files left out by the scope do not).
+
+What happens after a review is **posted** (never in a dry run, never when the POST failed or its
+outcome is unknown):
+
+- **Passes:** the service reads the PR again with the App. It approves only when the head is still
+  the reviewed commit, the PR is open and not a draft, and the approver did not open it. Then it
+  lists the PR's reviews with the approver key and posts `APPROVE` pinned to the reviewed commit
+  (`gh api --method POST repos/<repo>/pulls/<n>/reviews`, `commit_id` set), unless the approver
+  already approved that commit. A retried review of the same head does not approve twice.
+- **Does not pass:** when the head is still the reviewed commit, every `APPROVED` review the
+  approver left on the PR, on any commit, is dismissed with the reasons
+  (`PUT …/reviews/<id>/dismissals`). An approval of an earlier head never outlives a failing one.
+  A ruleset that restricts who may dismiss reviews can refuse this. The progress comment then says
+  to dismiss the approval by hand.
+- The outcome ("Approved by <login> at <head>", "Already approved …", "Not approved: <reason>",
+  "Dismissed N earlier approval(s) …") is added to the live progress comment and the log. A
+  missing key is logged only: it is the operator's to fix, not the PR author's. Approval is best
+  effort: a gh failure never fails the review, which is already posted.
+
+**Per repository.** Each repository's switch is the first of these that is set:
+
+1. The dashboard's Settings → Repositories switch, admin only
+   (`PUT /api/settings/repositories/<owner>/<name>/auto-approve`, body `{"enabled": true|false}`,
+   `null` hands it back to the config; store key `auto_approve_repositories`). The daemon reads it
+   after each posted review.
+2. `auto_approve.repositories` in `config/reviewer.json`: `{"owner/name": {"enabled": false}}`
+   (repositories in `config.repositories` only).
+3. `auto_approve.enabled`: the default for every repository, `true` when absent.
+
+The Settings page shows each switch with its source, and says when a switch is on but no key is
+set.
+
+**The key.** GitHub has no approve-only permission. The narrowest key that can approve is a
+**fine-grained personal access token** of the approver account, with:
+
+- *Repository access*: only the reviewed repositories. For an organisation, its owner may have to
+  allow fine-grained tokens and approve the request.
+- *Permissions*: **Pull requests: Read and write**. *Metadata: Read* comes with it. Nothing else.
+
+Its approval counts toward a ruleset's required reviews only when the account has write access
+to the repository. Use an account that does not author the pull requests: GitHub refuses
+self-approval. Set it up on the review host, as the account the daemon runs as:
+
+```sh
+rol approver set                       # prompts for the key (hidden), or reads stdin
+rol approver set --token-file key.txt  # or from a file
+rol approver status                    # the approver's login, each repository's access and switch
+rol approver clear                     # delete the key; nothing is approved from the next review on
+# a deployed tree: python3 -m code_review_service --config config/reviewer.json approver set
+```
+
+`approver set` checks the key before it saves anything. The key must be one GitHub token. It must
+be fine-grained, unless `--allow-broad-token` is given. It must belong to an account other than
+the review bot. It must read the pull requests of at least one review repository. For each
+repository it also says whether the account has write access. The key is written to
+`auto_approve.token_path` with mode 600; the default `approver.token` is relative to the config
+file. A deployed tree that is replaced on each deploy must point this outside the tree, for
+example `~/review-of-legends/approver.token`. A key file that other accounts can read is refused
+and reported, not used. `rol setup` offers this step after its checks, and `doctor` prints each
+repository's switch and the key's state.
+
+How the key is used: the service starts `gh` (`gh_bin`) with the key in `GH_TOKEN`, an empty
+private `GH_CONFIG_DIR` and `HOME`, and only `PATH` from its own environment. The host's own `gh`
+login is never read or changed. The key never reaches an agent, a prompt, a log line or a comment.
+
+**Risk.** The agents that decide whether a review passes read the PR's title, body and diff,
+which the PR's author controls, so a prompt-injected PR that passes the review is approved too.
+On a public repository, keep the contributor gate on (see *Contributor gate*). Switch
+auto-approve off where an approval must come from a person, and keep a ruleset that dismisses
+stale approvals on new commits.
 
 ## Configure agents
 
@@ -1167,6 +1256,7 @@ Opening the pull request needs Contents write. Without it, the reply asks a main
 
 ```sh
 ./bin/code-review-service doctor
+./bin/code-review-service approver status   # set | status | clear: the auto-approve key (see Auto-approve)
 ./bin/code-review-service once --dry-run
 ./bin/code-review-service once --repo 2lab-ai/review-of-legends --dry-run
 ./bin/code-review-service once --pr 123 --force

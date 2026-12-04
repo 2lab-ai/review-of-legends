@@ -39,6 +39,7 @@ export function projectRepositoryRow(row) {
     // Why the service skips it (too few agents for the quorum), if it does.
     problem: text(row.problem, 300),
     visual_outline: projectVisualOutline(row.visual_outline),
+    auto_approve: projectAutoApprove(row.auto_approve),
   };
 }
 
@@ -57,6 +58,35 @@ export function projectVisualOutline(raw) {
     ui_diff_available: source.ui_diff_available === true,
     ui_diff_config: source.ui_diff_config === true,
   };
+}
+
+/** The repository's auto-approve switch, as the service reads it. `key` is
+ *  whether the approver key is set on the host (null: unknown). */
+export function projectAutoApprove(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: source.enabled === true,
+    source: OUTLINE_SOURCES.has(source.source) ? source.source : 'default',
+    key: typeof source.key === 'boolean' ? source.key : null,
+    effective: source.effective === true,
+  };
+}
+
+export function describeAutoApprove(row) {
+  const approve = row && row.auto_approve ? row.auto_approve : projectAutoApprove(null);
+  return `Auto-approve: ${approve.enabled ? 'on' : 'off'} (${describeOutlineSource(approve.source)})`;
+}
+
+/** Why an auto-approve switched on approves nothing, or null. */
+export function describeAutoApproveBlocker(row) {
+  const approve = row && row.auto_approve ? row.auto_approve : projectAutoApprove(null);
+  if (!approve.enabled || approve.key !== false) return null;
+  return 'Auto-approve is on but no approver key is set on the host (rol approver set), so nothing is approved.';
+}
+
+export function autoApproveNotice(repo, payloadRow) {
+  if (!payloadRow) return `Saved the auto-approve setting for ${repo}. The next posted review uses it.`;
+  return `Saved for ${repo}: ${describeAutoApprove(payloadRow)}. The next posted review uses it.`;
 }
 
 export function describeOutlineSource(source) {
@@ -183,7 +213,8 @@ export function repositoryActionError(described, action) {
   return {
     ...described,
     title: action === 'remove' ? 'The repository was not removed'
-      : action === 'outline' ? 'The visual outline setting was not changed' : 'The repository was not added',
+      : action === 'outline' ? 'The visual outline setting was not changed'
+        : action === 'approve' ? 'The auto-approve setting was not changed' : 'The repository was not added',
     recovery: described.status >= 500 && !described.detail ? 'Reload the list to see what is in effect, then try again.' : '',
   };
 }
