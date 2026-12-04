@@ -312,6 +312,11 @@ def dashboard_db_path(config: Dict[str, Any], state_path: Path) -> Optional[Path
     return None
 
 
+def dashboard_configured(config: Dict[str, Any]) -> bool:
+    """Whether this config records to a dashboard store (dashboard_db_path is set)."""
+    return dashboard_db_path(config, Path("state.json")) is not None
+
+
 def open_store(
     config: Dict[str, Any],
     state_path: Path,
@@ -458,6 +463,27 @@ class DashboardRecorder:
         if stage is not None:
             fields["stage"] = stage
         self._update("running", **fields)
+
+    @property
+    def has_store(self) -> bool:
+        return self._store is not None
+
+    def read_setting(self, key: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Like ``setting``, and whether the store answered: ``(value or None, readable)``.
+
+        For a choice whose unknown value must not fall back to the config (the
+        auto-approve switch): ``readable`` is False only when a store is
+        attached and the read failed.
+        """
+        if self._store is None:
+            return None, True
+        try:
+            row = self._store.get_setting(key)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller as unreadable
+            self._log("WARNING dashboard setting %s unreadable: %r" % (key, exc))
+            return None, False
+        value = row.get("value") if isinstance(row, dict) else None
+        return (value if isinstance(value, dict) else None), True
 
     def setting(self, key: str) -> Optional[Dict[str, Any]]:
         """A dashboard-set operator setting's value, or None (never raises).

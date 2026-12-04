@@ -6716,6 +6716,14 @@ def review_pr(
         title=str(pr.get("title", "") or ""),
         url=str(pr.get("html_url", "") or ""),
     )
+    if not dry_run:
+        # An approval by the approver account stands only for the commit whose review
+        # passed: approvals of other commits go before this head is reviewed, whether or
+        # not its review is ever posted. Best effort, never raises; nothing without a key.
+        approver.withdraw_stale(
+            config=config, config_dir=config_path.parent, repo=client.repo, number=number,
+            head_sha=str(head_sha), log=log,
+        )
     # Whether this repository gets the visual outline and its UI diff: the
     # dashboard's per-repository choice, else visual_outline.repositories, else
     # visual_outline.enabled (ui_diff.repository_settings). Read once.
@@ -7528,7 +7536,11 @@ def review_pr(
             )
             # Auto-approve, after a confirmed POST only: a passing head is approved
             # as the approver account (its own key, through gh), a failing one takes
-            # back that account's earlier approval. Best effort, never raises.
+            # back that account's earlier approval. Best effort, never raises. A
+            # dashboard choice that cannot be read is unknown, not the config's "on".
+            approve_stored, approve_readable = recorder.read_setting(approver.SETTING)
+            if not recorder.has_store and dashboard_execution.dashboard_configured(config):
+                approve_readable = False
             approval_note = approver.settle(
                 config=config,
                 config_dir=config_path.parent,
@@ -7546,7 +7558,8 @@ def review_pr(
                     not_read=not_read,
                 ),
                 files_total=len(files),
-                stored=recorder.setting(approver.SETTING),
+                stored=approve_stored,
+                stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),
                 version=version,
                 log=log,
@@ -8080,6 +8093,9 @@ def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: b
         problem = ""
     except (approver.ApproverError, OSError) as exc:
         token, problem = None, str(exc)
+    if approver.inside_tree(path, config_dir):
+        print(f"approver key: WARNING {path} is inside the installed tree: a deploy deletes it; "
+              "set auto_approve.token_path outside it")
     for repo in config["repositories"]:
         settings = approver.repository_settings(config, repo, None, key_present=token is not None)
         source = "config default" if settings["source"] == "default" else "config/reviewer.json"
@@ -8152,6 +8168,11 @@ def run_approver(args: argparse.Namespace) -> int:
             raise ServiceError("the key reads no review repository; give it access to them and run approver set again")
     except approver.ApproverError as exc:
         raise ServiceError(f"approver key not saved: {exc}") from None
+    if approver.inside_tree(path, config_path.parent):
+        raise ServiceError(
+            f"{path} is inside the installed tree, which a deploy replaces and secrets never enter: "
+            "set auto_approve.token_path outside it (for example ~/review-of-legends/approver.token)"
+        )
     approver.write_token(path, token)
     print(f"approver key saved: {path} (mode 600). A passing review is approved by {login} from the next review on.")
     return 0

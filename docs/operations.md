@@ -512,6 +512,10 @@ A review **passes** when all of these hold:
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.
 
+**Before a head is reviewed**, the approver's approvals of any other commit of the PR are
+dismissed. An approval stands only for the commit whose review passed, so it does not outlive a
+push even when the new head's review is never posted (quorum, a required agent, an error).
+
 What happens after a review is **posted** (never in a dry run, never when the POST failed or its
 outcome is unknown):
 
@@ -520,9 +524,13 @@ outcome is unknown):
   review read, and the approver did not open it. Then it
   lists the PR's reviews with the approver key and posts `APPROVE` pinned to the reviewed commit
   (`gh api --method POST repos/<repo>/pulls/<n>/reviews`, `commit_id` set), unless the approver
-  already approved that commit. A retried review of the same head does not approve twice.
+  already approved that commit. A retried review of the same head does not approve twice. The PR
+  is read once more after the POST; when a push landed meanwhile, the approval is withdrawn at
+  once. When the dashboard's choices cannot be read (its store is locked or did not open), nothing
+  is approved: the dashboard may have switched the repository off.
 - **Does not pass:** when the head is still the reviewed commit, every `APPROVED` review the
-  approver left on the PR, on any commit, is dismissed with the reasons
+  approver left on the PR, on any commit, is dismissed with the reasons, whatever the switch says
+  now (an approval given while it was on does not outlive a failing head)
   (`PUT …/reviews/<id>/dismissals`). An approval of an earlier head never outlives a failing one.
   A ruleset that restricts who may dismiss reviews can refuse this. The progress comment then says
   to dismiss the approval by hand.
@@ -567,10 +575,12 @@ rol approver clear                     # delete the key; nothing is approved fro
 be fine-grained, unless `--allow-broad-token` is given. It must belong to an account other than
 the review bot. It must read the pull requests of at least one review repository. For each
 repository it also says whether the account has write access. The key is written to
-`auto_approve.token_path` with mode 600; the default `approver.token` is relative to the config
-file. A deployed tree that is replaced on each deploy must point this outside the tree, for
-example `~/review-of-legends/approver.token`. A key file that other accounts can read is refused
-and reported, not used. `rol setup` offers this step after its checks, and `doctor` prints each
+`auto_approve.token_path` with mode 600 (relative to the config file). Without it the key is
+`approver.token` next to the config file, or `~/.config/review-of-legends/approver.token` when the
+config file is in an installed tree (`<tree>/config/reviewer.json`), which a deploy replaces.
+`approver set` refuses a path inside the installed tree, `doctor` warns about one, and
+`.gitignore` lists `approver.token`. A key file that other accounts can read, or that is not
+text, is refused and reported, not used. `rol setup` offers this step after its checks, and `doctor` prints each
 repository's switch and the key's state.
 
 How the key is used: the service starts `gh` (`gh_bin`) with the key in `GH_TOKEN`, an empty

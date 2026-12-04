@@ -122,13 +122,41 @@ def repository_settings(
     return result
 
 
+def service_tree(config_dir: Path) -> Optional[Path]:
+    """The installed tree a config file belongs to (``<tree>/config/reviewer.json``), or None.
+
+    A deploy replaces that tree, and secrets never live in it.
+    """
+    root = config_dir.parent if config_dir.name == "config" else config_dir
+    return root.resolve() if (root / "code_review_service").is_dir() else None
+
+
 def token_path(config: Dict[str, Any], config_dir: Path) -> Path:
-    """Where the approver key lives: ``auto_approve.token_path``, relative to the config file."""
-    value = block(config).get("token_path") or DEFAULT_TOKEN_PATH
+    """Where the approver key lives: ``auto_approve.token_path``, relative to the config file.
+
+    Without one, ``approver.token`` next to the config file, unless that file is
+    in an installed tree: then ``~/.config/review-of-legends/approver.token``.
+    """
+    value = block(config).get("token_path")
+    if not value:
+        if service_tree(config_dir) is not None:
+            return (Path.home() / ".config" / "review-of-legends" / DEFAULT_TOKEN_PATH).resolve()
+        value = DEFAULT_TOKEN_PATH
     path = Path(os.path.expandvars(os.path.expanduser(str(value))))
     if not path.is_absolute():
         path = config_dir / path
     return path.resolve()
+
+
+def inside_tree(path: Path, config_dir: Path) -> bool:
+    tree = service_tree(config_dir)
+    if tree is None:
+        return False
+    try:
+        path.resolve().relative_to(tree)
+    except ValueError:
+        return False
+    return True
 
 
 def validate(config: Dict[str, Any]) -> None:
@@ -220,8 +248,12 @@ def read_token(path: Path) -> Optional[str]:
         raise ApproverError(f"the approver key {path} is not a regular file")
     if info.st_mode & 0o077:
         raise ApproverError(f"the approver key {path} is readable by other accounts: chmod 600 it")
-    with open(str(path), "r", encoding="utf-8") as handle:
-        return check_token_text(handle.read())
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except UnicodeDecodeError:
+        raise ApproverError(f"the approver key {path} is not text: write the token again (approver set)") from None
+    return check_token_text(text)
 
 
 def write_token(path: Path, token: str) -> None:
@@ -401,6 +433,80 @@ def approval_body(version: str, head_sha: str) -> str:
     )
 
 
+def _mine_approved(reviews: List[Dict[str, Any]], login: str) -> List[Dict[str, Any]]:
+    return [
+        review for review in reviews
+        if str(review.get("login", "")).lower() == login.lower() and review.get("state") == "APPROVED"
+    ]
+
+
+def _dismiss_all(
+    gh_bin: str, token: str, repo: str, number: int, reviews: List[Dict[str, Any]], message: str, **kwargs: Any
+) -> Tuple[int, List[str]]:
+    dismissed, failures = 0, []
+    for review in reviews:
+        try:
+            dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
+            dismissed += 1
+        except ApproverError as exc:
+            failures.append(str(exc))
+    return dismissed, failures
+
+
+def _usable_token(config: Dict[str, Any], config_dir: Path, prefix: str, log: Callable[[str], None]) -> Tuple[Optional[str], str]:
+    """``(key or None, note)``: the note is set when a key file exists but cannot be used."""
+    path = token_path(config, config_dir)
+    try:
+        return read_token(path), ""
+    except (ApproverError, OSError) as exc:
+        log(f"{prefix}: WARNING the approver key cannot be used: {exc}")
+        return None, f"the approver key cannot be used ({exc})"
+
+
+def withdraw_stale(
+    *,
+    config: Dict[str, Any],
+    config_dir: Path,
+    repo: str,
+    number: int,
+    head_sha: str,
+    log: Callable[[str], None],
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Before a head is reviewed: dismiss the approver's approvals of any other commit.
+
+    An approval covers only the commit whose review passed. Whether or not
+    this head's review is ever posted, an approval of an earlier head no longer
+    stands for the pull request (GitHub keeps it unless a ruleset dismisses
+    stale approvals). Runs whenever a key exists, whatever the switch says.
+    Returns a log-ready note ("" when nothing was dismissed); never raises.
+    """
+    prefix = f"{repo} pr #{number}"
+    try:
+        token, _ = _usable_token(config, config_dir, prefix, log)
+        if token is None:
+            return ""
+        gh_bin = str(config.get("gh_bin", "gh"))
+        login = approver_login(gh_bin, token, runner=runner)
+        stale = [
+            review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, runner=runner), login)
+            if review.get("commit_id") != head_sha
+        ]
+        if not stale:
+            return ""
+        message = f"Review of Legends: a new head {head_sha[:12]} is under review; this approval was for an earlier commit."
+        dismissed, failures = _dismiss_all(gh_bin, token, repo, number, stale, message, runner=runner)
+        if failures:
+            log(f"{prefix}: WARNING could not dismiss a stale approval by {login}: {failures[0]}")
+        if dismissed:
+            log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of earlier commits before reviewing {head_sha[:12]}")
+            return f"Dismissed {dismissed} approval(s) by {login} of earlier commits."
+        return ""
+    except Exception as exc:  # noqa: BLE001 - never stops a review
+        log(f"{prefix}: WARNING checking earlier approvals failed: {exc!r}")
+        return ""
+
+
 def settle(
     *,
     config: Dict[str, Any],
@@ -415,6 +521,7 @@ def settle(
     current_pr: Callable[[], Dict[str, Any]],
     version: str,
     log: Callable[[str], None],
+    stored_readable: bool = True,
     runner: Callable[..., Any] = subprocess.run,
 ) -> str:
     """Approve a passing reviewed head, or take back the approver's approval of a failing one.
@@ -422,78 +529,102 @@ def settle(
     Called once per posted review. Returns a one-line note for the progress
     comment ("" when there is nothing to say). Never raises: approval is best
     effort after the review is already posted.
+
+    ``stored_readable`` False means the dashboard's choices could not be read:
+    the switch is then unknown and nothing is approved (dismissal still runs).
     """
     prefix = f"{repo} pr #{number}"
-    settings = repository_settings(config, repo, stored)
-    if not settings["enabled"]:
-        return ""
-    gh_bin = str(config.get("gh_bin", "gh"))
-    path = token_path(config, config_dir)
     try:
-        token = read_token(path)
-    except (ApproverError, OSError) as exc:
-        log(f"{prefix}: WARNING auto-approve skipped: {exc}")
-        return f"Not approved: the approver key cannot be used ({exc})."
-    if token is None:
-        # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
-        if not reasons:
-            log(f"{prefix}: not approved: auto-approve is on but no approver key is set at {path} (approver set)")
-        return ""
-    kwargs = {"runner": runner}
-    try:
-        login = approver_login(gh_bin, token, **kwargs)
-        current = current_pr()
-        current_head = str(((current.get("head") or {}).get("sha")) or "")
-        moved = current_head != head_sha or current.get("state") not in (None, "open")
-        if reasons:
-            if moved:
-                return ""
-            reviews = list_reviews(gh_bin, token, repo, number, **kwargs)
-            mine = [
-                review for review in reviews
-                if str(review.get("login", "")).lower() == login.lower() and review.get("state") == "APPROVED"
-            ]
-            dismissed = 0
-            failures = []
-            message = f"Review of Legends: {head_sha[:12]} did not pass ({'; '.join(reasons)})."
-            for review in mine:
-                try:
-                    dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
-                    dismissed += 1
-                except ApproverError as exc:
-                    failures.append(str(exc))
-            if dismissed:
-                log(f"{prefix}: dismissed {dismissed} approval(s) by {login}: {head_sha[:12]} did not pass")
-            if failures:
-                log(f"{prefix}: WARNING could not dismiss an approval by {login}: {failures[0]}")
-                return (f"An earlier approval by {login} could not be dismissed ({failures[0]}); "
-                        "dismiss it by hand, this head did not pass.")
-            return f"Dismissed {dismissed} earlier approval(s) by {login}: this head did not pass." if dismissed else ""
-        if pr_author and pr_author.lower() == login.lower():
-            return f"Not approved: {login} (the approver account) opened this pull request."
-        if moved:
-            return "Not approved: the pull request moved on since this review (new head, closed or merged)."
-        if current.get("draft") is True:
-            return "Not approved: the pull request is a draft."
-        # GitHub lists at most 3000 files of a pull request: a list shorter than
-        # its count was not reviewed whole.
-        changed = current.get("changed_files")
-        if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
-            return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
-        reviews = list_reviews(gh_bin, token, repo, number, **kwargs)
-        if any(
-            str(review.get("login", "")).lower() == login.lower()
-            and review.get("state") == "APPROVED" and review.get("commit_id") == head_sha
-            for review in reviews
-        ):
-            return f"Already approved by {login} at {head_sha[:12]}."
-        posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
-        log(f"{prefix}: approved {head_sha[:12]} as {login}")
-        url = str(posted.get("html_url") or "")
-        return f"Approved by {login} at {head_sha[:12]}." + (f" {url}" if url else "")
+        return _settle(
+            config, config_dir, repo, number, head_sha, pr_author, reasons, files_total, stored,
+            current_pr, version, log, stored_readable, runner, prefix,
+        )
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
     except Exception as exc:  # noqa: BLE001 - the review is posted; approval never fails it
         log(f"{prefix}: WARNING auto-approve failed: {exc!r}")
         return "Not approved: auto-approve failed; see the service log."
+
+
+def _settle(
+    config: Dict[str, Any],
+    config_dir: Path,
+    repo: str,
+    number: int,
+    head_sha: str,
+    pr_author: str,
+    reasons: List[str],
+    files_total: Optional[int],
+    stored: Any,
+    current_pr: Callable[[], Dict[str, Any]],
+    version: str,
+    log: Callable[[str], None],
+    stored_readable: bool,
+    runner: Callable[..., Any],
+    prefix: str,
+) -> str:
+    enabled = repository_settings(config, repo, stored)["enabled"]
+    if not reasons and not enabled:
+        return ""
+    token, problem = _usable_token(config, config_dir, prefix, log)
+    if problem:
+        return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
+    if token is None:
+        # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
+        if not reasons:
+            log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
+                f"at {token_path(config, config_dir)} (approver set)")
+        return ""
+    gh_bin = str(config.get("gh_bin", "gh"))
+    kwargs = {"runner": runner}
+    login = approver_login(gh_bin, token, **kwargs)
+    current = current_pr()
+    current_head = str(((current.get("head") or {}).get("sha")) or "")
+    moved = current_head != head_sha or current.get("state") not in (None, "open")
+    if reasons:
+        # A failing head takes back every approval the approver gave on the PR,
+        # whatever the switch says now: an approval stands only for a head that passed.
+        if moved:
+            return ""
+        mine = _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
+        message = f"Review of Legends: {head_sha[:12]} did not pass ({'; '.join(reasons)})."
+        dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine, message, **kwargs)
+        if dismissed:
+            log(f"{prefix}: dismissed {dismissed} approval(s) by {login}: {head_sha[:12]} did not pass")
+        if failures:
+            log(f"{prefix}: WARNING could not dismiss an approval by {login}: {failures[0]}")
+            return (f"An earlier approval by {login} could not be dismissed ({failures[0]}); "
+                    "dismiss it by hand, this head did not pass.")
+        return f"Dismissed {dismissed} earlier approval(s) by {login}: this head did not pass." if dismissed else ""
+    if not stored_readable:
+        # The dashboard may have switched this repository off; unknown is not on.
+        log(f"{prefix}: not approved: the dashboard's auto-approve choices could not be read")
+        return "Not approved: the dashboard's auto-approve choices could not be read."
+    if pr_author and pr_author.lower() == login.lower():
+        return f"Not approved: {login} (the approver account) opened this pull request."
+    if moved:
+        return "Not approved: the pull request moved on since this review (new head, closed or merged)."
+    if current.get("draft") is True:
+        return "Not approved: the pull request is a draft."
+    # GitHub lists at most 3000 files of a pull request: a list shorter than
+    # its count was not reviewed whole.
+    changed = current.get("changed_files")
+    if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
+        return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
+    if any(review.get("commit_id") == head_sha
+           for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
+        return f"Already approved by {login} at {head_sha[:12]}."
+    posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
+    log(f"{prefix}: approved {head_sha[:12]} as {login}")
+    # A push between the check above and the POST: the approval must not cover the new head.
+    after = current_pr()
+    after_head = str(((after.get("head") or {}).get("sha")) or "")
+    if after_head != head_sha and isinstance(posted.get("id"), int):
+        dismiss(gh_bin, token, repo, number, int(posted["id"]),
+                f"Review of Legends: the head moved to {after_head[:12]} while {head_sha[:12]} was being approved.",
+                **kwargs)
+        log(f"{prefix}: withdrew the approval of {head_sha[:12]}: the head moved to {after_head[:12]}")
+        return f"Approval withdrawn: the head moved to {after_head[:12]} while {head_sha[:12]} was being approved."
+    url = str(posted.get("html_url") or "")
+    return f"Approved by {login} at {head_sha[:12]}." + (f" {url}" if url else "")

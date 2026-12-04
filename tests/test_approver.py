@@ -157,6 +157,17 @@ class KeyFileTest(unittest.TestCase):
         config = {"auto_approve": {"token_path": "/srv/keys/a.token"}}
         self.assertEqual(approver.token_path(config, Path("/etc/rol")), Path("/srv/keys/a.token").resolve())
 
+    def test_the_default_key_never_lands_in_an_installed_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "code_review_service").mkdir(parents=True)
+            (tree / "config").mkdir()
+            default = approver.token_path({}, tree / "config")
+            self.assertEqual(default, (Path.home() / ".config/review-of-legends/approver.token").resolve())
+            self.assertFalse(approver.inside_tree(default, tree / "config"))
+            inside = approver.token_path({"auto_approve": {"token_path": "approver.token"}}, tree / "config")
+            self.assertTrue(approver.inside_tree(inside, tree / "config"))
+
 
 class GhTest(unittest.TestCase):
     def test_gh_gets_the_key_and_nothing_else_from_the_daemon(self) -> None:
@@ -204,11 +215,12 @@ class SettleTest(unittest.TestCase):
     def key(self) -> None:
         approver.write_token(self.dir / "approver.token", FINE)
 
-    def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3) -> str:
+    def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3,
+               stored_readable: bool = True, current_pr=None) -> str:
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, pr_author=author,
-            reasons=list(reasons), files_total=files_total, stored=stored, current_pr=lambda: self.pr,
-            version="v1.4.0", log=self.logs.append, runner=fake,
+            reasons=list(reasons), files_total=files_total, stored=stored, current_pr=current_pr or (lambda: self.pr),
+            version="v1.4.0", log=self.logs.append, stored_readable=stored_readable, runner=fake,
         )
 
     def test_a_passing_review_is_approved_at_its_head(self) -> None:
@@ -285,13 +297,49 @@ class SettleTest(unittest.TestCase):
         note = self.settle(fake, reasons=["not every agent finished"])
         self.assertIn("could not be dismissed", note)
 
-    def test_switched_off_means_no_gh_call_at_all(self) -> None:
+    def test_switched_off_approves_nothing_but_still_takes_back_on_fail(self) -> None:
         self.key()
-        fake = FakeGh()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
         self.assertEqual(self.settle(fake, stored={"repositories": {"o/r": {"enabled": False}}}), "")
         self.config["auto_approve"] = {"enabled": False}
         self.assertEqual(self.settle(fake), "")
+        self.assertEqual(fake.calls, [], "a passing head with the switch off calls nothing")
+        # An approval given while it was on does not outlive a failing head.
+        note = self.settle(fake, reasons=["a P0/P1 finding"])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertIn("Dismissed 1", note)
+
+    def test_unreadable_dashboard_choices_approve_nothing(self) -> None:
+        """The dashboard may have switched the repository off: unknown is not the config's on."""
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, stored_readable=False)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("could not be read", note)
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        self.settle(fake, reasons=["a P0/P1 finding"], stored_readable=False)
+        self.assertEqual(len(fake.dismissed()), 1, "dismissal does not need the switch")
+
+    def test_a_push_during_the_approval_withdraws_it(self) -> None:
+        self.key()
+        reads = [dict(self.pr), {"head": {"sha": OLD}, "state": "open", "draft": False, "changed_files": 3}]
+        fake = FakeGh()
+        note = self.settle(fake, current_pr=lambda: reads.pop(0))
+        self.assertEqual(len(fake.posts()), 1)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/99/dismissals"])
+        self.assertIn("Approval withdrawn", note)
+
+    def test_a_key_file_that_is_not_text_never_raises(self) -> None:
+        path = self.dir / "approver.token"
+        path.write_bytes(b"\xff\xfe" + b"x" * 30)
+        os.chmod(path, 0o600)
+        fake = FakeGh()
+        note = self.settle(fake)
         self.assertEqual(fake.calls, [])
+        self.assertIn("not text", note)
+        self.assertIn("not text", self.settle(fake, reasons=["x"]))
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, log=self.logs.append, runner=fake), "")
 
     def test_without_a_key_nothing_runs_and_the_log_says_so(self) -> None:
         fake = FakeGh()
@@ -324,6 +372,36 @@ class SettleTest(unittest.TestCase):
         )
         self.assertIn("see the service log", note)
 
+    def test_withdraw_stale_dismisses_approvals_of_other_commits_only(self) -> None:
+        self.key()
+        fake = FakeGh(reviews=[
+            {"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"},
+            {"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"},
+            {"id": 3, "state": "APPROVED", "commit_id": OLD, "login": "a-person"},
+        ])
+        note = approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                       head_sha=HEAD, log=self.logs.append, runner=fake)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertIn("Dismissed 1", note)
+        # Whatever the switch says, and silently without a key.
+        self.config["auto_approve"] = {"enabled": False}
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": OLD, "login": "approver-bot"}])
+        approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                head_sha=HEAD, log=self.logs.append, runner=fake)
+        self.assertEqual(len(fake.dismissed()), 1)
+        (self.dir / "approver.token").unlink()
+        fake = FakeGh()
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, log=self.logs.append, runner=fake), "")
+        self.assertEqual(fake.calls, [])
+
+    def test_withdraw_stale_never_raises(self) -> None:
+        self.key()
+        fake = FakeGh(fail={"api user": "Bad credentials (HTTP 401)"})
+        self.assertEqual(approver.withdraw_stale(config=self.config, config_dir=self.dir, repo="o/r", number=7,
+                                                 head_sha=HEAD, log=self.logs.append, runner=fake), "")
+        self.assertTrue(any("checking earlier approvals failed" in line for line in self.logs))
+
     def test_blockers_name_every_reason(self) -> None:
         self.assertEqual(approver.blockers(all_agents_succeeded=True, blocking_findings=False,
                                            required_failed=False, not_read=[]), [])
@@ -341,6 +419,28 @@ class SettleTest(unittest.TestCase):
         reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False,
                                     not_read=[("a.md", "documentation"), ("b.md", "documentation"), ("big.py", "budget")])
         self.assertEqual(reasons, ["3 changed file(s) not reviewed in full (budget 1, documentation 2)"])
+
+
+class RecorderReadSettingTest(unittest.TestCase):
+    def test_unreadable_only_when_an_attached_store_fails(self) -> None:
+        from code_review_service import dashboard_execution
+
+        class Store:
+            def __init__(self, fail: bool) -> None:
+                self.fail = fail
+
+            def get_setting(self, key):
+                if self.fail:
+                    raise OSError("database is locked")
+                return {"value": {"repositories": {"o/r": {"enabled": False}}}}
+
+        self.assertEqual(dashboard_execution.DashboardRecorder(None).read_setting("k"), (None, True))
+        self.assertEqual(dashboard_execution.DashboardRecorder(Store(True), logger=lambda _m: None).read_setting("k"),
+                         (None, False))
+        self.assertEqual(dashboard_execution.DashboardRecorder(Store(False)).read_setting("k"),
+                         ({"repositories": {"o/r": {"enabled": False}}}, True))
+        self.assertTrue(dashboard_execution.dashboard_configured({"dashboard": {"enabled": True}}))
+        self.assertFalse(dashboard_execution.dashboard_configured({"dashboard": {"enabled": False}}))
 
 
 class ReviewPrWiringTest(unittest.TestCase):
@@ -367,6 +467,7 @@ class ReviewPrWiringTest(unittest.TestCase):
             calls.append(kwargs)
             return "Approved by approver-bot at abc123456789."
 
+        self.withdrawn: List[Dict[str, Any]] = []
         with tempfile.TemporaryDirectory() as tmp:
             config["work_dir"] = str(Path(tmp) / "work")
             pr = {"number": 3, "head": {"sha": "abc123456789"}, "base": {"sha": "b" * 12}, "title": "t", "body": "",
@@ -374,7 +475,8 @@ class ReviewPrWiringTest(unittest.TestCase):
             with mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {"agent": agent["id"], "summary": "ok", "findings": findings}), \
                  mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
                  mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
-                 mock.patch.object(approver, "settle", settle):
+                 mock.patch.object(approver, "settle", settle), \
+                 mock.patch.object(approver, "withdraw_stale", lambda **kw: self.withdrawn.append(kw) or ""):
                 svc.review_pr(client, config, Path(tmp) / "config" / "reviewer.json", pr, {"reviewed": {}})
         return client, calls
 
@@ -385,6 +487,10 @@ class ReviewPrWiringTest(unittest.TestCase):
         self.assertEqual((calls[0]["repo"], calls[0]["number"], calls[0]["head_sha"], calls[0]["pr_author"]),
                          ("owner/repo", 3, "abc123456789", "dev"))
         self.assertEqual(calls[0]["files_total"], 1)
+        # No dashboard here: the switch is the config's, readable.
+        self.assertIs(calls[0]["stored_readable"], True)
+        # Earlier approvals of other commits are checked once, before the agents run.
+        self.assertEqual([(kw["number"], kw["head_sha"]) for kw in self.withdrawn], [(3, "abc123456789")])
         # The App's own review stays a COMMENT (approval.enabled is off).
         self.assertEqual(client.review_events, ["COMMENT"])
         self.assertIn("Approved by approver-bot", client.progress_bodies[-1])
@@ -457,6 +563,17 @@ class ApproverCommandTest(unittest.TestCase):
         code, out = self.run_cli("clear")
         self.assertEqual(code, 0, out)
         self.assertFalse(self.key.exists())
+
+    def test_a_key_path_inside_the_installed_tree_is_refused(self) -> None:
+        (self.config.parent.parent / "code_review_service").mkdir()
+        data = json.loads(self.config.read_text())
+        data["auto_approve"] = {"token_path": "approver.token"}
+        self.config.write_text(json.dumps(data))
+        self.source.write_text(FINE)
+        code, out = self.run_cli("set", "--token-file", str(self.source))
+        self.assertEqual(code, 1)
+        self.assertIn("inside the installed tree", out)
+        self.assertFalse((self.config.parent / "approver.token").exists())
 
     def test_a_classic_token_is_refused_unless_allowed(self) -> None:
         self.source.write_text(CLASSIC)
