@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
@@ -224,7 +225,7 @@ class SettleTest(unittest.TestCase):
         self.files = [{"filename": f"f{i}.py", "status": "modified", "sha": "s", "patch": "+x"} for i in range(3)]
         self.listed = list(self.files)
         self.reviewer = "review-bot[bot]"
-        self.classic = False
+        self.gate: Optional[str] = None
 
     def key(self) -> None:
         approver.write_token(self.dir / "approver.token", FINE)
@@ -236,7 +237,7 @@ class SettleTest(unittest.TestCase):
             pr_author=author, reasons=list(reasons), files_total=files_total,
             reviewed_diff=approver.diff_identity(self.files), stored=stored,
             current_pr=current_pr or (lambda: self.pr), current_files=lambda: self.listed,
-            reviewer_login=lambda: self.reviewer, classic_protection=lambda: self.classic, version="v1.4.0",
+            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
             log=self.logs.append, stored_readable=stored_readable, runner=fake,
         )
 
@@ -393,59 +394,6 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.posts(), [])
         self.assertIn("diff changed", note)
 
-    def test_a_branch_that_keeps_stale_approvals_is_not_approved(self) -> None:
-        """An approval there would also unblock the next, unreviewed push."""
-        self.key()
-        keeps = {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": False,
-                 "require_last_push_approval": False}
-        fake = FakeGh(rules=[keeps])
-        note = self.settle(fake)
-        self.assertEqual(fake.posts(), [])
-        self.assertIn("Dismiss stale pull request approvals", note)
-        self.assertTrue(any("rules/branches/main" in " ".join(call["args"]) for call in fake.calls))
-        # Approval of the last push is not enough: with two approvals required, a person's
-        # approval of the new push plus the stale one would merge it.
-        fake = FakeGh(rules=[dict(keeps, require_last_push_approval=True, required_approving_review_count=2)])
-        self.settle(fake)
-        self.assertEqual(fake.posts(), [])
-        rules_call = next(call["args"] for call in fake.calls if "rules/branches" in " ".join(call["args"]))
-        self.assertIn("--paginate", rules_call, "every page of the rules is read")
-        for safe in ([dict(keeps, dismiss_stale_reviews_on_push=True)],
-                     [dict(keeps, required_approving_review_count=0)],
-                     [keeps, dict(keeps, dismiss_stale_reviews_on_push=True)],
-                     []):
-            fake = FakeGh(rules=safe)
-            self.settle(fake)
-            self.assertEqual(len(fake.posts()), 1, safe)
-
-    def test_unreadable_branch_rules_approve_nothing(self) -> None:
-        self.key()
-        fake = FakeGh(fail={"rules/branches": "Not Found (HTTP 404)"})
-        note = self.settle(fake)
-        self.assertEqual(fake.posts(), [])
-        self.assertTrue(note.startswith("Not approved"), note)
-
-    def test_an_unreadable_rules_answer_is_an_approver_error(self) -> None:
-        def runner(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 0, "true\n", "")
-
-        with self.assertRaises(approver.ApproverError):
-            approver.stale_approvals_kept("gh", FINE, "o/r", "main", runner=runner)
-
-    def test_a_branch_name_with_a_slash_is_encoded(self) -> None:
-        fake = FakeGh()
-        approver.stale_approvals_kept("gh", FINE, "o/r", "release/1.0", runner=fake)
-        self.assertIn("repos/o/r/rules/branches/release%2F1.0?per_page=100", fake.calls[0]["args"])
-
-    def test_classic_branch_protection_is_not_approved(self) -> None:
-        """Its stale-approval setting is not visible to the key, so it cannot be verified."""
-        self.key()
-        self.classic = True
-        fake = FakeGh()
-        note = self.settle(fake)
-        self.assertEqual(fake.posts(), [])
-        self.assertIn("classic branch protection", note)
-
     def test_a_post_with_an_unknown_outcome_is_reconciled(self) -> None:
         self.key()
         landed = [{"id": 5, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}]
@@ -490,10 +438,34 @@ class SettleTest(unittest.TestCase):
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
             current_pr=lambda: self.pr, current_files=lambda: listings.pop(0), reviewer_login=lambda: "",
-            classic_protection=lambda: False, version="v", log=self.logs.append, runner=fake,
+            approval_gate=lambda: None, version="v", log=self.logs.append, runner=fake,
         )
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/99/dismissals"])
         self.assertIn("diff changed", note)
+
+    def test_a_repository_where_an_approval_outlives_a_push_is_not_approved(self) -> None:
+        self.key()
+        self.gate = 'the ruleset "develop" asks for an approval but keeps it on later pushes'
+        fake = FakeGh()
+        note = self.settle(fake)
+        self.assertEqual(fake.posts(), [])
+        self.assertIn("keeps it on later pushes", note)
+
+    def test_a_gate_that_cannot_be_read_approves_nothing(self) -> None:
+        self.key()
+
+        def gate() -> Optional[str]:
+            raise svc.ServiceError("GitHub HTTP 403")
+
+        fake = FakeGh()
+        note = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
+            current_pr=lambda: self.pr, current_files=lambda: self.files, reviewer_login=lambda: "",
+            approval_gate=gate, version="v", log=self.logs.append, runner=fake,
+        )
+        self.assertEqual(fake.posts(), [])
+        self.assertTrue(note.startswith("Not approved"), note)
 
     def test_the_review_account_itself_is_not_an_approver(self) -> None:
         self.key()
@@ -543,7 +515,7 @@ class SettleTest(unittest.TestCase):
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author="dev", reasons=[], files_total=3, reviewed_diff="", stored=None, current_pr=broken,
-            current_files=lambda: [], reviewer_login=lambda: "", classic_protection=lambda: False, version="v",
+            current_files=lambda: [], reviewer_login=lambda: "", approval_gate=lambda: None, version="v",
             log=self.logs.append, runner=FakeGh(),
         )
         self.assertIn("see the service log", note)
@@ -627,6 +599,86 @@ class SettleTest(unittest.TestCase):
         reasons = approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False,
                                     not_read=[("a.md", "documentation"), ("b.md", "documentation"), ("big.py", "budget")])
         self.assertEqual(reasons, ["3 changed file(s) not reviewed in full (budget 1, documentation 2)"])
+
+
+class RulesetProblemTest(unittest.TestCase):
+    KEEPS = {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": False,
+             "require_code_owner_review": False, "require_last_push_approval": False}
+
+    def ruleset(self, **params):
+        return {"id": 1, "name": "develop", "rules": [{"type": "deletion"},
+                                                        {"type": "pull_request", "parameters": dict(self.KEEPS, **params)}]}
+
+    def test_an_approval_kept_on_later_pushes_anywhere_is_a_problem(self) -> None:
+        self.assertIn('"develop"', approver.ruleset_problem([self.ruleset()]))
+        # Code owners alone ask for an approval too.
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0,
+                                                                     require_code_owner_review=True)]))
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0,
+                                                                     required_reviewers=[{"minimum_approvals": 1}])]))
+        # Approval of the last push is not enough.
+        self.assertIsNotNone(approver.ruleset_problem([self.ruleset(require_last_push_approval=True,
+                                                                     required_approving_review_count=2)]))
+
+    def test_stale_dismissal_or_no_approval_is_fine(self) -> None:
+        self.assertIsNone(approver.ruleset_problem([self.ruleset(dismiss_stale_reviews_on_push=True)]))
+        self.assertIsNone(approver.ruleset_problem([self.ruleset(required_approving_review_count=0)]))
+        self.assertIsNone(approver.ruleset_problem([{"name": "checks", "rules": [{"type": "required_status_checks"}]}]))
+        self.assertIsNone(approver.ruleset_problem([]))
+        with self.assertRaises(approver.ApproverError):
+            approver.ruleset_problem([True])  # type: ignore[list-item]
+
+
+class ApprovalGateTest(unittest.TestCase):
+    """svc.approval_gate_problem: every active branch ruleset of the repository, and classic protection."""
+
+    class Client:
+        repo = "o/r"
+
+        def __init__(self, listed, details, protected, classic=()):
+            self.listed, self.details, self.protected, self.classic = listed, details, protected, set(classic)
+            self.paths: List[str] = []
+
+        def request(self, method, path, paginate=False):
+            self.paths.append(path)
+            if path.startswith("repos/o/r/rulesets?"):
+                return self.listed
+            if path.startswith("repos/o/r/rulesets/"):
+                return self.details[int(path.split("/")[-1].split("?")[0])]
+            if path.startswith("repos/o/r/branches?protected=true"):
+                return [{"name": name} for name in self.protected]
+            name = urllib.parse.unquote(path.split("/branches/", 1)[1])
+            return {"protected": True, "protection": {"enabled": name in self.classic}}
+
+    def test_an_organization_ruleset_on_another_branch_counts(self) -> None:
+        keeps = {"type": "pull_request", "parameters": {"required_approving_review_count": 1,
+                                                        "dismiss_stale_reviews_on_push": False}}
+        client = self.Client(
+            [{"id": 1, "target": "branch", "enforcement": "active"},
+             {"id": 2, "target": "branch", "enforcement": "evaluate"},
+             {"id": 3, "target": "tag", "enforcement": "active"}],
+            {1: {"id": 1, "name": "org: release branches", "rules": [keeps]}},
+            ["main"],
+        )
+        self.assertIn("org: release branches", svc.approval_gate_problem(client))
+        self.assertIn("repos/o/r/rulesets?includes_parents=true&per_page=100", client.paths)
+        self.assertNotIn("repos/o/r/rulesets/2?includes_parents=true", client.paths, "evaluate mode enforces nothing")
+
+    def test_classic_protection_on_any_branch_is_a_problem(self) -> None:
+        client = self.Client([], {}, ["main", "release/1"], classic=["release/1"])
+        self.assertIn("release/1 has classic branch protection", svc.approval_gate_problem(client))
+        self.assertIn("repos/o/r/branches/release%2F1", client.paths)
+
+    def test_a_repository_whose_approvals_never_outlive_a_push(self) -> None:
+        fresh = {"type": "pull_request", "parameters": {"required_approving_review_count": 1,
+                                                        "dismiss_stale_reviews_on_push": True}}
+        client = self.Client([{"id": 1, "target": "branch", "enforcement": "active"}],
+                             {1: {"id": 1, "name": "main", "rules": [fresh]}}, ["main"])
+        self.assertIsNone(svc.approval_gate_problem(client))
+
+    def test_too_many_protected_branches_to_check(self) -> None:
+        client = self.Client([], {}, [f"b{i}" for i in range(svc.MAX_PROTECTED_BRANCHES_CHECKED + 1)])
+        self.assertIn("protected branches", svc.approval_gate_problem(client))
 
 
 class ClassicProtectionTest(unittest.TestCase):
@@ -749,7 +801,7 @@ class ReviewPrWiringTest(unittest.TestCase):
         self.assertEqual(calls[0]["files_total"], 1)
         self.assertEqual(calls[0]["reviewed_diff"], approver.diff_identity(client.list_files(3)))
         self.assertEqual(calls[0]["reviewer_login"](), "review-of-legends-bot")
-        self.assertTrue(callable(calls[0]["classic_protection"]))
+        self.assertTrue(callable(calls[0]["approval_gate"]))
         # No dashboard here: the switch is the config's, readable.
         self.assertIs(calls[0]["stored_readable"], True)
         # The App's own review stays a COMMENT (approval.enabled is off).
@@ -859,11 +911,12 @@ class ApproverCommandTest(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
 
-    def run_cli(self, *args: str) -> tuple:
+    def run_cli(self, *args: str, gate: Optional[str] = None) -> tuple:
         out = io.StringIO()
         err = io.StringIO()
         with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
-             mock.patch.object(sys, "stdin", io.StringIO("")):
+             mock.patch.object(sys, "stdin", io.StringIO("")), \
+             mock.patch.object(svc, "approval_gate_problem", lambda client: gate):
             code = svc.main(["--config", str(self.config), "approver", *args])
         return code, out.getvalue() + err.getvalue()
 
@@ -879,7 +932,9 @@ class ApproverCommandTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("approver key: %s -> approver-bot" % self.key.resolve(), out)
         self.assertIn("o/r: ok", out)
-        self.assertIn("o/r@main: an approval does not outlive a push", out)
+        self.assertIn("o/r: an approval does not outlive a push", out)
+        code, out = self.run_cli("status", gate='the ruleset "develop" asks for an approval but keeps it on later pushes')
+        self.assertIn('WARNING the ruleset "develop"', out)
         code, out = self.run_cli("clear")
         self.assertEqual(code, 0, out)
         self.assertFalse(self.key.exists())

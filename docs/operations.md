@@ -522,17 +522,26 @@ not.
 
 **Only where GitHub itself drops a stale approval.** Taking an approval back after a push is not
 fast enough: a person with write access can push and merge (or auto-merge can) before the next
-watch. So the approver approves only on a base branch whose active rulesets either require no
-approval, or have the `pull_request` rule's *Dismiss stale pull request approvals when new commits
-are pushed* on. *Require approval of the most recent reviewable push* is not enough: with two
-approvals required, one person's approval of the new push plus the stale one would merge it. It
-reads every page of the rules with its key (`GET /repos/<repo>/rules/branches/<base>`). Rules it
-cannot read approve nothing.
-Classic branch protection keeps its review settings behind the Administration permission, which
-neither the key nor the App has. So a base branch with classic protection (`protection.enabled`
-on `GET /repos/<repo>/branches/<base>`, read with the App) is not approved. Move its review rule
-into a ruleset. `approver status` prints, for each repository's default branch, whether an
-approval there outlives a push.
+watch. And a retarget carries an approval to another branch. So the approver approves only in a
+repository where an approval can never count for a later push, on any branch:
+
+- every active branch ruleset of the repository and of its organization that asks for an approval
+  (a required count, code owners, or required reviewers) has *Dismiss stale pull request approvals
+  when new commits are pushed* on. *Require approval of the most recent reviewable push* is not
+  enough: with two approvals required, one person's approval of the new push plus the stale one
+  would merge it;
+- no branch has classic branch protection. Its review settings need the Administration permission
+  to read, so they cannot be verified. Move its rules into a ruleset.
+
+The service reads this with the review account's own token (rulesets with `includes_parents`, and
+`protection.enabled` of each protected branch, at most 50), so the approver key needs nothing
+beyond pull requests. A repository whose rules cannot be read approves nothing. `approver status`
+prints the answer per repository. A repository with no approval rule at all is approved: there an
+approval unblocks nothing.
+
+Left open: a retarget that lands in the second the approval is being posted. The approval is read
+back and withdrawn right after the POST, but on a branch with auto-merge that second is not
+covered.
 
 What happens after a review is **posted** (never in a dry run, never when the POST failed or its
 outcome is unknown):

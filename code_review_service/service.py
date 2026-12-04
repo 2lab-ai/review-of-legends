@@ -7574,7 +7574,7 @@ def review_pr(
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),
                 reviewer_login=lambda: client.bot_login(),
-                classic_protection=lambda: classic_branch_protection(client, str((pr.get("base") or {}).get("ref") or "")),
+                approval_gate=lambda: approval_gate_problem(client),
                 version=version,
                 log=log,
             )
@@ -8111,6 +8111,40 @@ def classic_branch_protection(client: GitHubClient, branch: str) -> bool:
     return protection["enabled"]
 
 
+MAX_PROTECTED_BRANCHES_CHECKED = 50
+
+
+def approval_gate_problem(client: GitHubClient) -> str | None:
+    """Why an approval in ``client.repo`` could count for a later, unreviewed push, or None.
+
+    Read with the review account's token (metadata and contents read), so the
+    approver key needs nothing beyond pull requests. Every active branch
+    ruleset of the repository and its organization must dismiss stale approvals
+    wherever it asks for one (approver.ruleset_problem), and no branch may have
+    classic protection: its review settings need the Administration permission
+    to read, so they cannot be verified. Raises when GitHub cannot be read
+    (the caller approves nothing then).
+    """
+    listed = client.request("GET", f"repos/{client.repo}/rulesets?includes_parents=true&per_page=100", paginate=True)
+    details = []
+    for item in listed if isinstance(listed, list) else []:
+        if not isinstance(item, dict) or item.get("target") != "branch" or item.get("enforcement") != "active":
+            continue
+        details.append(client.request("GET", f"repos/{client.repo}/rulesets/{int(item['id'])}?includes_parents=true"))
+    problem = approver.ruleset_problem(details)
+    if problem:
+        return problem
+    protected = client.request("GET", f"repos/{client.repo}/branches?protected=true&per_page=100", paginate=True)
+    names = [str(item["name"]) for item in protected if isinstance(item, dict) and item.get("name")] if isinstance(protected, list) else []
+    if len(names) > MAX_PROTECTED_BRANCHES_CHECKED:
+        return f"more than {MAX_PROTECTED_BRANCHES_CHECKED} protected branches; their classic protection cannot all be checked"
+    for name in names:
+        if classic_branch_protection(client, name):
+            return (f"{name} has classic branch protection, whose stale-approval setting cannot be verified; "
+                    "move its rules into a ruleset with \"Dismiss stale pull request approvals\"")
+    return None
+
+
 def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: bool = False) -> bool:
     """The auto-approve lines of doctor and ``approver status``; False when the key is unusable."""
     path = approver.token_path(config, config_dir)
@@ -8149,13 +8183,12 @@ def print_auto_approve(config: dict[str, Any], config_dir: Path, check_access: b
             if not ok:
                 continue
             try:
-                branch = approver.gh(gh_bin, token, ["api", f"repos/{repo}", "--jq", ".default_branch"]).strip()
-                kept = approver.stale_approvals_kept(gh_bin, token, repo, branch)
-            except approver.ApproverError as exc:
-                print(f"approver key: {repo}: WARNING the branch rules cannot be read ({exc}); nothing is approved")
+                problem = approval_gate_problem(make_github_client(repo, config))
+            except Exception as exc:  # noqa: BLE001 - reported; the daemon approves nothing then
+                print(f"approver key: {repo}: WARNING the rulesets cannot be read ({exc}); nothing is approved")
                 continue
-            print(f"approver key: {repo}@{branch}: "
-                  + (f"WARNING {kept}; nothing is approved there" if kept else "an approval does not outlive a push"))
+            print(f"approver key: {repo}: "
+                  + (f"WARNING {problem}; nothing is approved there" if problem else "an approval does not outlive a push"))
     return True
 
 

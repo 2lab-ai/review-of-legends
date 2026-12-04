@@ -401,40 +401,35 @@ def repository_access(gh_bin: str, token: str, repo: str, **kwargs: Any) -> Tupl
     return True, "pull requests readable; the account has no write access, so its approval does not count toward required reviews"
 
 
-def stale_approvals_kept(gh_bin: str, token: str, repo: str, branch: str, **kwargs: Any) -> Optional[str]:
-    """Why an approval on ``branch`` would also cover later, unreviewed pushes, or None.
+def ruleset_problem(rulesets: List[Dict[str, Any]]) -> Optional[str]:
+    """Why an approval in this repository could count for a later, unreviewed push, or None.
 
-    Reads the branch's active ruleset rules, every page
-    (``GET /repos/{repo}/rules/branches/{branch}``). A ``pull_request`` rule
-    that requires approvals without dismissing stale approvals on push would let
-    an approval of this head count for the next one before anything here can
-    take it back. "Require approval of the most recent push" is not enough:
-    with two approvals required, one person's approval of the new push plus the
-    stale one would merge it. Without such a rule an approval gates nothing, so
-    it is safe. Classic branch protection is not visible here (see settle).
+    ``rulesets`` are the repository's active branch rulesets in full (their
+    own and the organization's). A ``pull_request`` rule that asks for an
+    approval (a count, code owners or required reviewers) without dismissing
+    stale approvals on push keeps an approval of this head for the next one,
+    and taking it back after the push cannot beat a fast merge or auto-merge.
+    The whole repository counts, not only the reviewed base: a retarget carries
+    an approval to another branch. "Require approval of the most recent push" is
+    not enough: with two approvals required, one person's approval of the new
+    push plus the stale one would merge it.
     """
-    out = gh(gh_bin, token, [
-        "api", f"repos/{repo}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100", "--paginate",
-        "--jq", '.[] | select(.type == "pull_request") | .parameters | @json',
-    ], **kwargs)
-    rules = []
-    for line in out.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rule = json.loads(line)
-        except ValueError:
-            rule = None
-        if not isinstance(rule, dict):
-            raise ApproverError(f"GitHub returned no readable rules for {branch}")
-        rules.append(rule)
-    gated = [rule for rule in rules if int(rule.get("required_approving_review_count") or 0) > 0]
-    if not gated:
-        return None
-    if any(rule.get("dismiss_stale_reviews_on_push") is True for rule in rules):
-        return None
-    return (f"the ruleset on {branch} requires an approval but keeps it on later pushes: turn on "
-            "\"Dismiss stale pull request approvals when new commits are pushed\"")
+    for ruleset in rulesets:
+        if not isinstance(ruleset, dict):
+            raise ApproverError("GitHub returned an unreadable ruleset")
+        for rule in ruleset.get("rules") or []:
+            if not isinstance(rule, dict) or rule.get("type") != "pull_request":
+                continue
+            params = rule.get("parameters") if isinstance(rule.get("parameters"), dict) else {}
+            asks = (
+                int(params.get("required_approving_review_count") or 0) > 0
+                or params.get("require_code_owner_review") is True
+                or bool(params.get("required_reviewers"))
+            )
+            if asks and params.get("dismiss_stale_reviews_on_push") is not True:
+                return (f"the ruleset \"{ruleset.get('name') or ruleset.get('id')}\" asks for an approval but keeps it on "
+                        "later pushes: turn on \"Dismiss stale pull request approvals when new commits are pushed\"")
+    return None
 
 
 def diff_identity(files: List[Dict[str, Any]]) -> str:
@@ -615,7 +610,7 @@ def settle(
     current_pr: Callable[[], Dict[str, Any]],
     current_files: Callable[[], List[Dict[str, Any]]],
     reviewer_login: Callable[[], str],
-    classic_protection: Callable[[], bool],
+    approval_gate: Callable[[], Optional[str]],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool = True,
@@ -636,7 +631,7 @@ def settle(
     try:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
-            stored, current_pr, current_files, reviewer_login, classic_protection, version, log, stored_readable,
+            stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
             runner, prefix,
         )
     except ApproverError as exc:
@@ -662,7 +657,7 @@ def _settle(
     current_pr: Callable[[], Dict[str, Any]],
     current_files: Callable[[], List[Dict[str, Any]]],
     reviewer_login: Callable[[], str],
-    classic_protection: Callable[[], bool],
+    approval_gate: Callable[[], Optional[str]],
     version: str,
     log: Callable[[str], None],
     stored_readable: bool,
@@ -726,14 +721,12 @@ def _settle(
     if diff_identity(current_files()) != reviewed_diff:
         return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                "Not approved: the pull request's diff changed since this review (its base moved).")
-    kept = stale_approvals_kept(gh_bin, token, repo, base_ref, **kwargs)
-    if kept:
-        return f"Not approved: {kept}."
-    # Classic branch protection is not visible to the key (it needs Administration):
-    # its review settings cannot be verified, so a branch that has it is not approved.
-    if classic_protection():
-        return (f"Not approved: {base_ref} has classic branch protection, whose stale-approval setting cannot "
-                "be verified; move its review rule into a ruleset with \"Dismiss stale pull request approvals\".")
+    # Only where GitHub itself drops the approval on the next push, in every
+    # branch a retarget could carry it to (approval_gate: the repository's
+    # rulesets and classic protection, read with the review account's token).
+    problem = approval_gate()
+    if problem:
+        return f"Not approved: {problem}."
     if any(review.get("commit_id") == head_sha
            for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
