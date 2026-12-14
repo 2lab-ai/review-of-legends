@@ -1021,13 +1021,15 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     Settings page reads it: no key is sent.
     """
     request = urllib.request.Request(base_url + MODEL_CATALOG_PATH, headers={"Accept": "application/json"})
-    # The urlopen timeout bounds each socket read; the deadline bounds the whole
-    # read, so a proxy that trickles bytes cannot hold the attempt.
+    # The urlopen timeout bounds each socket receive; read1 makes at most one
+    # receive per call, so the deadline is checked after every one and a proxy
+    # that trickles bytes cannot hold the attempt past it (read(n) would keep
+    # receiving until n bytes arrived).
     deadline = time.monotonic() + MODEL_CATALOG_TIMEOUT_SECONDS
     body = bytearray()
     with urllib.request.urlopen(request, timeout=MODEL_CATALOG_TIMEOUT_SECONDS) as response:  # noqa: S310 - the runner's own llmux URL
         while True:
-            chunk = response.read(65536)
+            chunk = response.read1(65536)
             if not chunk:
                 break
             body.extend(chunk)
@@ -1035,7 +1037,10 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
                 raise ValueError("the llmux model catalog exceeded the size limit")
             if time.monotonic() > deadline:
                 raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
-    payload = json.loads(bytes(body).decode("utf-8"))
+    try:
+        payload = json.loads(bytes(body).decode("utf-8"))
+    except RecursionError:
+        raise ValueError("the llmux model catalog is nested too deeply") from None
     rows = payload.get("models") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise ValueError("the llmux model catalog has an unexpected shape")
@@ -1086,15 +1091,11 @@ def resolve_model_aliases(
     model = resolved.get(policy["model"], policy["model"])
     fallbacks = [candidate for candidate in dict.fromkeys(
         resolved.get(name, name) for name in policy.get("fallback_models") or []) if candidate != model]
-    aliases = dict(policy.get("aliases") or {})
-    aliases.update({target: name for name, target in resolved.items()})
-    used = {model, *fallbacks}
-    resolved_agents = {agent_id: resolved.get(name, name) for agent_id, name in agent_models.items()}
-    used.update(resolved_agents.values())
+    # Every resolved name came from this ladder or an agent model, so every target is used.
     return (
         {**policy, "model": model, "fallback_models": fallbacks,
-         "aliases": {target: name for target, name in aliases.items() if target in used}},
-        resolved_agents,
+         "aliases": {target: name for name, target in resolved.items()}},
+        {agent_id: resolved.get(name, name) for agent_id, name in agent_models.items()},
     )
 
 

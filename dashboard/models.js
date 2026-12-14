@@ -103,12 +103,6 @@ export function modelOptionText(model) {
   return model.alias_of ? `${label} (${model.name})` : `${label} — ${model.name}`;
 }
 
-/** A model name with the alias that chose it, when a run's policy records one. */
-export function modelWithAlias(model, aliases) {
-  const alias = aliases && typeof aliases === 'object' ? aliases[model] : null;
-  return typeof alias === 'string' && alias !== '' ? `${model} (alias ${alias})` : model;
-}
-
 export function findModel(catalog, modelId) {
   const models = catalog && Array.isArray(catalog.models) ? catalog.models : [];
   return models.find((model) => model.id === modelId)
@@ -202,8 +196,8 @@ export function policyEquals(a, b) {
 export function describePolicy(policy, catalog = null) {
   if (!policy || !policy.model) return 'unknown';
   const name = (model) => {
-    const chosen = modelWithAlias(model, policy.aliases);
-    if (chosen !== model) return chosen;
+    const alias = policy.aliases && typeof policy.aliases === 'object' ? policy.aliases[model] : null;
+    if (typeof alias === 'string' && alias !== '') return `${model} (alias ${alias})`;
     const row = findModel(catalog, model);
     return row && row.id === model && row.alias_of ? `${model} (now ${row.alias_of})` : model;
   };

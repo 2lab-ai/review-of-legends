@@ -182,13 +182,63 @@ class ResolveModelAliasesTest(unittest.TestCase):
 
     def test_a_catalog_that_trickles_past_the_deadline_keeps_the_alias(self) -> None:
         response = mock.MagicMock()
-        response.__enter__.return_value.read.side_effect = [b'{"models": ', b"[]}", b""]
+        response.__enter__.return_value.read1.side_effect = [b'{"models": ', b"[]}", b""]
         clock = iter([0.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 1.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 2.0])
         policy = {"model": "sol", "effort": "", "fallback_models": []}
         with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), \
              mock.patch.object(svc.time, "monotonic", side_effect=lambda: next(clock)), mock.patch.object(svc, "log") as log:
             self.assertIs(svc.resolve_model_aliases(self.config, policy, {})[0], policy)
         self.assertIn("took over", log.call_args[0][0])
+
+    def test_a_real_server_that_sends_a_byte_at_a_time_is_cut_at_the_deadline(self) -> None:
+        """Each byte arrives well inside the socket timeout; only the overall deadline can stop it."""
+        import threading
+        import time as clock
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        body = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}]}).encode() + b" " * 4000
+
+        class Trickle(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        clock.sleep(0.02)
+                except OSError:
+                    pass  # the client gave up, as it should
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        config = {"agent_runner": {"command": ["r", "--base-url", f"http://127.0.0.1:{server.server_port}"]}}
+        policy = {"model": "sol", "effort": "", "fallback_models": []}
+        try:
+            with mock.patch.object(svc, "MODEL_CATALOG_TIMEOUT_SECONDS", 0.5), mock.patch.object(svc, "log") as log:
+                started = clock.monotonic()
+                resolved, _ = svc.resolve_model_aliases(config, policy, {})
+                elapsed = clock.monotonic() - started
+        finally:
+            server.shutdown()
+            server.server_close()
+        # The whole body would take 80s; the deadline cuts it after about 0.5s.
+        self.assertIs(resolved, policy)
+        self.assertLess(elapsed, 5)
+        self.assertIn("took over", log.call_args[0][0])
+
+    def test_deeply_nested_json_counts_as_an_unreadable_catalog(self) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value = io.BytesIO(b"[" * 100000 + b"]" * 100000)
+        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 300000):
+            with self.assertRaises(ValueError):
+                svc.fetch_model_catalog_ids("http://llmux.test")
 
     def test_the_catalog_is_read_from_the_runner_base_url(self) -> None:
         body = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}, {"id": 3}, "x", {"name": "no id"}]}).encode()
