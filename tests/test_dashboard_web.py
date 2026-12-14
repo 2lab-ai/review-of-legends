@@ -3272,6 +3272,20 @@ class ModelCatalogTest(AppTestCase):
         self.assertEqual((aliases["sol"]["efforts"], aliases["astra"]["max_context"]), (["low", "xhigh"], 1000000))
         self.assertEqual([row["id"] for row in rows[6:]], [row["id"] for row in payload["models"]])
 
+    def test_an_alias_without_a_family_member_is_listed_unusable_and_refused(self) -> None:
+        payload = {"models": [{"id": "gpt-6.2-sol[1m]", "name": "GPT-6.2-Sol [1M]", "group": "codex", "efforts": ["xhigh"]}]}
+        client = self.make_client(usage_transport=catalog_transport(payload=payload))
+        identity = self.login(client)
+        rows = {row["id"]: row for row in client.get("/api/models").json()["models"]}
+        self.assertEqual((rows["grok"]["usable"], rows["grok"]["alias_of"], rows["grok"]["group"]), (False, None, "alias-unavailable"))
+        self.assertEqual(rows["grok"]["reason"], "no model of this family is in the llmux catalog")
+        self.assertTrue(rows["sol"]["usable"])
+        response = client.put("/api/settings/model-policy", content=json.dumps({"model": "sol", "fallback_models": ["grok"]}),
+                              headers=self.auth_headers(identity))
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("no model of this family", response.json()["error"])
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+
     def test_alias_targets_come_from_the_whole_catalog_not_the_listed_rows(self) -> None:
         filler = [{"id": f"or-model-{index}", "name": "filler", "group": "openrouter", "efforts": []}
                   for index in range(dashboard_web.MODEL_CATALOG_MAX_MODELS)]

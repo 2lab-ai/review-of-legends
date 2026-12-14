@@ -162,96 +162,114 @@ class ResolveModelAliasesTest(unittest.TestCase):
         self.assertEqual(svc.runner_base_url({"agent_runner": {"command": ["r", "--base-url"]}}), "")
         self.assertEqual(svc.runner_base_url({}), "")
 
-    def test_the_size_limit_is_exact_and_an_oversized_catalog_keeps_the_alias(self) -> None:
-        def body_of(size):
-            raw = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}]}).encode()
-            return raw + b" " * (size - len(raw))
 
-        def serve(body):
-            response = mock.MagicMock()
-            response.__enter__.return_value = io.BytesIO(body)
-            return mock.patch.object(svc.urllib.request, "urlopen", return_value=response)
+class CatalogServer:
+    """A real llmux stand-in on 127.0.0.1: serves ``body`` at /llmux/models, optionally a byte at a time."""
 
-        policy = {"model": "sol", "effort": "", "fallback_models": []}
-        with mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 100), mock.patch.object(svc, "log") as log:
-            with serve(body_of(100)):
-                self.assertEqual(svc.resolve_model_aliases(self.config, policy, {})[0]["model"], "gpt-6.2-sol[1m]")
-            with serve(body_of(101)):
-                self.assertIs(svc.resolve_model_aliases(self.config, policy, {})[0], policy)
-        self.assertIn("exceeded the size limit", log.call_args[0][0])
-
-    def test_a_catalog_that_trickles_past_the_deadline_keeps_the_alias(self) -> None:
-        response = mock.MagicMock()
-        response.__enter__.return_value.read1.side_effect = [b'{"models": ', b"[]}", b""]
-        clock = iter([0.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 1.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 2.0])
-        policy = {"model": "sol", "effort": "", "fallback_models": []}
-        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), \
-             mock.patch.object(svc.time, "monotonic", side_effect=lambda: next(clock)), mock.patch.object(svc, "log") as log:
-            self.assertIs(svc.resolve_model_aliases(self.config, policy, {})[0], policy)
-        self.assertIn("took over", log.call_args[0][0])
-
-    def test_a_real_server_that_sends_a_byte_at_a_time_is_cut_at_the_deadline(self) -> None:
-        """Each byte arrives well inside the socket timeout; only the overall deadline can stop it."""
+    def __init__(self, body: bytes, status: int = 200, trickle_headers: bool = False, trickle_body: bool = False) -> None:
         import threading
         import time as clock
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        body = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}]}).encode() + b" " * 4000
+        self.requests: list = []
+        server = self
 
-        class Trickle(BaseHTTPRequestHandler):
+        class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
 
             def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
+                server.requests.append((self.path, dict(self.headers)))
+                head = f"HTTP/1.1 {status} OK\r\nContent-Length: {len(body)}\r\nX-Pad: {'p' * 2000}\r\n\r\n".encode()
                 try:
-                    for byte in body:
-                        self.wfile.write(bytes([byte]))
-                        self.wfile.flush()
-                        clock.sleep(0.02)
+                    for part, slow in ((head, trickle_headers), (body, trickle_body)):
+                        if not slow:
+                            self.wfile.write(part)
+                            continue
+                        for byte in part:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                            clock.sleep(0.02)
+                    self.wfile.flush()
                 except OSError:
                     pass  # the client gave up, as it should
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
-        server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        config = {"agent_runner": {"command": ["r", "--base-url", f"http://127.0.0.1:{server.server_port}"]}}
-        policy = {"model": "sol", "effort": "", "fallback_models": []}
-        try:
-            with mock.patch.object(svc, "MODEL_CATALOG_TIMEOUT_SECONDS", 0.5), mock.patch.object(svc, "log") as log:
-                started = clock.monotonic()
-                resolved, _ = svc.resolve_model_aliases(config, policy, {})
-                elapsed = clock.monotonic() - started
-        finally:
-            server.shutdown()
-            server.server_close()
-        # The whole body would take 80s; the deadline cuts it after about 0.5s.
-        self.assertIs(resolved, policy)
-        self.assertLess(elapsed, 5)
-        self.assertIn("took over", log.call_args[0][0])
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def __enter__(self) -> "CatalogServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def catalog_body(size: int | None = None) -> bytes:
+    raw = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}, {"id": 3}, "x", {"name": "no id"}]}).encode()
+    return raw if size is None else raw + b" " * (size - len(raw))
+
+
+class FetchModelCatalogTest(unittest.TestCase):
+    """fetch_model_catalog_ids against a real HTTP server, through resolve_model_aliases where it matters."""
+
+    POLICY = {"model": "sol", "effort": "", "fallback_models": []}
+
+    def resolve(self, server: CatalogServer):
+        config = {"agent_runner": {"command": ["r", f"--base-url={server.url}/"]}}
+        return svc.resolve_model_aliases(config, self.POLICY, {})[0]
+
+    def test_ids_are_read_from_the_catalog_path_without_a_key(self) -> None:
+        with CatalogServer(catalog_body()) as server:
+            self.assertEqual(svc.fetch_model_catalog_ids(server.url), ["gpt-6.2-sol[1m]"])
+        path, headers = server.requests[0]
+        self.assertEqual(path, "/llmux/models")
+        self.assertFalse({"x-api-key", "authorization"} & {key.lower() for key in headers})
+
+    def test_the_size_limit_is_exact_and_an_oversized_catalog_keeps_the_alias(self) -> None:
+        with mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 100), mock.patch.object(svc, "log") as log:
+            with CatalogServer(catalog_body(100)) as server:
+                self.assertEqual(self.resolve(server)["model"], "gpt-6.2-sol[1m]")
+            with CatalogServer(catalog_body(101)) as server:
+                self.assertIs(self.resolve(server), self.POLICY)
+        self.assertIn("exceeded the size limit", log.call_args[0][0])
+
+    def test_a_body_sent_a_byte_at_a_time_is_cut_at_the_deadline(self) -> None:
+        self.assert_cut(CatalogServer(catalog_body(4000), trickle_body=True))
+
+    def test_headers_sent_a_byte_at_a_time_are_cut_at_the_deadline(self) -> None:
+        self.assert_cut(CatalogServer(catalog_body(), trickle_headers=True))
+
+    def assert_cut(self, server: CatalogServer) -> None:
+        """Each byte arrives well inside the socket timeout; only the wall-clock deadline can stop it."""
+        import time as clock
+
+        with server, mock.patch.object(svc, "MODEL_CATALOG_TIMEOUT_SECONDS", 0.5), mock.patch.object(svc, "log") as log:
+            started = clock.monotonic()
+            resolved = self.resolve(server)
+            elapsed = clock.monotonic() - started
+        # Sending everything would take 40s or more; the deadline cuts it after about 0.5s.
+        self.assertIs(resolved, self.POLICY)
+        self.assertLess(elapsed, 3)
+        self.assertIn("took over 0.5s", log.call_args[0][0])
+
+    def test_an_error_status_or_a_bad_shape_keeps_the_alias(self) -> None:
+        for server in (CatalogServer(b"{}", status=503), CatalogServer(b'{"models": {}}'), CatalogServer(b"not json")):
+            with self.subTest(), server, mock.patch.object(svc, "log") as log:
+                self.assertIs(self.resolve(server), self.POLICY)
+            self.assertIn("could not be read", log.call_args[0][0])
 
     def test_deeply_nested_json_counts_as_an_unreadable_catalog(self) -> None:
-        response = mock.MagicMock()
-        response.__enter__.return_value = io.BytesIO(b"[" * 100000 + b"]" * 100000)
-        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 300000):
+        with mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 300000), CatalogServer(b"[" * 100000 + b"]" * 100000) as server:
             with self.assertRaises(ValueError):
-                svc.fetch_model_catalog_ids("http://llmux.test")
+                svc.fetch_model_catalog_ids(server.url)
 
-    def test_the_catalog_is_read_from_the_runner_base_url(self) -> None:
-        body = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}, {"id": 3}, "x", {"name": "no id"}]}).encode()
-        response = mock.MagicMock()
-        response.__enter__.return_value = io.BytesIO(body)
-        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
-            self.assertEqual(svc.fetch_model_catalog_ids("http://llmux.test"), ["gpt-6.2-sol[1m]"])
-        request = urlopen.call_args[0][0]
-        self.assertEqual(request.full_url, "http://llmux.test/llmux/models")
-        self.assertEqual(urlopen.call_args[1]["timeout"], svc.MODEL_CATALOG_TIMEOUT_SECONDS)
-        response.__enter__.return_value = io.BytesIO(b'{"models": {}}')
-        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), self.assertRaises(ValueError):
-            svc.fetch_model_catalog_ids("http://llmux.test")
+    def test_a_base_url_that_is_not_http_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            svc.fetch_model_catalog_ids("file:///etc")
 
 
 class AliasReportingTest(unittest.TestCase):
@@ -310,6 +328,39 @@ class ReviewRunsResolvedIdsTest(unittest.TestCase):
         recorded = store.runs["run-1"]["llm"]["policy"]
         self.assertEqual((recorded["model"], recorded["source"]), ("grok-4.6", "request"))
         self.assertNotIn("aliases", recorded)
+
+    def test_a_retry_that_pins_an_alias_runs_its_newest_model_on_every_agent(self) -> None:
+        from code_review_service import dashboard_execution as dx_mod
+        from tests.test_dashboard_integration import FakeClient, FakeStore
+
+        store = FakeStore()
+        recorder = dx_mod.DashboardRecorder(store, logger=lambda message: None)
+        seen: dict = {}
+        config = {
+            "agents": [{"id": "a", "prompt_path": "x"}, {"id": "b", "prompt_path": "x"}],
+            "agent_runner": RUNNER,
+            "model_policy": {"model": "sol", "effort": "xhigh", "fallback_models": ["grok"]},
+            "min_successful_agents": 0, "max_review_comments": 30, "max_diff_chars": 180000,
+            "progress_comment": {"enabled": True}, "approval": {"enabled": False}, "executive_summary": {"enabled": False},
+        }
+        settings = {"a": {"required": False, "prompt": None, "model": "grok"}, "b": {"required": False, "prompt": None, "model": None}}
+        with tempfile.TemporaryDirectory() as tmp:
+            config["work_dir"] = str(Path(tmp) / "work")
+            pr = {"number": 3, "head": {"sha": "abc123456789"}, "base": {"sha": "b" * 12}, "title": "t", "body": "",
+                  "user": {"login": "x"}, "html_url": "u"}
+            with mock.patch.object(svc, "run_agent", lambda agent, *a, **k: seen.setdefault(agent["id"], k.get("policy")) and {
+                     "agent": agent["id"], "summary": "ok", "findings": []}), \
+                 mock.patch.object(svc, "resolve_agent_settings", lambda *a, **k: {key: dict(value) for key, value in settings.items()}), \
+                 mock.patch.object(svc, "fetch_model_catalog_ids", lambda url: CATALOG), \
+                 mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
+                 mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""):
+                svc.review_pr(FakeClient(), config, Path(tmp) / "config" / "reviewer.json", pr, {"reviewed": {}}, recorder=recorder,
+                              model_policy={"model": "astra", "effort": "", "fallback_models": []})
+        for agent_id in ("a", "b"):
+            self.assertEqual((seen[agent_id]["model"], seen[agent_id]["fallback_models"]), ("gpt-6.3-astra[1m]", []), agent_id)
+        recorded = store.runs["run-1"]["llm"]["policy"]
+        self.assertEqual((recorded["model"], recorded["source"]), ("gpt-6.3-astra[1m]", "request"))
+        self.assertEqual(recorded["aliases"], {"gpt-6.3-astra[1m]": "astra"}, "the ignored agent model adds no alias")
 
     def test_aliases_reach_the_runners_as_ids(self) -> None:
         from code_review_service import dashboard_execution as dx_mod

@@ -245,10 +245,6 @@ MODEL_GROUP_LABELS = {"codex": "OpenAI Codex", "grok": "xAI Grok", "openrouter":
 #: usable aliases lead the picker, unusable ones sit right above the Claude rows.
 MODEL_ALIAS_GROUP = "alias"
 MODEL_ALIAS_OFF_GROUP = "alias-unavailable"
-MODEL_ALIAS_GROUP_LABELS = {
-    MODEL_ALIAS_GROUP: "Newest of a family (alias)",
-    MODEL_ALIAS_OFF_GROUP: "Aliases not available here",
-}
 EVENT_PAYLOAD_FIELDS = (
     "status",
     "stage",
@@ -750,13 +746,12 @@ def model_alias_rows(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             usable, reason = False, "no model of this family is in the llmux catalog"
         elif usable and not target_row.get("usable"):
             usable, reason = False, target_row.get("reason") or "its model is not usable"
-        group = MODEL_ALIAS_GROUP if usable else MODEL_ALIAS_OFF_GROUP
         rows.append(
             {
                 "id": alias,
                 "name": entry["label"],
-                "group": group,
-                "group_label": MODEL_ALIAS_GROUP_LABELS[group],
+                "group": MODEL_ALIAS_GROUP if usable else MODEL_ALIAS_OFF_GROUP,
+                "group_label": "Newest of a family (alias)" if usable else "Aliases not available here",
                 "efforts": list((target_row or {}).get("efforts") or []),
                 "aliases": [],
                 "alias_of": target,

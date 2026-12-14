@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1018,27 +1019,49 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     """Every model id in llmux's catalog; raises OSError, ValueError or HTTPException when it cannot be read.
 
     The catalog is llmux's unauthenticated data plane, like the dashboard's
-    Settings page reads it: no key is sent.
+    Settings page reads it: no key is sent. The whole exchange (connect,
+    status line, headers, body) runs on a worker thread and gets
+    MODEL_CATALOG_TIMEOUT_SECONDS of wall clock: a socket timeout only bounds
+    each receive, so a peer that trickles bytes would otherwise hold the
+    attempt. Past the deadline the socket is shut down, which ends the worker.
     """
-    request = urllib.request.Request(base_url + MODEL_CATALOG_PATH, headers={"Accept": "application/json"})
-    # The urlopen timeout bounds each socket receive; read1 makes at most one
-    # receive per call, so the deadline is checked after every one and a proxy
-    # that trickles bytes cannot hold the attempt past it (read(n) would keep
-    # receiving until n bytes arrived).
-    deadline = time.monotonic() + MODEL_CATALOG_TIMEOUT_SECONDS
-    body = bytearray()
-    with urllib.request.urlopen(request, timeout=MODEL_CATALOG_TIMEOUT_SECONDS) as response:  # noqa: S310 - the runner's own llmux URL
-        while True:
-            chunk = response.read1(65536)
-            if not chunk:
-                break
-            body.extend(chunk)
-            if len(body) > MODEL_CATALOG_MAX_BYTES:
-                raise ValueError("the llmux model catalog exceeded the size limit")
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
+    url = urllib.parse.urlsplit(base_url + MODEL_CATALOG_PATH)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError(f"the runner --base-url is not an http(s) URL: {base_url!r}")
+    connection_class = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    connection = connection_class(url.hostname, url.port, timeout=MODEL_CATALOG_TIMEOUT_SECONDS)
+    outcome: dict[str, Any] = {}
+
+    def exchange() -> None:
+        try:
+            connection.request("GET", url.path + (f"?{url.query}" if url.query else ""), headers={"Accept": "application/json"})
+            response = connection.getresponse()
+            if response.status >= 300:
+                raise ValueError(f"the llmux model catalog answered HTTP {response.status}")
+            outcome["body"] = response.read(MODEL_CATALOG_MAX_BYTES + 1)
+        except Exception as exc:  # noqa: BLE001 - handed to the caller below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=exchange, name="llmux-model-catalog", daemon=True)
+    worker.start()
+    worker.join(MODEL_CATALOG_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        sock = connection.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        connection.close()
+        raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
+    connection.close()
+    if "error" in outcome:
+        raise outcome["error"]
+    body = outcome["body"]
+    if len(body) > MODEL_CATALOG_MAX_BYTES:
+        raise ValueError("the llmux model catalog exceeded the size limit")
     try:
-        payload = json.loads(bytes(body).decode("utf-8"))
+        payload = json.loads(body.decode("utf-8"))
     except RecursionError:
         raise ValueError("the llmux model catalog is nested too deeply") from None
     rows = payload.get("models") if isinstance(payload, dict) else payload
@@ -1074,14 +1097,10 @@ def resolve_model_aliases(
     else:
         try:
             model_ids = (fetch or fetch_model_catalog_ids)(base_url)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            # Never fail an attempt over the catalog: the alias still reaches llmux.
+        except Exception as exc:  # noqa: BLE001 - never fail an attempt over the catalog: the alias still reaches llmux
             problem = f"the llmux model catalog could not be read: {exc}"
-    resolved: dict[str, str] = {}
-    for name in wanted:
-        target = newest_alias_target(model_alias(name), model_ids) if model_ids else None
-        if target:
-            resolved[name] = target
+    targets = {name: newest_alias_target(model_alias(name), model_ids) for name in wanted} if model_ids else {}
+    resolved = {name: target for name, target in targets.items() if target}
     missing = [name for name in wanted if name not in resolved]
     if missing:
         log(f"WARNING model aliases {', '.join(missing)} not resolved "
