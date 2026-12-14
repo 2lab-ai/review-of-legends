@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -63,10 +64,30 @@ DEFAULT_RETRIGGER_BADGE = {
 # runner walks when a model has no usage left or keeps failing.
 MODEL_POLICY_ARGS_TOKEN = "{model_policy_args}"
 DEFAULT_MODEL_POLICY: dict[str, Any] = {
-    "model": "gpt-6-astra[1m]",
+    "model": "sol",
     "effort": "xhigh",
-    "fallback_models": ["grok-4.6"],
+    "fallback_models": ["grok"],
 }
+# Model aliases: a name for a model family that each attempt resolves to the
+# newest id of that family in llmux's catalog (GET /llmux/models), so an llmux
+# model update moves every review onto the new model with no edit here. A
+# policy, an agent override or a retry may name an alias; the runner always
+# receives the resolved id, and the review and the dashboard show that id (the
+# alias beside it). The Claude aliases are listed so the dashboard can show
+# them greyed out; model_usable refuses them like any Claude id.
+_MODEL_VERSION = r"(\d+(?:[.-]\d+)*)"
+MODEL_ALIASES: tuple[dict[str, Any], ...] = (
+    {"alias": "astra", "label": "newest GPT Astra [1M]", "pattern": re.compile(rf"gpt-{_MODEL_VERSION}-astra\[1m\]")},
+    {"alias": "sol", "label": "newest GPT Sol [1M]", "pattern": re.compile(rf"gpt-{_MODEL_VERSION}-sol\[1m\]")},
+    {"alias": "grok", "label": "newest Grok", "pattern": re.compile(rf"grok-{_MODEL_VERSION}")},
+    {"alias": "fable", "label": "newest Claude Fable [1M]", "pattern": re.compile(rf"claude-fable-{_MODEL_VERSION}\[1m\]")},
+    {"alias": "opus", "label": "newest Claude Opus [1M]", "pattern": re.compile(rf"claude-opus-{_MODEL_VERSION}\[1m\]")},
+    {"alias": "sonnet", "label": "newest Claude Sonnet [1M]", "pattern": re.compile(rf"claude-sonnet-{_MODEL_VERSION}\[1m\]")},
+)
+UNUSABLE_MODEL_ALIASES = ("fable", "opus", "sonnet")
+MODEL_CATALOG_PATH = "/llmux/models"
+MODEL_CATALOG_TIMEOUT_SECONDS = 10
+MODEL_CATALOG_MAX_BYTES = 2_000_000
 MODEL_EFFORTS = ("", "low", "medium", "high", "xhigh", "max", "ultra")
 MAX_FALLBACK_MODELS = 8
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$")
@@ -899,7 +920,7 @@ def run_command(
 def model_usable(model_id: Any) -> tuple[bool, str]:
     """Whether this service can review with ``model_id`` and, if not, why."""
     text = str(model_id or "").strip().lower()
-    if any(text.startswith(prefix) for prefix in UNUSABLE_MODEL_PREFIXES):
+    if any(text.startswith(prefix) for prefix in UNUSABLE_MODEL_PREFIXES) or text in UNUSABLE_MODEL_ALIASES:
         return False, UNUSABLE_MODEL_REASON
     return True, ""
 
@@ -961,6 +982,154 @@ def validate_model_policy(candidate: Any) -> dict[str, Any]:
     if isinstance(source, str) and source in MODEL_POLICY_SOURCES:
         policy["source"] = source
     return policy
+
+
+def model_alias(model_id: Any) -> dict[str, Any] | None:
+    """The MODEL_ALIASES entry named ``model_id``, or None for a model id."""
+    return next((entry for entry in MODEL_ALIASES if entry["alias"] == model_id), None)
+
+
+def newest_alias_target(alias: dict[str, Any], model_ids: Iterable[str]) -> str | None:
+    """The id of ``alias``'s family with the highest version among ``model_ids``.
+
+    Versions compare as numbers part by part (``gpt-6.10`` > ``gpt-6.9`` >
+    ``gpt-6``); an id outside the family's pattern is ignored.
+    """
+    # MODEL_ID_PATTERN first: it bounds an id to 80 characters, so a hostile
+    # catalog row cannot reach int() with thousands of digits.
+    matches = [match for match in (alias["pattern"].fullmatch(str(model_id)) for model_id in model_ids
+                                   if MODEL_ID_PATTERN.match(str(model_id))) if match]
+    newest = max(matches, key=lambda match: tuple(int(part) for part in re.split(r"[.-]", match.group(1))), default=None)
+    return newest.group(0) if newest else None
+
+
+def runner_base_url(config: dict[str, Any]) -> str:
+    """The llmux URL of the default runner argv (``--base-url``), or "" without one."""
+    command = (config.get("agent_runner") or {}).get("command")
+    args = [str(arg) for arg in command] if isinstance(command, (list, tuple)) else []
+    for index, arg in enumerate(args):
+        if arg == "--base-url" and index + 1 < len(args):
+            return args[index + 1].rstrip("/")
+        if arg.startswith("--base-url="):
+            return arg.split("=", 1)[1].rstrip("/")
+    return ""
+
+
+def fetch_model_catalog_ids(base_url: str) -> list[str]:
+    """Every model id in llmux's catalog; raises OSError, ValueError or HTTPException when it cannot be read.
+
+    The catalog is llmux's unauthenticated data plane, like the dashboard's
+    Settings page reads it: no key is sent. The whole exchange (connect,
+    status line, headers, body) runs on a worker thread and gets
+    MODEL_CATALOG_TIMEOUT_SECONDS of wall clock: a socket timeout only bounds
+    each receive, so a peer that trickles bytes would otherwise hold the
+    attempt. Past the deadline the socket is shut down, which ends the worker.
+    """
+    url = urllib.parse.urlsplit(base_url + MODEL_CATALOG_PATH)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError(f"the runner --base-url is not an http(s) URL: {base_url!r}")
+    connection_class = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    connection = connection_class(url.hostname, url.port, timeout=MODEL_CATALOG_TIMEOUT_SECONDS)
+    outcome: dict[str, Any] = {}
+    cancelled = threading.Event()
+
+    def shut(sock: Any) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def exchange() -> None:
+        try:
+            connection.connect()
+            # Kept here because a "Connection: close" response takes the socket
+            # over and the connection forgets it; the deadline must still reach it.
+            outcome["sock"] = connection.sock
+            if cancelled.is_set():
+                # The deadline passed while connecting: the caller found no socket to shut.
+                shut(connection.sock)
+                return
+            connection.request("GET", url.path + (f"?{url.query}" if url.query else ""), headers={"Accept": "application/json"})
+            response = connection.getresponse()
+            if response.status >= 300:
+                raise ValueError(f"the llmux model catalog answered HTTP {response.status}")
+            outcome["body"] = response.read(MODEL_CATALOG_MAX_BYTES + 1)
+        except Exception as exc:  # noqa: BLE001 - handed to the caller below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=exchange, name="llmux-model-catalog", daemon=True)
+    worker.start()
+    worker.join(MODEL_CATALOG_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        # Set before reading the socket: a worker that connects afterwards sees it and shuts its own.
+        cancelled.set()
+        sock = outcome.get("sock") or connection.sock
+        if sock is not None:
+            shut(sock)
+        connection.close()
+        raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
+    connection.close()
+    if "error" in outcome:
+        raise outcome["error"]
+    body = outcome["body"]
+    if len(body) > MODEL_CATALOG_MAX_BYTES:
+        raise ValueError("the llmux model catalog exceeded the size limit")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("the llmux model catalog is nested too deeply") from None
+    rows = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise ValueError("the llmux model catalog has an unexpected shape")
+    return [str(row["id"]).strip() for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
+
+
+def resolve_model_aliases(
+    config: dict[str, Any],
+    policy: dict[str, Any],
+    agent_models: dict[str, str],
+    fetch: Callable[[str], list[str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Replace every alias in the attempt's ladder and agent models with its newest catalog id.
+
+    Returns the policy and the agent models the runners receive. The policy
+    gains ``aliases`` ({resolved id: alias}) so the review shows the id that
+    ran with the alias that chose it. A ladder without an alias is returned as
+    it is and llmux is not asked. When the catalog cannot be read, or names no
+    model of an alias's family, that alias is sent to llmux as written (llmux
+    resolves its own aliases) and a warning is logged.
+    """
+    names = [policy["model"], *(policy.get("fallback_models") or []), *agent_models.values()]
+    wanted = [name for name in dict.fromkeys(names) if model_alias(name)]
+    if not wanted:
+        return policy, agent_models
+    base_url = runner_base_url(config)
+    model_ids: list[str] = []
+    problem = ""
+    if not base_url:
+        problem = "the runner argv names no --base-url"
+    else:
+        try:
+            model_ids = (fetch or fetch_model_catalog_ids)(base_url)
+        except Exception as exc:  # noqa: BLE001 - never fail an attempt over the catalog: the alias still reaches llmux
+            problem = f"the llmux model catalog could not be read: {exc}"
+    targets = {name: newest_alias_target(model_alias(name), model_ids) for name in wanted} if model_ids else {}
+    resolved = {name: target for name, target in targets.items() if target}
+    missing = [name for name in wanted if name not in resolved]
+    if missing:
+        log(f"WARNING model aliases {', '.join(missing)} not resolved "
+            f"({problem or 'no model of that family in the llmux catalog'}); sent to llmux as written")
+    if not resolved:
+        return policy, agent_models
+    model = resolved.get(policy["model"], policy["model"])
+    fallbacks = [candidate for candidate in dict.fromkeys(
+        resolved.get(name, name) for name in policy.get("fallback_models") or []) if candidate != model]
+    # Every resolved name came from this ladder or an agent model, so every target is used.
+    return (
+        {**policy, "model": model, "fallback_models": fallbacks,
+         "aliases": {target: name for name, target in resolved.items()}},
+        {agent_id: resolved.get(name, name) for agent_id, name in agent_models.items()},
+    )
 
 
 def policy_from_command(command: Any) -> dict[str, Any] | None:
@@ -1085,11 +1254,19 @@ def model_policy_args(policy: dict[str, Any]) -> list[str]:
 def describe_model_policy(policy: dict[str, Any] | None) -> str:
     if not policy:
         return "—"
+    # A model an alias chose (resolve_model_aliases) is named as the id that ran,
+    # the alias beside it.
+    aliases = policy.get("aliases") if isinstance(policy.get("aliases"), dict) else {}
+
+    def name(model: Any) -> str:
+        alias = aliases.get(str(model))
+        return f"`{model}`" + (f" (alias `{alias}`)" if alias else "")
+
     effort = str(policy.get("effort") or "")
-    text = f"`{policy['model']}`" + (f" (effort {effort})" if effort else " (proxy default effort)")
+    text = name(policy["model"]) + (f" (effort {effort})" if effort else " (proxy default effort)")
     fallbacks = [str(item) for item in policy.get("fallback_models") or []]
     if fallbacks:
-        text += " → " + " → ".join(f"`{item}`" for item in fallbacks)
+        text += " → " + " → ".join(name(item) for item in fallbacks)
     else:
         text += " · no fallback"
     source = policy.get("source")
@@ -1098,7 +1275,7 @@ def describe_model_policy(policy: dict[str, Any] | None) -> str:
     agent_models = policy.get("agent_models")
     if isinstance(agent_models, dict) and agent_models:
         text += " · agent models: " + ", ".join(
-            f"{agent_id} → `{model}`" for agent_id, model in sorted(agent_models.items()))
+            f"{agent_id} → {name(model)}" for agent_id, model in sorted(agent_models.items()))
     return text
 
 
@@ -1453,6 +1630,8 @@ def llm_record(policy: dict[str, Any] | None, entries: Iterable[dict[str, Any]])
             "fallback_models": list(policy.get("fallback_models") or []),
             "source": policy.get("source") or "config",
         }
+        if policy.get("aliases"):
+            record["policy"]["aliases"] = dict(policy["aliases"])
     record["totals"] = llm_totals(entries)
     return record
 
@@ -6758,6 +6937,17 @@ def review_pr(
     if required_ids or prompt_overrides or model_overrides:
         log(f"{client.repo} pr #{number}: required agents {required_ids or 'none'}; "
             f"dashboard prompts {prompt_overrides or 'none'}; dashboard models {model_overrides or 'none'}")
+    # An alias (sol, astra, grok) becomes the newest id of its family in llmux's
+    # catalog, once per attempt: every runner gets that id, and the PR and the
+    # dashboard name it. A retry that pins a model ignores the agents' models.
+    policy, resolved_models = resolve_model_aliases(
+        config, policy, model_overrides if policy.get("source") != "request" else {})
+    for agent_id, model in resolved_models.items():
+        agent_settings[agent_id]["model"] = model
+        model_overrides[agent_id] = model
+    if policy.get("aliases"):
+        log(f"{client.repo} pr #{number}: model aliases "
+            + ", ".join(f"{alias} → {model}" for model, alias in sorted(policy["aliases"].items(), key=lambda item: item[1])))
     if model_overrides and policy.get("source") != "request":
         # The published policy names each agent's own model, so "Model policy" on
         # the PR never claims a model an overridden agent did not start on. A

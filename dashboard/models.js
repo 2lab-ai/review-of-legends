@@ -7,6 +7,11 @@
  * Claude models are never selectable here. The review service has no Anthropic
  * account leg through llmux, so a Claude id cannot produce a review; the
  * catalog keeps those rows visible, greyed out, with the reason.
+ *
+ * The catalog opens with alias rows (astra, sol, grok, then the greyed Claude
+ * aliases): an alias names a model family and `alias_of` is the newest id of
+ * that family right now. The service resolves an alias again when each attempt
+ * starts, so a saved alias follows llmux's model updates.
  */
 
 export const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -15,6 +20,8 @@ export const CLAUDE_NOTE = 'Claude models cannot be used here: the review servic
   + 'so any Claude id is refused by the service and shown greyed out in the catalog.';
 export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$/;
 const GROUP_ORDER = ['codex', 'grok', 'openrouter'];
+export const ALIAS_GROUP = 'alias';
+export const ALIAS_OFF_GROUP = 'alias-unavailable';
 const MAX_TEXT = 120;
 
 function text(value, max = MAX_TEXT) {
@@ -43,8 +50,9 @@ export function projectCatalog(payload) {
     const id = text(row.id, 80);
     if (!id) continue;
     const aliases = stringList(row.aliases, 8);
+    const aliasOf = text(row.alias_of, 80);
     // An alias resolves on the proxy to the same leg as its id, so it is judged too.
-    const usable = row.usable === true && ![id, ...aliases].some(isClaudeId);
+    const usable = row.usable === true && ![id, ...aliases, aliasOf].some(isClaudeId);
     models.push({
       id,
       name: text(row.name) || id,
@@ -52,6 +60,7 @@ export function projectCatalog(payload) {
       group_label: text(row.group_label) || text(row.group, 32) || 'Other',
       efforts: stringList(row.efforts, 12).filter((level) => EFFORTS.includes(level)),
       aliases,
+      alias_of: aliasOf,
       max_context: typeof row.max_context === 'number' && Number.isFinite(row.max_context) ? row.max_context : null,
       usable,
       reason: usable ? null : (text(row.reason, 300) || CLAUDE_NOTE),
@@ -65,7 +74,8 @@ export function projectCatalog(payload) {
   };
 }
 
-/** Usable groups first in a fixed order, Claude last so the greyed rows are visible but never in the way. */
+/** Usable aliases first, then usable groups in a fixed order, then the greyed
+ *  aliases and Claude last, so greyed rows are visible but never in the way. */
 export function groupCatalog(models) {
   const groups = new Map();
   for (const model of Array.isArray(models) ? models : []) {
@@ -74,11 +84,23 @@ export function groupCatalog(models) {
     groups.get(key).models.push(model);
   }
   const rank = (key) => {
+    if (key === ALIAS_GROUP) return -1;
+    if (key === ALIAS_OFF_GROUP) return 99;
     if (key === 'claude') return 100;
     const index = GROUP_ORDER.indexOf(key);
     return index === -1 ? 50 : index;
   };
   return [...groups.values()].sort((a, b) => rank(a.group) - rank(b.group) || a.label.localeCompare(b.label));
+}
+
+/** The option text of one catalog row: an alias names the model it picks now. */
+export function modelOptionText(model) {
+  const label = model.alias_of ? `${model.id} → ${model.alias_of}` : model.id;
+  if (!model.usable) {
+    const claude = model.group === 'claude' || isClaudeId(model.alias_of) || isClaudeId(model.id);
+    return `${label} — not available${claude ? ' (Claude)' : model.alias_of ? '' : ` (${model.reason || 'not usable'})`}`;
+  }
+  return model.alias_of ? `${label} (${model.name})` : `${label} — ${model.name}`;
 }
 
 export function findModel(catalog, modelId) {
@@ -112,16 +134,31 @@ export function effortOptions(catalog, modelId) {
   return ['', ...levels.filter((level) => level !== '')];
 }
 
+function aliasMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const kept = {};
+  for (const [model, alias] of Object.entries(value).slice(0, 16)) {
+    const id = text(model, 80);
+    const name = text(alias, 40);
+    if (id && name) kept[id] = name;
+  }
+  return Object.keys(kept).length > 0 ? kept : null;
+}
+
 function policyShape(value) {
   const source = value && typeof value === 'object' ? value : {};
   const model = text(source.model, 80);
   if (!model) return null;
-  return {
+  const shaped = {
     model,
     effort: text(source.effort, 16) || '',
     fallback_models: stringList(source.fallback_models, MAX_FALLBACKS),
     source: text(source.source, 16) || null,
   };
+  // {resolved id: alias} on a run's policy: the ids that ran and the alias that chose each.
+  const aliases = aliasMap(source.aliases);
+  if (aliases) shaped.aliases = aliases;
+  return shaped;
 }
 
 /** GET/PUT/DELETE /api/settings/model-policy -> {policy, source, updated_at, updated_by, config_policy}. */
@@ -141,6 +178,7 @@ export function projectRequestPolicy(value) {
   const shaped = policyShape(value);
   if (!shaped) return null;
   delete shaped.source;
+  delete shaped.aliases;
   return shaped;
 }
 
@@ -152,13 +190,22 @@ export function policyEquals(a, b) {
     && a.fallback_models.every((item, index) => item === b.fallback_models[index]);
 }
 
-export function describePolicy(policy) {
+/** One line for a policy. A run's policy names each alias it resolved
+ *  (`aliases`); a saved policy that names an alias shows, given the catalog,
+ *  the model the alias picks now. */
+export function describePolicy(policy, catalog = null) {
   if (!policy || !policy.model) return 'unknown';
+  const name = (model) => {
+    const alias = policy.aliases && typeof policy.aliases === 'object' ? policy.aliases[model] : null;
+    if (typeof alias === 'string' && alias !== '') return `${model} (alias ${alias})`;
+    const row = findModel(catalog, model);
+    return row && row.id === model && row.alias_of ? `${model} (now ${row.alias_of})` : model;
+  };
   const effort = policy.effort ? ` · ${policy.effort}` : ' · proxy default effort';
   const chain = policy.fallback_models && policy.fallback_models.length > 0
-    ? ` → ${policy.fallback_models.join(' → ')}`
+    ? ` → ${policy.fallback_models.map(name).join(' → ')}`
     : ' (no fallback)';
-  return `${policy.model}${effort}${chain}`;
+  return `${name(policy.model)}${effort}${chain}`;
 }
 
 /** Client-side mirror of service.validate_model_policy. Returns {ok, errors}. */

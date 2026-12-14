@@ -695,7 +695,7 @@ text output to `{response_file}`:
 python3 {service_root}/code_review_service/llm_runner.py \
   --prompt-file {prompt_file} --response-file {response_file} --meta-file {meta_file} \
   --base-url http://localhost:3456 \
-  {model_policy_args}   # expands to: --model 'gpt-6-astra[1m]' --effort xhigh --fallback-model grok-4.6
+  {model_policy_args}   # expands to: --model 'gpt-6.2-sol[1m]' --effort xhigh --fallback-model grok-4.7
 ```
 
 ### Model policy
@@ -704,8 +704,27 @@ Which models review, at what effort, and in what fallback order is one object,
 `model_policy` in `config/reviewer.json`:
 
 ```json
-"model_policy": { "model": "gpt-6-astra[1m]", "effort": "xhigh", "fallback_models": ["grok-4.6"] }
+"model_policy": { "model": "sol", "effort": "xhigh", "fallback_models": ["grok"] }
 ```
+
+A model is an id from llmux's catalog (`gpt-6.2-sol[1m]`) or an alias that follows
+llmux's model updates:
+
+| Alias | Runs | Usable |
+|---|---|---|
+| `astra` | the newest `gpt-<version>-astra[1m]` | yes |
+| `sol` | the newest `gpt-<version>-sol[1m]` | yes |
+| `grok` | the newest `grok-<version>` | yes |
+| `fable`, `opus`, `sonnet` | the newest Claude model of that family | no (Claude) |
+
+Each attempt reads `GET /llmux/models` from the runner's `--base-url` once and replaces every
+alias in the ladder, the agents' models and a retry's pinned model with the newest id of its
+family (versions compare as numbers: `gpt-6.10` is newer than `gpt-6.9`). The runner gets that
+id, so the `--model-ceiling` prefixes still match, and the progress comment, the review and the
+dashboard name the id that ran with the alias beside it: `` `gpt-6.2-sol[1m]` (alias `sol`) ``.
+When the catalog cannot be read, or has no model of an alias's family, the alias goes to llmux as
+written (llmux resolves its own aliases) and the daemon logs a warning. An alias and an id it
+resolves to count once in the ladder. The shipped policy is `sol` at effort xhigh, then `grok`.
 
 The runner walks the ladder in order. A model whose usage window is used up
 (llmux answers `429 rate_limit_error` with a long `Retry-After`) is skipped at once,
@@ -733,9 +752,12 @@ The policy is resolved per attempt with this precedence:
    config predates the block (`source: command`).
 
 Claude models can never be selected: this service has no Anthropic account leg through
-llmux, so the daemon, the settings API and the retry API all refuse `claude*` ids with
-that reason, and the Settings page lists them greyed out. The catalog the page offers
-is llmux's own (`GET /llmux/models`), so a newly deployed model appears without a release.
+llmux, so the daemon, the settings API and the retry API all refuse `claude*` ids and the
+`fable`, `opus` and `sonnet` aliases with that reason, and the Settings page lists them greyed
+out. The catalog the page offers is llmux's own (`GET /llmux/models`), so a newly deployed
+model appears without a release. Every model picker (Settings, Agents, the retry panel) opens
+with the usable aliases, each naming the model it picks now (`sol → gpt-6.2-sol[1m]`), then
+llmux's models by provider, then the greyed Claude aliases and the Claude models.
 
 ### Review metadata on the pull request
 

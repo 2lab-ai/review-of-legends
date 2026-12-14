@@ -241,6 +241,10 @@ RETRIGGER_PR_WAIT_POLL_SECONDS = 0.05
 MODEL_CATALOG_MAX_BYTES = 512 * 1024
 MODEL_CATALOG_MAX_MODELS = 200
 MODEL_GROUP_LABELS = {"codex": "OpenAI Codex", "grok": "xAI Grok", "openrouter": "OpenRouter", "claude": "Anthropic Claude"}
+#: The groups of the alias rows model_alias_rows puts on top of the catalog:
+#: usable aliases lead the picker, unusable ones sit right above the Claude rows.
+MODEL_ALIAS_GROUP = "alias"
+MODEL_ALIAS_OFF_GROUP = "alias-unavailable"
 EVENT_PAYLOAD_FIELDS = (
     "status",
     "stage",
@@ -507,6 +511,16 @@ def project_model_policy(candidate: Any) -> Optional[Dict[str, Any]]:
     source = candidate.get("source")
     if isinstance(source, str) and source:
         projected["source"] = sanitize_text(source, 16)
+    aliases = candidate.get("aliases")
+    if isinstance(aliases, dict):
+        # {resolved id: alias} (svc.resolve_model_aliases): which alias chose each id that ran.
+        kept = {
+            sanitize_text(model_id, 80): sanitize_text(alias, 40)
+            for model_id, alias in list(aliases.items())[:16]
+            if isinstance(model_id, str) and isinstance(alias, str) and svc.model_alias(alias)
+        }
+        if kept:
+            projected["aliases"] = kept
     return projected
 
 
@@ -651,7 +665,7 @@ def project_feedback(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def project_model_catalog(payload: Any) -> Optional[List[Dict[str, Any]]]:
+def project_model_catalog(payload: Any, limit: Optional[int] = MODEL_CATALOG_MAX_MODELS) -> Optional[List[Dict[str, Any]]]:
     """Allowlisted catalog rows with a usability verdict; None on an unexpected shape.
 
     A Claude row stays in the list (so an operator sees why it cannot be
@@ -661,7 +675,7 @@ def project_model_catalog(payload: Any) -> Optional[List[Dict[str, Any]]]:
     if not isinstance(rows, list):
         return None
     projected: List[Dict[str, Any]] = []
-    for row in rows[:MODEL_CATALOG_MAX_MODELS]:
+    for row in rows[:limit]:
         if not isinstance(row, dict):
             continue
         model_id = row.get("id")
@@ -710,6 +724,43 @@ def project_model_catalog(payload: Any) -> Optional[List[Dict[str, Any]]]:
             }
         )
     return projected
+
+
+def model_alias_rows(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One catalog row per svc.MODEL_ALIASES entry, resolved against ``models`` (project_model_catalog).
+
+    ``alias_of`` is the id the alias names right now (svc.newest_alias_target);
+    the daemon resolves it again when an attempt starts, so a model llmux adds
+    later is picked up without a save. An alias is usable when the service may
+    run it (svc.model_usable: never a Claude alias) and its family has a usable
+    model in the catalog; its efforts and context are its target's.
+    """
+    by_id = {row["id"]: row for row in models}
+    rows: List[Dict[str, Any]] = []
+    for entry in svc.MODEL_ALIASES:
+        alias = entry["alias"]
+        target = svc.newest_alias_target(entry, by_id)
+        target_row = by_id.get(target) if target else None
+        usable, reason = svc.model_usable(alias)
+        if usable and target_row is None:
+            usable, reason = False, "no model of this family is in the llmux catalog"
+        elif usable and not target_row.get("usable"):
+            usable, reason = False, target_row.get("reason") or "its model is not usable"
+        rows.append(
+            {
+                "id": alias,
+                "name": entry["label"],
+                "group": MODEL_ALIAS_GROUP if usable else MODEL_ALIAS_OFF_GROUP,
+                "group_label": "Newest of a family (alias)" if usable else "Aliases not available here",
+                "efforts": list((target_row or {}).get("efforts") or []),
+                "aliases": [],
+                "alias_of": target,
+                "max_context": (target_row or {}).get("max_context"),
+                "usable": usable,
+                "reason": reason or None,
+            }
+        )
+    return rows
 
 
 def _finite_number(value: Any) -> Optional[float | int]:
@@ -2836,10 +2887,19 @@ def create_app(
             payload = json.loads(bytes(body))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return {**unavailable, "error": "llmux model catalog returned an unreadable response"}
-        models = project_model_catalog(payload)
+        # Every row (the body is already size-capped) so the alias rows name the
+        # target the daemon resolves, which scans the whole catalog; the picker
+        # then lists the first MODEL_CATALOG_MAX_MODELS rows.
+        models = project_model_catalog(payload, limit=None)
         if models is None:
             return {**unavailable, "error": "llmux model catalog returned an unexpected shape"}
-        return {"available": True, "fetched_at": fetched_at, "models": models}
+        # The aliases lead the list; an alias id shadows an llmux alias of the
+        # same name everywhere the catalog is read (picker, _refuse_unusable).
+        return {
+            "available": True,
+            "fetched_at": fetched_at,
+            "models": model_alias_rows(models) + models[:MODEL_CATALOG_MAX_MODELS],
+        }
 
     async def _cached_catalog() -> Dict[str, Any]:
         async with catalog_lock:
