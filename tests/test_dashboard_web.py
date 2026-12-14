@@ -3272,6 +3272,17 @@ class ModelCatalogTest(AppTestCase):
         self.assertEqual((aliases["sol"]["efforts"], aliases["astra"]["max_context"]), (["low", "xhigh"], 1000000))
         self.assertEqual([row["id"] for row in rows[6:]], [row["id"] for row in payload["models"]])
 
+    def test_alias_targets_come_from_the_whole_catalog_not_the_listed_rows(self) -> None:
+        filler = [{"id": f"or-model-{index}", "name": "filler", "group": "openrouter", "efforts": []}
+                  for index in range(dashboard_web.MODEL_CATALOG_MAX_MODELS)]
+        payload = {"models": filler + [{"id": "gpt-6.2-sol[1m]", "name": "GPT-6.2-Sol [1M]", "group": "codex", "efforts": ["xhigh"]}]}
+        client = self.make_client(usage_transport=catalog_transport(payload=payload))
+        self.login(client)
+        rows = client.get("/api/models").json()["models"]
+        sol = next(row for row in rows if row["id"] == "sol")
+        self.assertEqual((sol["alias_of"], sol["usable"], sol["efforts"]), ("gpt-6.2-sol[1m]", True, ["xhigh"]))
+        self.assertEqual(len([row for row in rows if "alias_of" not in row]), dashboard_web.MODEL_CATALOG_MAX_MODELS)
+
     def test_catalog_is_cached_and_unavailability_is_explicit(self) -> None:
         transport = catalog_transport()
         client = self.make_client(usage_transport=transport)

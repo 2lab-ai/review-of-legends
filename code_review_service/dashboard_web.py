@@ -669,7 +669,7 @@ def project_feedback(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def project_model_catalog(payload: Any) -> Optional[List[Dict[str, Any]]]:
+def project_model_catalog(payload: Any, limit: Optional[int] = MODEL_CATALOG_MAX_MODELS) -> Optional[List[Dict[str, Any]]]:
     """Allowlisted catalog rows with a usability verdict; None on an unexpected shape.
 
     A Claude row stays in the list (so an operator sees why it cannot be
@@ -679,7 +679,7 @@ def project_model_catalog(payload: Any) -> Optional[List[Dict[str, Any]]]:
     if not isinstance(rows, list):
         return None
     projected: List[Dict[str, Any]] = []
-    for row in rows[:MODEL_CATALOG_MAX_MODELS]:
+    for row in rows[:limit]:
         if not isinstance(row, dict):
             continue
         model_id = row.get("id")
@@ -2892,12 +2892,19 @@ def create_app(
             payload = json.loads(bytes(body))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return {**unavailable, "error": "llmux model catalog returned an unreadable response"}
-        models = project_model_catalog(payload)
+        # Every row (the body is already size-capped) so the alias rows name the
+        # target the daemon resolves, which scans the whole catalog; the picker
+        # then lists the first MODEL_CATALOG_MAX_MODELS rows.
+        models = project_model_catalog(payload, limit=None)
         if models is None:
             return {**unavailable, "error": "llmux model catalog returned an unexpected shape"}
         # The aliases lead the list; an alias id shadows an llmux alias of the
         # same name everywhere the catalog is read (picker, _refuse_unusable).
-        return {"available": True, "fetched_at": fetched_at, "models": model_alias_rows(models) + models}
+        return {
+            "available": True,
+            "fetched_at": fetched_at,
+            "models": model_alias_rows(models) + models[:MODEL_CATALOG_MAX_MODELS],
+        }
 
     async def _cached_catalog() -> Dict[str, Any]:
         async with catalog_lock:

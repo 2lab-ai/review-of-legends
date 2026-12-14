@@ -62,6 +62,11 @@ class NewestAliasTargetTest(unittest.TestCase):
     def test_grok_takes_the_plain_id_not_its_1m_variant(self) -> None:
         self.assertEqual(svc.newest_alias_target(svc.model_alias("grok"), ["grok-4.7[1m]", "grok-4.6", "grok-code-1"]), "grok-4.6")
 
+    def test_an_id_the_policy_validator_rejects_is_never_picked(self) -> None:
+        # 5,000 digits would make int() raise (Python's integer-string limit) and abort the attempt.
+        hostile = "gpt-" + "9" * 5000 + "-sol[1m]"
+        self.assertEqual(svc.newest_alias_target(svc.model_alias("sol"), [hostile, "gpt-6.2-sol[1m]"]), "gpt-6.2-sol[1m]")
+
     def test_an_id_is_not_an_alias(self) -> None:
         for name in ("gpt-6.2-sol[1m]", "Sol", "grok-4.7", "", None):
             self.assertIsNone(svc.model_alias(name))
@@ -152,6 +157,39 @@ class ResolveModelAliasesTest(unittest.TestCase):
         self.assertIs(resolved, policy)
         self.assertEqual(self.fetched, [])
 
+    def test_the_equals_spelling_of_the_base_url_counts(self) -> None:
+        self.assertEqual(svc.runner_base_url({"agent_runner": {"command": ["r", "--base-url=http://llmux.test/"]}}), "http://llmux.test")
+        self.assertEqual(svc.runner_base_url({"agent_runner": {"command": ["r", "--base-url"]}}), "")
+        self.assertEqual(svc.runner_base_url({}), "")
+
+    def test_the_size_limit_is_exact_and_an_oversized_catalog_keeps_the_alias(self) -> None:
+        def body_of(size):
+            raw = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}]}).encode()
+            return raw + b" " * (size - len(raw))
+
+        def serve(body):
+            response = mock.MagicMock()
+            response.__enter__.return_value = io.BytesIO(body)
+            return mock.patch.object(svc.urllib.request, "urlopen", return_value=response)
+
+        policy = {"model": "sol", "effort": "", "fallback_models": []}
+        with mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 100), mock.patch.object(svc, "log") as log:
+            with serve(body_of(100)):
+                self.assertEqual(svc.resolve_model_aliases(self.config, policy, {})[0]["model"], "gpt-6.2-sol[1m]")
+            with serve(body_of(101)):
+                self.assertIs(svc.resolve_model_aliases(self.config, policy, {})[0], policy)
+        self.assertIn("exceeded the size limit", log.call_args[0][0])
+
+    def test_a_catalog_that_trickles_past_the_deadline_keeps_the_alias(self) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = [b'{"models": ', b"[]}", b""]
+        clock = iter([0.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 1.0, svc.MODEL_CATALOG_TIMEOUT_SECONDS + 2.0])
+        policy = {"model": "sol", "effort": "", "fallback_models": []}
+        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response), \
+             mock.patch.object(svc.time, "monotonic", side_effect=lambda: next(clock)), mock.patch.object(svc, "log") as log:
+            self.assertIs(svc.resolve_model_aliases(self.config, policy, {})[0], policy)
+        self.assertIn("took over", log.call_args[0][0])
+
     def test_the_catalog_is_read_from_the_runner_base_url(self) -> None:
         body = json.dumps({"models": [{"id": "gpt-6.2-sol[1m]"}, {"id": 3}, "x", {"name": "no id"}]}).encode()
         response = mock.MagicMock()
@@ -189,6 +227,39 @@ class AliasReportingTest(unittest.TestCase):
 
 class ReviewRunsResolvedIdsTest(unittest.TestCase):
     """review_pr end to end: every runner gets ids, the PR and the attempt name them."""
+
+    def test_a_pinned_retry_ignores_the_aliased_agent_models_and_never_asks_llmux(self) -> None:
+        from code_review_service import dashboard_execution as dx_mod
+        from tests.test_dashboard_integration import FakeClient, FakeStore
+
+        store = FakeStore()
+        recorder = dx_mod.DashboardRecorder(store, logger=lambda message: None)
+        seen: dict = {}
+        fetched: list = []
+        config = {
+            "agents": [{"id": "a", "prompt_path": "x"}],
+            "agent_runner": RUNNER,
+            "model_policy": {"model": "sol", "effort": "xhigh", "fallback_models": ["grok"]},
+            "min_successful_agents": 0, "max_review_comments": 30, "max_diff_chars": 180000,
+            "progress_comment": {"enabled": True}, "approval": {"enabled": False}, "executive_summary": {"enabled": False},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            config["work_dir"] = str(Path(tmp) / "work")
+            pr = {"number": 3, "head": {"sha": "abc123456789"}, "base": {"sha": "b" * 12}, "title": "t", "body": "",
+                  "user": {"login": "x"}, "html_url": "u"}
+            with mock.patch.object(svc, "run_agent", lambda agent, *a, **k: seen.setdefault(agent["id"], k.get("policy")) and {
+                     "agent": agent["id"], "summary": "ok", "findings": []}), \
+                 mock.patch.object(svc, "resolve_agent_settings", lambda *a, **k: {"a": {"required": False, "prompt": None, "model": "astra"}}), \
+                 mock.patch.object(svc, "fetch_model_catalog_ids", lambda url: fetched.append(url) or CATALOG), \
+                 mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
+                 mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""):
+                svc.review_pr(FakeClient(), config, Path(tmp) / "config" / "reviewer.json", pr, {"reviewed": {}}, recorder=recorder,
+                              model_policy={"model": "grok-4.6", "effort": "", "fallback_models": []})
+        self.assertEqual(fetched, [])
+        self.assertEqual((seen["a"]["model"], seen["a"]["fallback_models"]), ("grok-4.6", []))
+        recorded = store.runs["run-1"]["llm"]["policy"]
+        self.assertEqual((recorded["model"], recorded["source"]), ("grok-4.6", "request"))
+        self.assertNotIn("aliases", recorded)
 
     def test_aliases_reach_the_runners_as_ids(self) -> None:
         from code_review_service import dashboard_execution as dx_mod

@@ -994,23 +994,23 @@ def newest_alias_target(alias: dict[str, Any], model_ids: Iterable[str]) -> str 
     Versions compare as numbers part by part (``gpt-6.10`` > ``gpt-6.9`` >
     ``gpt-6``); an id outside the family's pattern is ignored.
     """
-    best: tuple[tuple[int, ...], str] | None = None
-    for model_id in model_ids:
-        match = alias["pattern"].fullmatch(str(model_id))
-        if not match:
-            continue
-        version = tuple(int(part) for part in re.split(r"[.-]", match.group(1)))
-        if best is None or version > best[0]:
-            best = (version, str(model_id))
-    return best[1] if best else None
+    # MODEL_ID_PATTERN first: it bounds an id to 80 characters, so a hostile
+    # catalog row cannot reach int() with thousands of digits.
+    matches = [match for match in (alias["pattern"].fullmatch(str(model_id)) for model_id in model_ids
+                                   if MODEL_ID_PATTERN.match(str(model_id))) if match]
+    newest = max(matches, key=lambda match: tuple(int(part) for part in re.split(r"[.-]", match.group(1))), default=None)
+    return newest.group(0) if newest else None
 
 
 def runner_base_url(config: dict[str, Any]) -> str:
     """The llmux URL of the default runner argv (``--base-url``), or "" without one."""
     command = (config.get("agent_runner") or {}).get("command")
     args = [str(arg) for arg in command] if isinstance(command, (list, tuple)) else []
-    if "--base-url" in args[:-1]:
-        return args[args.index("--base-url") + 1].rstrip("/")
+    for index, arg in enumerate(args):
+        if arg == "--base-url" and index + 1 < len(args):
+            return args[index + 1].rstrip("/")
+        if arg.startswith("--base-url="):
+            return arg.split("=", 1)[1].rstrip("/")
     return ""
 
 
@@ -1021,11 +1021,21 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     Settings page reads it: no key is sent.
     """
     request = urllib.request.Request(base_url + MODEL_CATALOG_PATH, headers={"Accept": "application/json"})
+    # The urlopen timeout bounds each socket read; the deadline bounds the whole
+    # read, so a proxy that trickles bytes cannot hold the attempt.
+    deadline = time.monotonic() + MODEL_CATALOG_TIMEOUT_SECONDS
+    body = bytearray()
     with urllib.request.urlopen(request, timeout=MODEL_CATALOG_TIMEOUT_SECONDS) as response:  # noqa: S310 - the runner's own llmux URL
-        body = response.read(MODEL_CATALOG_MAX_BYTES + 1)
-    if len(body) > MODEL_CATALOG_MAX_BYTES:
-        raise ValueError("the llmux model catalog exceeded the size limit")
-    payload = json.loads(body.decode("utf-8"))
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > MODEL_CATALOG_MAX_BYTES:
+                raise ValueError("the llmux model catalog exceeded the size limit")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
+    payload = json.loads(bytes(body).decode("utf-8"))
     rows = payload.get("models") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise ValueError("the llmux model catalog has an unexpected shape")
