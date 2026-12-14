@@ -1031,6 +1031,13 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     connection_class = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = connection_class(url.hostname, url.port, timeout=MODEL_CATALOG_TIMEOUT_SECONDS)
     outcome: dict[str, Any] = {}
+    cancelled = threading.Event()
+
+    def shut(sock: Any) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def exchange() -> None:
         try:
@@ -1038,6 +1045,10 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
             # Kept here because a "Connection: close" response takes the socket
             # over and the connection forgets it; the deadline must still reach it.
             outcome["sock"] = connection.sock
+            if cancelled.is_set():
+                # The deadline passed while connecting: the caller found no socket to shut.
+                shut(connection.sock)
+                return
             connection.request("GET", url.path + (f"?{url.query}" if url.query else ""), headers={"Accept": "application/json"})
             response = connection.getresponse()
             if response.status >= 300:
@@ -1050,12 +1061,11 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     worker.start()
     worker.join(MODEL_CATALOG_TIMEOUT_SECONDS)
     if worker.is_alive():
+        # Set before reading the socket: a worker that connects afterwards sees it and shuts its own.
+        cancelled.set()
         sock = outcome.get("sock") or connection.sock
         if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            shut(sock)
         connection.close()
         raise TimeoutError(f"the llmux model catalog took over {MODEL_CATALOG_TIMEOUT_SECONDS}s")
     connection.close()

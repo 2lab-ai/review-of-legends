@@ -32,13 +32,9 @@ CATALOG = [
 RUNNER = {"command": ["r", "--base-url", "http://llmux.test/", "{model_policy_args}"]}
 
 
-def targets(model_ids):
-    return {entry["alias"]: svc.newest_alias_target(entry, model_ids) for entry in svc.MODEL_ALIASES}
-
-
 class NewestAliasTargetTest(unittest.TestCase):
     def test_each_alias_names_the_newest_model_of_its_family(self) -> None:
-        self.assertEqual(targets(CATALOG), {
+        self.assertEqual({entry["alias"]: svc.newest_alias_target(entry, CATALOG) for entry in svc.MODEL_ALIASES}, {
             "astra": "gpt-6.3-astra[1m]",
             "sol": "gpt-6.2-sol[1m]",
             "grok": "grok-4.7",
@@ -106,6 +102,17 @@ class ResolveModelAliasesTest(unittest.TestCase):
         })
         self.assertEqual(agents, {"server-architect": "gpt-6.3-astra[1m]", "tests": "gpt-6.1-sol[1m]"})
         self.assertEqual(policy["model"], "sol", "the caller's policy is never changed")
+
+    def test_the_same_saved_alias_follows_an_llmux_update_on_the_next_attempt(self) -> None:
+        """The contract: nobody edits the policy; llmux adds a model; the next review runs it."""
+        saved = {"model": "sol", "effort": "xhigh", "fallback_models": ["grok"], "source": "dashboard"}
+        before, _ = svc.resolve_model_aliases(self.config, saved, {"server-architect": "astra"}, fetch=lambda _url: CATALOG)
+        updated = CATALOG + ["gpt-6.4-sol[1m]", "gpt-6.4-sol", "gpt-7-astra[1m]", "grok-5"]
+        after, agents = svc.resolve_model_aliases(self.config, saved, {"server-architect": "astra"}, fetch=lambda _url: updated)
+        self.assertEqual((before["model"], before["fallback_models"]), ("gpt-6.2-sol[1m]", ["grok-4.7"]))
+        self.assertEqual((after["model"], after["fallback_models"]), ("gpt-6.4-sol[1m]", ["grok-5"]))
+        self.assertEqual(agents, {"server-architect": "gpt-7-astra[1m]"})
+        self.assertEqual(saved["model"], "sol", "the saved policy still names the alias")
 
     def test_a_ladder_of_ids_never_asks_llmux(self) -> None:
         policy = {"model": "gpt-6.2-sol[1m]", "effort": "", "fallback_models": ["grok-4.6"]}
@@ -279,6 +286,33 @@ class FetchModelCatalogTest(unittest.TestCase):
         with mock.patch.object(svc, "MODEL_CATALOG_MAX_BYTES", 300000), CatalogServer(b"[" * 100000 + b"]" * 100000) as server:
             with self.assertRaises(ValueError):
                 svc.fetch_model_catalog_ids(server.url)
+
+    def test_a_worker_that_connects_after_the_deadline_closes_its_own_socket(self) -> None:
+        import threading
+        import time as clock
+
+        release = threading.Event()
+        sockets: list = []
+        real_connect = svc.http.client.HTTPConnection.connect
+
+        def slow_connect(connection):
+            release.wait(5)  # connecting outlasts the deadline
+            real_connect(connection)
+            sockets.append(connection.sock)
+
+        with CatalogServer(catalog_body(4000), trickle_body=True) as server, \
+             mock.patch.object(svc, "MODEL_CATALOG_TIMEOUT_SECONDS", 0.3), \
+             mock.patch.object(svc.http.client.HTTPConnection, "connect", slow_connect):
+            with self.assertRaises(TimeoutError):
+                svc.fetch_model_catalog_ids(server.url)
+            release.set()
+            for _ in range(40):
+                if not any(thread.name == "llmux-model-catalog" for thread in threading.enumerate()):
+                    break
+                clock.sleep(0.05)
+            self.assertFalse(any(thread.name == "llmux-model-catalog" for thread in threading.enumerate()))
+        self.assertEqual(len(sockets), 1, "the worker did connect, after the caller gave up")
+        self.assertEqual(server.requests, [], "and sent nothing")
 
     def test_a_base_url_that_is_not_http_is_refused(self) -> None:
         with self.assertRaises(ValueError):
