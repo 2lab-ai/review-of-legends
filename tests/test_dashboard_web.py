@@ -3229,7 +3229,9 @@ class ModelCatalogTest(AppTestCase):
         payload = response.json()
         self.assertTrue(payload["available"])
         ids = [row["id"] for row in payload["models"]]
-        self.assertEqual(ids, ["claude-opus-5[1m]", "gpt-6-astra[1m]", "grok-4.6"])
+        aliases = [entry["alias"] for entry in svc.MODEL_ALIASES]
+        self.assertEqual(ids, aliases + ["claude-opus-5[1m]", "gpt-6-astra[1m]", "grok-4.6"])
+        payload["models"] = payload["models"][len(aliases):]
         claude = payload["models"][0]
         self.assertFalse(claude["usable"])
         self.assertIn("Claude models are not available", claude["reason"])
@@ -3242,6 +3244,33 @@ class ModelCatalogTest(AppTestCase):
         request = [r for r in transport.recorded if r.url.path == "/llmux/models"][0]
         self.assertNotIn("authorization", {k.lower() for k in request.headers})
         self.assertNotIn(LLMUX_KEY, str(request.headers))
+
+    def test_catalog_opens_with_the_aliases_resolved_to_the_newest_model(self) -> None:
+        payload = {"models": [
+            {"id": "claude-fable-5-2[1m]", "aliases": ["fable"], "name": "Fable 5.2", "group": "claude", "efforts": []},
+            {"id": "claude-opus-5-5[1m]", "aliases": ["opus"], "name": "Opus 5.5", "group": "claude", "efforts": []},
+            {"id": "gpt-6.3-astra[1m]", "aliases": ["astra"], "name": "GPT-6.3-Astra [1M]", "group": "codex", "efforts": ["low", "xhigh"], "max_context": 1000000},
+            {"id": "gpt-6-astra[1m]", "aliases": [], "name": "GPT-6-Astra [1M]", "group": "codex", "efforts": ["low"]},
+            {"id": "gpt-6.2-sol", "aliases": ["sol"], "name": "GPT-6.2-Sol", "group": "codex", "efforts": ["low"]},
+            {"id": "gpt-6.2-sol[1m]", "aliases": [], "name": "GPT-6.2-Sol [1M]", "group": "codex", "efforts": ["low", "xhigh"]},
+            {"id": "grok-4.7", "aliases": ["grok"], "name": "Grok 4.7", "group": "grok", "efforts": ["xhigh"]},
+            {"id": "grok-4.7[1m]", "aliases": [], "name": "Grok 4.7 [1M]", "group": "grok", "efforts": ["xhigh"]},
+        ]}
+        client = self.make_client(usage_transport=catalog_transport(payload=payload))
+        self.login(client)
+        rows = client.get("/api/models").json()["models"]
+        aliases = {row["id"]: row for row in rows[:6]}
+        self.assertEqual(list(aliases), ["astra", "sol", "grok", "fable", "opus", "sonnet"])
+        self.assertEqual({alias: row["alias_of"] for alias, row in aliases.items()}, {
+            "astra": "gpt-6.3-astra[1m]", "sol": "gpt-6.2-sol[1m]", "grok": "grok-4.7",
+            "fable": "claude-fable-5-2[1m]", "opus": "claude-opus-5-5[1m]", "sonnet": None,
+        })
+        self.assertEqual([alias for alias, row in aliases.items() if row["usable"]], ["astra", "sol", "grok"])
+        self.assertEqual({row["group"] for row in rows[:3]}, {"alias"})
+        self.assertEqual({row["group"] for row in rows[3:6]}, {"alias-unavailable"})
+        self.assertIn("Claude models are not available", aliases["opus"]["reason"])
+        self.assertEqual((aliases["sol"]["efforts"], aliases["astra"]["max_context"]), (["low", "xhigh"], 1000000))
+        self.assertEqual([row["id"] for row in rows[6:]], [row["id"] for row in payload["models"]])
 
     def test_catalog_is_cached_and_unavailability_is_explicit(self) -> None:
         transport = catalog_transport()
@@ -3318,6 +3347,21 @@ class ModelPolicySettingsTest(AppTestCase):
         self.assertIn("Claude models are not available", client.put(
             "/api/settings/model-policy", content=json.dumps({"model": "claude-opus-5[1m]"}), headers=self.auth_headers(identity)
         ).json()["error"])
+
+    def test_put_stores_aliases_as_chosen_and_refuses_the_claude_aliases(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        chosen = {"model": "sol", "effort": "xhigh", "fallback_models": ["grok"]}
+        response = client.put("/api/settings/model-policy", content=json.dumps(chosen), headers=self.auth_headers(identity))
+        self.assertEqual(response.status_code, 200, response.text)
+        # The alias is stored, not today's id: each attempt resolves it again.
+        self.assertEqual(self.store.calls_named("set_setting")[-1][1][1], chosen)
+        for body in ({"model": "fable"}, {"model": "sol", "fallback_models": ["opus"]}, {"model": "sonnet"}):
+            with self.subTest(body=body):
+                response = client.put("/api/settings/model-policy", content=json.dumps(body), headers=self.auth_headers(identity))
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn("Claude models are not available", response.json()["error"])
+        self.assertEqual(len(self.store.calls_named("set_setting")), 1)
 
     def test_put_and_delete_need_csrf_and_origin(self) -> None:
         client = self.make_client()
@@ -6371,6 +6415,18 @@ class RetriggerApiTest(AppTestCase):
 
 
 class RunLlmProjectionTest(AppTestCase):
+    def test_run_policy_names_the_alias_that_chose_each_model(self) -> None:
+        client = self.make_client()
+        self.login(client)
+        aliases = {"gpt-6.2-sol[1m]": "sol", "grok-4.7": "grok", "gpt-6.3-astra[1m]": "astra", "x": "not-an-alias", "y": 3}
+        run = self.store.force_run(
+            status="succeeded",
+            llm={"policy": {"model": "gpt-6.2-sol[1m]", "effort": "xhigh", "fallback_models": ["grok-4.7"], "source": "config", "aliases": aliases}},
+        )
+        policy = client.get(f"/api/runs/{run['id']}").json()["run"]["llm"]["policy"]
+        self.assertEqual(policy["model"], "gpt-6.2-sol[1m]")
+        self.assertEqual(policy["aliases"], {"gpt-6.2-sol[1m]": "sol", "grok-4.7": "grok", "gpt-6.3-astra[1m]": "astra"})
+
     def test_run_exposes_bounded_llm_record_and_agent_model_fields(self) -> None:
         client = self.make_client()
         self.login(client)
@@ -6577,7 +6633,8 @@ class ModelPolicyHardeningTest(AppTestCase):
         payload = {"models": [{"id": "A" * 60, "name": "long", "group": "codex", "efforts": []}, {"id": "grok-4.6", "name": "Grok", "group": "grok", "efforts": []}]}
         client = self.make_client(usage_transport=catalog_transport(payload=payload))
         self.login(client)
-        self.assertEqual([m["id"] for m in client.get("/api/models").json()["models"]], ["grok-4.6"])
+        models = client.get("/api/models").json()["models"]
+        self.assertEqual([m["id"] for m in models if "alias_of" not in m], ["grok-4.6"])
 
     def test_retry_enqueued_event_projects_the_policy(self) -> None:
         client = self.make_client()

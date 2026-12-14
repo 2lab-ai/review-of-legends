@@ -47,9 +47,13 @@ def main():
             self.end_headers()
             self.wfile.write(raw)
         def do_GET(self):
+            if self.path == '/llmux/models':
+                # The catalog the daemon resolves the shipped aliases (sol, grok) against.
+                self.reply({'models': [{'id': i} for i in ('gpt-6.1-sol[1m]', 'gpt-6.2-sol', 'gpt-6.2-sol[1m]', 'grok-4.6', 'grok-4.7')]})
+                return
             if self.path == '/v1/models':
                 assert self.headers['x-api-key'] == 'fixture-client-key'
-            self.reply({'data': [{'id': 'gpt-6-astra[1m]'}]})
+            self.reply({'data': [{'id': 'gpt-6.2-sol[1m]'}]})
         def do_POST(self):
             assert self.path == '/v1/messages'
             assert self.headers['x-api-key'] == 'fixture-client-key'
@@ -141,11 +145,14 @@ else:
         prompt, response, meta = sandbox/'prompt', sandbox/'response', sandbox/'meta'
         prompt.write_text('Review the fixture diff: +return 1')
         values = dict(prompt_file=str(prompt), response_file=str(response), meta_file=str(meta), output_contract='json')
-        command = service.render_runner_command(config['agent_runner']['command'], values, config['model_policy'])
+        policy, _ = service.resolve_model_aliases(config, service.config_model_policy(config), {})
+        # rol setup keeps the shipped model (an alias) and drops the fallbacks of a new install.
+        assert policy['aliases'] == {'gpt-6.2-sol[1m]': 'sol'} and policy['fallback_models'] == [], policy
+        command = service.render_runner_command(config['agent_runner']['command'], values, policy)
         result = subprocess.run(command,cwd=sandbox,text=True,capture_output=True,timeout=15)
         assert result.returncode == 0, result.stderr
         assert json.loads(response.read_text())['findings'] == []
-        assert upstream and upstream[0]['model'] == 'gpt-6-astra[1m]'
+        assert upstream and upstream[0]['model'] == 'gpt-6.2-sol[1m]'
         assert 'fixture-client-key' not in json.dumps(command)
         print(json.dumps({'scenario':scenario,'installed_runtime':True,'setup_saved':True,
             'baseline_default':False,'service_start_dispatched':True,'runner_http_roundtrip':True,

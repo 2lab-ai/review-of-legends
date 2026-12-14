@@ -75,10 +75,11 @@
     "open_pledge_pull_request": true
   },
   "model_policy": {
-    "model": "gpt-6-astra[1m]",
+    "_comment": "model and fallback_models take a model id from llmux's catalog or an alias: astra, sol (the newest GPT Astra or Sol [1M] model) and grok (the newest Grok). Each review attempt resolves an alias to the newest id of its family in llmux's catalog, so an llmux model update needs no edit here; the review and the dashboard name the id that ran. fable, opus and sonnet are Claude and never run here. See docs/operations.md 'Model policy'.",
+    "model": "sol",
     "effort": "xhigh",
     "fallback_models": [
-      "grok-4.6"
+      "grok"
     ]
   },
   "agent_runner": {

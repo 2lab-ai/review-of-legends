@@ -10,27 +10,28 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
-from tests.test_llm_runner import EFFORT, FALLBACK_MODEL, PRIMARY_MODEL
+from tests.test_llm_runner import EFFORT
 
 CONFIG_PATH = ROOT / "config" / "reviewer.json"
 
 
 class ModelLadderTest(unittest.TestCase):
-    """The shipped ladder is gpt-6-astra[1m] at effort xhigh, then grok-4.6 at the
-    same effort when astra has no usage left (SSOT 2026-09-17). Both ids are
-    canonical in the llmux catalog; no Claude model may appear, because this
-    service has no Anthropic account leg through llmux."""
+    """The shipped ladder is the sol alias at effort xhigh, then the grok alias at the
+    same effort when sol has no usage left (SSOT 2026-12-14). Each attempt resolves
+    both to the newest id of their family in the llmux catalog; no Claude model may
+    appear, because this service has no Anthropic account leg through llmux."""
 
     def setUp(self) -> None:
         self.config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         self.command = self.config["agent_runner"]["command"]
 
-    def test_config_policy_is_astra_xhigh_then_grok(self) -> None:
+    def test_config_policy_is_sol_xhigh_then_grok(self) -> None:
         policy = svc.config_model_policy(self.config)
-        self.assertEqual(policy["model"], "gpt-6-astra[1m]")
+        self.assertEqual(policy["model"], "sol")
         self.assertEqual(policy["effort"], "xhigh")
-        self.assertEqual(policy["fallback_models"], ["grok-4.6"])
+        self.assertEqual(policy["fallback_models"], ["grok"])
         self.assertEqual(policy["source"], "config")
+        self.assertEqual(svc.DEFAULT_MODEL_POLICY, {key: policy[key] for key in ("model", "effort", "fallback_models")})
 
     def test_runner_argv_takes_the_ladder_from_the_policy_not_from_literals(self) -> None:
         self.assertIn(svc.MODEL_POLICY_ARGS_TOKEN, self.command)
@@ -39,12 +40,14 @@ class ModelLadderTest(unittest.TestCase):
         self.assertIn("--meta-file", self.command)
         self.assertEqual(self.command[self.command.index("--meta-file") + 1], "{meta_file}")
 
-    def test_rendered_argv_carries_the_shipped_ladder(self) -> None:
+    def test_rendered_argv_carries_the_shipped_ladder_resolved(self) -> None:
         values = {"prompt_file": "p", "response_file": "r", "meta_file": "m", "service_root": "/srv"}
-        argv = svc.render_runner_command(self.command, values, svc.config_model_policy(self.config))
-        self.assertEqual(argv[argv.index("--model") + 1], PRIMARY_MODEL)
+        catalog = ["gpt-6.1-sol[1m]", "gpt-6.2-sol", "gpt-6.2-sol[1m]", "grok-4.6", "grok-4.7", "grok-4.7[1m]"]
+        policy, _ = svc.resolve_model_aliases(self.config, svc.config_model_policy(self.config), {}, fetch=lambda _url: catalog)
+        argv = svc.render_runner_command(self.command, values, policy)
+        self.assertEqual(argv[argv.index("--model") + 1], "gpt-6.2-sol[1m]")
         self.assertEqual(argv[argv.index("--effort") + 1], EFFORT)
-        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--fallback-model"], [FALLBACK_MODEL])
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--fallback-model"], ["grok-4.7"])
         self.assertEqual(argv[argv.index("--meta-file") + 1], "m")
 
     def test_runner_argv_declares_the_output_contract_per_invocation(self) -> None:

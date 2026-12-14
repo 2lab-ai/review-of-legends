@@ -84,7 +84,7 @@ Homebrew upgrades retain settings and state. `brew services restart review-of-le
 
 ## Configuration and boundaries
 
-- The default model is `gpt-6-astra[1m]`; select a model your llmux account can serve. A reachable model catalog is not a guarantee of available subscription quota.
+- The default model is the `sol` alias (the newest GPT Sol [1M] model in llmux's catalog), then `grok`; `astra`, `sol` and `grok` follow llmux's model updates, and the review names the model that ran. Select a model your llmux account can serve. A reachable model catalog is not a guarantee of available subscription quota.
 - The default App needs Contents read, Pull requests write, Issues write (for reactions to comment commands), and Commit statuses write. No webhook endpoint is required. It cannot resolve threads automatically without Contents write.
 - One setup selects one GitHub App installation. For multiple organizations, use separate `ROL_HOME` directories and foreground supervisors.
 - llmux keeps upstream subscription credentials. RoL stores only its downstream client key; it does not copy ChatGPT login tokens. Remote llmux endpoints must use HTTPS in setup.

@@ -45,6 +45,7 @@ import {
   describePolicy,
   effortOptions,
   groupCatalog,
+  modelOptionText,
   policyEquals,
   validatePolicyDraft,
 } from './models.js';
@@ -60,7 +61,7 @@ export function modelOptions(catalog, selected, { allowEmpty = false, emptyLabel
         value: model.id,
         selected: model.id === selected,
         disabled: !model.usable,
-        text: model.usable ? `${model.id} — ${model.name}` : `${model.id} — not available (Claude)`,
+        text: modelOptionText(model),
       });
     })));
   }
@@ -103,17 +104,17 @@ function fallbackRow(index, draft, catalog, disabled, onDraft) {
   ]);
 }
 
-function inEffect(settings, now) {
+function inEffect(settings, now, catalog = null) {
   const { policy, source, updated_at, updated_by } = settings;
   if (!policy) return el('p', { class: 'empty', text: 'The service has not reported a model policy.' });
   const provenance = source === 'dashboard'
     ? `set on this dashboard${updated_by ? ` by ${updated_by}` : ''}${updated_at ? `, ${relativeTime(updated_at, now)}` : ''}`
     : `from config/reviewer.json (${source})`;
   return el('div', { class: 'fields' }, [
-    field('In effect now', describePolicy(policy), { mono: true }),
+    field('In effect now', describePolicy(policy, catalog), { mono: true }),
     field('Source', provenance, { title: updated_at ? formatTimestamp(updated_at) : null }),
     settings.config_policy && source === 'dashboard'
-      ? field('Config default', describePolicy(settings.config_policy), { mono: true })
+      ? field('Config default', describePolicy(settings.config_policy, catalog), { mono: true })
       : null,
   ].filter(Boolean));
 }
@@ -575,7 +576,7 @@ export function renderSettings({
   }
   if (notice) body.push(el('div', { class: 'notice', role: 'status' }, [el('span', { text: notice })]));
 
-  if (settings) body.push(inEffect(settings, now));
+  if (settings) body.push(inEffect(settings, now, catalog));
 
   if (readOnly) {
     body.push(el('p', { class: 'prose prose--quiet', text: 'Read-only account: the policy in effect is shown above; only an admin can change it.' }));
