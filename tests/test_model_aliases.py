@@ -8,7 +8,6 @@ Claude aliases (fable, opus, sonnet) are listed but never run.
 
 from __future__ import annotations
 
-import io
 import json
 import sys
 import tempfile
@@ -166,7 +165,8 @@ class ResolveModelAliasesTest(unittest.TestCase):
 class CatalogServer:
     """A real llmux stand-in on 127.0.0.1: serves ``body`` at /llmux/models, optionally a byte at a time."""
 
-    def __init__(self, body: bytes, status: int = 200, trickle_headers: bool = False, trickle_body: bool = False) -> None:
+    def __init__(self, body: bytes, status: int = 200, trickle_headers: bool = False, trickle_body: bool = False,
+                 close: bool = False) -> None:
         import threading
         import time as clock
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,7 +180,8 @@ class CatalogServer:
 
             def do_GET(self):
                 server.requests.append((self.path, dict(self.headers)))
-                head = f"HTTP/1.1 {status} OK\r\nContent-Length: {len(body)}\r\nX-Pad: {'p' * 2000}\r\n\r\n".encode()
+                connection = "Connection: close\r\n" if close else ""
+                head = f"HTTP/1.1 {status} OK\r\nContent-Length: {len(body)}\r\n{connection}X-Pad: {'p' * 2000}\r\n\r\n".encode()
                 try:
                     for part, slow in ((head, trickle_headers), (body, trickle_body)):
                         if not slow:
@@ -243,18 +244,30 @@ class FetchModelCatalogTest(unittest.TestCase):
     def test_headers_sent_a_byte_at_a_time_are_cut_at_the_deadline(self) -> None:
         self.assert_cut(CatalogServer(catalog_body(), trickle_headers=True))
 
+    def test_a_closing_response_sent_a_byte_at_a_time_is_cut_at_the_deadline(self) -> None:
+        # With "Connection: close" the response owns the socket; the deadline must still close it.
+        self.assert_cut(CatalogServer(catalog_body(4000), trickle_body=True, close=True))
+
     def assert_cut(self, server: CatalogServer) -> None:
         """Each byte arrives well inside the socket timeout; only the wall-clock deadline can stop it."""
+        import threading
         import time as clock
 
         with server, mock.patch.object(svc, "MODEL_CATALOG_TIMEOUT_SECONDS", 0.5), mock.patch.object(svc, "log") as log:
             started = clock.monotonic()
             resolved = self.resolve(server)
             elapsed = clock.monotonic() - started
+            # The exchange itself stops too: its socket is shut down, so the worker ends.
+            for _ in range(40):
+                if not any(thread.name == "llmux-model-catalog" for thread in threading.enumerate()):
+                    break
+                clock.sleep(0.05)
+            lingering = [thread.name for thread in threading.enumerate() if thread.name == "llmux-model-catalog"]
         # Sending everything would take 40s or more; the deadline cuts it after about 0.5s.
         self.assertIs(resolved, self.POLICY)
         self.assertLess(elapsed, 3)
         self.assertIn("took over 0.5s", log.call_args[0][0])
+        self.assertEqual(lingering, [])
 
     def test_an_error_status_or_a_bad_shape_keeps_the_alias(self) -> None:
         for server in (CatalogServer(b"{}", status=503), CatalogServer(b'{"models": {}}'), CatalogServer(b"not json")):

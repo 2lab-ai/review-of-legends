@@ -1034,6 +1034,10 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
 
     def exchange() -> None:
         try:
+            connection.connect()
+            # Kept here because a "Connection: close" response takes the socket
+            # over and the connection forgets it; the deadline must still reach it.
+            outcome["sock"] = connection.sock
             connection.request("GET", url.path + (f"?{url.query}" if url.query else ""), headers={"Accept": "application/json"})
             response = connection.getresponse()
             if response.status >= 300:
@@ -1046,7 +1050,7 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
     worker.start()
     worker.join(MODEL_CATALOG_TIMEOUT_SECONDS)
     if worker.is_alive():
-        sock = connection.sock
+        sock = outcome.get("sock") or connection.sock
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
