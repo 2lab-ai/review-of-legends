@@ -38,10 +38,17 @@ def _whole_number(value: Any, where: str) -> int:
 
 
 def _config_number(value: Any) -> int:
-    """The config's value as a number: an int, or digits in a string (``int()`` read both before)."""
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return _whole_number(value, "config.max_diff_chars")
+    """The config's value as a number, as ``int()`` read it before this setting existed
+    (``"400000"``, ``"+400_000"``, ``400000.0``); never a boolean."""
+    if isinstance(value, bool):
+        raise ValueError("config.max_diff_chars must be a whole number of characters")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("config.max_diff_chars must be a whole number of characters") from None
+    if isinstance(value, float) and value != number:
+        raise ValueError("config.max_diff_chars must be a whole number of characters")
+    return number
 
 
 def validate_config(config: Dict[str, Any]) -> None:
@@ -125,9 +132,10 @@ def stacked_pr_advice(
         causes.append("GitHub does not send the whole diff of a file this large")
     split = [
         "Split it into **stacked pull requests**: open the first part against the base branch and each "
-        "next part against the branch of the part before it. Merge them in order, and before merging a "
-        "part check that it targets the base branch: GitHub retargets it when the branch of the part "
-        "merged before it is deleted."
+        "next part against the branch of the part before it, and merge them in order. When a part has "
+        "merged, rebase the next part onto the base branch (`git rebase --onto <base> <merged part's "
+        "branch>` drops the merged part's commits, which a squash merge needs) and point it at the base "
+        "branch before it is reviewed and merged."
     ]
     if "budget" in found:
         split.append(f"Keep each part under {max_diff_chars:,} characters of diff.")

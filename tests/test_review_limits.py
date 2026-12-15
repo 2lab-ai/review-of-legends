@@ -45,12 +45,14 @@ class ValidateTest(unittest.TestCase):
     def test_the_config_value_must_be_a_positive_whole_number(self) -> None:
         limits.validate_config({})
         limits.validate_config({"max_diff_chars": 400})
-        for bad in ("lots", "", 0, -1, True, 1.5, "0"):
+        for bad in ("lots", "", 0, -1, True, 1.5, "0", None, [1]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 limits.validate_config({"max_diff_chars": bad})
-        # Digits in a string read as before (int() took them): an upgrade does not break that config.
-        limits.validate_config({"max_diff_chars": "400000"})
-        self.assertEqual(limits.effective({"max_diff_chars": " 400000 "}, None), (400000, "config"))
+        # What int() read before this setting existed still reads: an upgrade does not break that config.
+        for good in ("400000", " 400000 ", "+400_000", 400000.0):
+            with self.subTest(good=good):
+                limits.validate_config({"max_diff_chars": good})
+                self.assertEqual(limits.effective({"max_diff_chars": good}, None), (400000, "config"))
 
 
 class EffectiveTest(unittest.TestCase):
@@ -76,7 +78,8 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("**stacked pull requests**", text)
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
         self.assertNotIn("Spread a large file", text)
-        self.assertIn("check that it targets the base branch", text)
+        self.assertIn("git rebase --onto <base> <merged part's branch>", text)
+        self.assertIn("point it at the base branch before it is reviewed and merged", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))

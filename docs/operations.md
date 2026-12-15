@@ -366,9 +366,9 @@ review partial.
 
 **Too large: stacked pull requests.** A partial review also tells the author to split the change
 into stacked pull requests (the first part against the base branch, each next part against the
-branch of the part before, merged in order, each checked to target the base branch before it is
-merged — GitHub retargets it when the branch merged before it is deleted), with the numbers that
-decided it. Past the diff budget
+branch of the part before, merged in order; after a part merges, the next one is rebased onto the
+base branch — `git rebase --onto <base> <merged part's branch>`, which a squash merge needs — and
+pointed at it), with the numbers that decided it. Past the diff budget
 it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
 diff of the files it reviews is 274,012 characters and this review reads up to 180,000
 (`max_diff_chars`, config/reviewer.json)*, and asks
@@ -1570,7 +1570,8 @@ to `config/reviewer.json`. The daemon reads the value at the start of every revi
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
 `DELETE /api/settings/review-limits` (store key `review_limits`). A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
-(digits in a string are read too); anything else fails at startup.
+(anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
+startup.
 
 The limit counts characters, not lines. In one measured pull request the diff ran about 73
 characters per line, so 5,000 lines took about 365,000 characters: a deployment that wants pull
