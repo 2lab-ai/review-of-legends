@@ -45,9 +45,12 @@ class ValidateTest(unittest.TestCase):
     def test_the_config_value_must_be_a_positive_whole_number(self) -> None:
         limits.validate_config({})
         limits.validate_config({"max_diff_chars": 400})
-        for bad in ("180000", 0, -1, True, 1.5):
+        for bad in ("lots", "", 0, -1, True, 1.5, "0"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 limits.validate_config({"max_diff_chars": bad})
+        # Digits in a string read as before (int() took them): an upgrade does not break that config.
+        limits.validate_config({"max_diff_chars": "400000"})
+        self.assertEqual(limits.effective({"max_diff_chars": " 400000 "}, None), (400000, "config"))
 
 
 class EffectiveTest(unittest.TestCase):
@@ -73,6 +76,7 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("**stacked pull requests**", text)
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
         self.assertNotIn("Spread a large file", text)
+        self.assertIn("check that it targets the base branch", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
@@ -82,8 +86,9 @@ class AdviceTest(unittest.TestCase):
 
     def test_both_limits_name_both_causes_and_both_asks(self) -> None:
         lines = limits.stacked_pr_advice(["cut-patch", "budget"], 274012, 180000, "config")
-        self.assertEqual(lines[0], "**Too large to review in full:** the diff of the files it reviews is 274,012 "
-                                   "characters and this review reads up to 180,000 (`max_diff_chars`, "
+        # A file without its whole patch counts only what was sent: the size is a floor.
+        self.assertEqual(lines[0], "**Too large to review in full:** the diff of the files it reviews is at least "
+                                   "274,012 characters and this review reads up to 180,000 (`max_diff_chars`, "
                                    "config/reviewer.json); GitHub does not send the whole diff of a file this large.")
         self.assertIn("Keep each part under 180,000 characters of diff. Spread a large file's change", lines[1])
 

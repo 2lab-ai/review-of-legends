@@ -37,18 +37,28 @@ def _whole_number(value: Any, where: str) -> int:
     return value
 
 
+def _config_number(value: Any) -> int:
+    """The config's value as a number: an int, or digits in a string (``int()`` read both before)."""
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return _whole_number(value, "config.max_diff_chars")
+
+
 def validate_config(config: Dict[str, Any]) -> None:
     """Raise ValueError when ``config.max_diff_chars`` is set and not a positive whole number."""
     if "max_diff_chars" not in config:
         return
-    if _whole_number(config["max_diff_chars"], "config.max_diff_chars") < 1:
+    if _config_number(config["max_diff_chars"]) < 1:
         raise ValueError("config.max_diff_chars must be at least 1")
 
 
 def config_max_diff_chars(config: Dict[str, Any]) -> int:
     """The config's limit (validated at load), or the default when it sets none."""
-    value = config.get("max_diff_chars")
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else DEFAULT_MAX_DIFF_CHARS
+    try:
+        value = _config_number(config.get("max_diff_chars"))
+    except ValueError:
+        return DEFAULT_MAX_DIFF_CHARS
+    return value if value > 0 else DEFAULT_MAX_DIFF_CHARS
 
 
 def validate_stored(value: Any) -> Dict[str, int]:
@@ -105,15 +115,19 @@ def stacked_pr_advice(
         return []
     causes = []
     if "budget" in found:
+        # A file GitHub sent no whole patch for counts only what was sent: the size is a floor.
+        at_least = "at least " if found & {"no-patch", "cut-patch"} else ""
         causes.append(
-            f"the diff of the files it reviews is {diff_chars:,} characters and this review reads up to "
+            f"the diff of the files it reviews is {at_least}{diff_chars:,} characters and this review reads up to "
             f"{max_diff_chars:,} (`max_diff_chars`, {describe_source(source)})"
         )
     if found & {"no-patch", "cut-patch"}:
         causes.append("GitHub does not send the whole diff of a file this large")
     split = [
-        "Split it into **stacked pull requests**: open the first part against the base branch, "
-        "each next part against the branch of the part before it, and merge them in order."
+        "Split it into **stacked pull requests**: open the first part against the base branch and each "
+        "next part against the branch of the part before it. Merge them in order, and before merging a "
+        "part check that it targets the base branch: GitHub retargets it when the branch of the part "
+        "merged before it is deleted."
     ]
     if "budget" in found:
         split.append(f"Keep each part under {max_diff_chars:,} characters of diff.")
