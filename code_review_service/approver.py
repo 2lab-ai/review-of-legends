@@ -615,6 +615,7 @@ def settle(
     log: Callable[[str], None],
     stored_readable: bool = True,
     runner: Callable[..., Any] = subprocess.run,
+    reviewed_base: str = "",
 ) -> str:
     """Approve a passing reviewed head, or take back the approver's approval of a failing one.
 
@@ -625,14 +626,17 @@ def settle(
     The approval is for exactly what was reviewed: ``head_sha`` on ``base_ref``
     with the diff ``reviewed_diff`` (diff_identity of the files the review
     listed). ``stored_readable`` False means the dashboard's choices could not
-    be read: the switch is then off (dismissal still runs).
+    be read: the switch is then off (dismissal still runs). ``reviewed_base``
+    (set when the review read a file from the diff of its base and head, not
+    from GitHub's list) is the base commit that diff was of: the pull request
+    must still have it, since GitHub's list alone does not show that change.
     """
     prefix = f"{repo} pr #{number}"
     try:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
-            runner, prefix,
+            runner, prefix, reviewed_base,
         )
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -663,6 +667,7 @@ def _settle(
     stored_readable: bool,
     runner: Callable[..., Any],
     prefix: str,
+    reviewed_base: str = "",
 ) -> str:
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
@@ -721,6 +726,10 @@ def _settle(
     if diff_identity(current_files()) != reviewed_diff:
         return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                "Not approved: the pull request's diff changed since this review (its base moved).")
+    if reviewed_base and str((current.get("base") or {}).get("sha") or "") != reviewed_base:
+        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
+                               "Not approved: the pull request's base moved since this review read a file "
+                               "from the diff of the old base.")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).

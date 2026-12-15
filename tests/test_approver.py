@@ -231,15 +231,25 @@ class SettleTest(unittest.TestCase):
         approver.write_token(self.dir / "approver.token", FINE)
 
     def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3,
-               stored_readable: bool = True, current_pr=None) -> str:
+               stored_readable: bool = True, current_pr=None, reviewed_base: str = "") -> str:
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author=author, reasons=list(reasons), files_total=files_total,
             reviewed_diff=approver.diff_identity(self.files), stored=stored,
             current_pr=current_pr or (lambda: self.pr), current_files=lambda: self.listed,
             reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
-            log=self.logs.append, stored_readable=stored_readable, runner=fake,
+            log=self.logs.append, stored_readable=stored_readable, runner=fake, reviewed_base=reviewed_base,
         )
+
+    def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
+        self.key()
+        fake = FakeGh()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        note = self.settle(fake, current_pr=lambda: moved, reviewed_base="d" * 40)
+        self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
+        self.assertIn("base moved since this review read a file", note)
+        same = dict(self.pr, base={"ref": "main", "sha": "d" * 40})
+        self.assertIn("Approved by approver-bot", self.settle(FakeGh(), current_pr=lambda: same, reviewed_base="d" * 40))
 
     def test_a_passing_review_is_approved_at_its_head(self) -> None:
         self.key()
