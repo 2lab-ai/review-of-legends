@@ -341,11 +341,13 @@ the Codex rollback runner — can still read them; it is outside this guarantee.
 - `past the diff budget (max_diff_chars)` — the patch did not fit in `max_diff_chars` (default
   180,000 characters, filled in GitHub's file order);
 - `GitHub sent no patch (the diff is too large)` — lines changed, but neither GitHub's file list nor the
-  pull request's diff carries a patch. GitHub's file list leaves out the patch of a large file even
-  in a small pull request (a 104 KB, 1,476-line added file, for one); the daemon then fetches the pull
-  request's whole diff once (`Accept: application/vnd.github.v3.diff`) and reads those files from it.
-  Only a file that diff does not carry either, or a diff GitHub refuses to send (the daemon log says
-  so), is listed here;
+  diff of the reviewed commits carries a usable patch. GitHub's file list leaves out the patch of a
+  large file even in a small pull request (a 104 KB, 1,476-line added file, for one); the daemon then
+  fetches the whole diff of exactly the commits it reviews once (`compare/<base>...<head>`,
+  `Accept: application/vnd.github.v3.diff`) and reads those files from it. A patch is used only when
+  it carries exactly the added and deleted lines GitHub counts for the file. Listed here: a file that
+  diff does not carry, whose part of it is not UTF-8 or appears twice (a type change), or a diff
+  GitHub refuses to send (the daemon log says so);
 - `GitHub's patch is shorter than the change (cut by GitHub)` — the patch carries fewer added and
   deleted lines than GitHub counts for the file;
 - `no text diff (binary file)`. A rename with no change has nothing to read and is not listed.

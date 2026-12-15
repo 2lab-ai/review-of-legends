@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from code_review_service import pr_diff
@@ -87,6 +89,34 @@ class PatchesFromDiffTest(unittest.TestCase):
         self.assertEqual(patches["café menu.txt"], "@@ -1 +1 @@\n-tea\n+coffee", "git's quoted octal path")
         self.assertNotIn("logo.png", patches, "a binary file has no patch")
 
+    def test_a_patch_keeps_every_hunk(self) -> None:
+        diff = "\n".join([
+            "diff --git a/m.py b/m.py", "--- a/m.py", "+++ b/m.py",
+            "@@ -1,1 +1,1 @@", "-a", "+b", "@@ -40,1 +40,2 @@", " c", "+d", "",
+        ])
+        self.assertEqual(pr_diff.patches_from_diff(diff)["m.py"], "@@ -1,1 +1,1 @@\n-a\n+b\n@@ -40,1 +40,2 @@\n c\n+d")
+
+    def test_a_part_that_is_not_utf8_is_left_out_and_the_others_still_read(self) -> None:
+        latin1 = b"diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-caf\xe9\n+the\n"
+        patches = pr_diff.patches_from_diff(latin1 + DIFF.encode("utf-8"))
+        self.assertNotIn("menu.txt", patches, "never read with replacement characters")
+        self.assertIn("scripts/big.js", patches)
+
+    def test_a_name_that_is_not_utf8_is_never_a_key(self) -> None:
+        diff = '\n'.join(['diff --git "a/caf\\351.txt" "b/caf\\351.txt"', '--- "a/caf\\351.txt"',
+                          '+++ "b/caf\\351.txt"', "@@ -1 +1 @@", "-a", "+b", ""])
+        self.assertEqual(pr_diff.patches_from_diff(diff), {})
+
+    def test_a_path_with_two_parts_is_not_filled(self) -> None:
+        # A symlink replaced by a file: git deletes one and adds the other under one name.
+        diff = "\n".join([
+            "diff --git a/link b/link", "deleted file mode 120000", "--- a/link", "+++ /dev/null",
+            "@@ -1 +0,0 @@", "-target", "\\ No newline at end of file",
+            "diff --git a/link b/link", "new file mode 100644", "--- /dev/null", "+++ b/link",
+            "@@ -0,0 +1 @@", "+text", "",
+        ])
+        self.assertEqual(pr_diff.patches_from_diff(diff), {})
+
     def test_an_empty_or_hunkless_diff_gives_nothing(self) -> None:
         self.assertEqual(pr_diff.patches_from_diff(""), {})
         self.assertEqual(pr_diff.patches_from_diff("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"), {})
@@ -120,6 +150,24 @@ class FillMissingPatchesTest(unittest.TestCase):
         self.assertEqual(filled, [])
         self.assertNotIn("patch", out[0])
 
+    def test_one_fetch_fills_every_missing_patch(self) -> None:
+        files = [_file("scripts/big.js", additions=3, status="added"),
+                 _file("gone.sql", additions=0, deletions=1, status="removed"),
+                 _file("new/name.py", additions=1, deletions=1, status="renamed")]
+        calls = []
+        out, filled = pr_diff.fill_missing_patches(files, lambda: calls.append(1) or DIFF)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(filled, ["scripts/big.js", "gone.sql", "new/name.py"])
+        self.assertEqual(out[1]["patch"], "@@ -1,1 +0,0 @@\n-DROP TABLE x;")
+
+    def test_a_patch_whose_lines_differ_from_github_s_count_is_not_used(self) -> None:
+        # Another revision's patch, or one cut short: the file stays unread instead.
+        for additions in (2, 900):
+            with self.subTest(additions=additions):
+                out, filled = pr_diff.fill_missing_patches([_file("scripts/big.js", additions=additions)], lambda: DIFF)
+                self.assertEqual(filled, [])
+                self.assertNotIn("patch", out[0])
+
 
 class ScopeAfterFillTest(unittest.TestCase):
     DEFAULTS = scope.settings_for({}, "acme-corp/app")
@@ -136,10 +184,65 @@ class ScopeAfterFillTest(unittest.TestCase):
         filled, _ = pr_diff.fill_missing_patches(files, lambda: DIFF)
         self.assertEqual(self._not_read(filled), [])
 
-    def test_a_filled_patch_shorter_than_github_s_count_is_still_cut(self) -> None:
+    def test_a_patch_of_another_size_leaves_the_file_unread(self) -> None:
         files = [_file("scripts/big.js", additions=900, status="added")]
         filled, _ = pr_diff.fill_missing_patches(files, lambda: DIFF)
-        self.assertEqual(self._not_read(filled), [("scripts/big.js", scope.CUT_PATCH)])
+        self.assertEqual(self._not_read(filled), [("scripts/big.js", scope.NO_PATCH)])
+
+
+class ReviewPrFillTest(unittest.TestCase):
+    def test_the_review_reads_a_file_github_sent_without_a_patch(self) -> None:
+        compared = []
+
+        class Client:
+            repo = "acme-corp/app"
+            reviews = []
+
+            def bot_login(self):
+                return "review-of-legends-bot"
+
+            def list_files(self, number):
+                return [_file("app.py", patch="@@ -1 +1 @@\n-old\n+new", additions=1, deletions=1),
+                        _file("scripts/big.js", additions=3, status="added")]
+
+            def compare_diff(self, base, head):
+                compared.append((base, head))
+                return DIFF.encode("utf-8")
+
+            def create_review(self, number, commit_id, body, comments, event="COMMENT"):
+                self.reviews.append(body)
+                return {"id": 1}
+
+            def upsert_issue_comment(self, number, marker, body):
+                return {"id": 2}
+
+            def create_commit_status(self, *args, **kwargs):
+                pass
+
+        seen = []
+
+        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, *args, **kwargs):
+            seen.append(diff_text)
+            return {"agent": agent["id"], "summary": "ok", "findings": []}
+
+        client = Client()
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "agents": [{"id": "correctness", "enabled": True, "prompt_path": "../agents/correctness.md"}],
+                "agent_runner": {"command": ["true"]}, "min_successful_agents": 0, "max_review_comments": 30,
+                "work_dir": str(Path(tmp) / "work"), "progress_comment": {"enabled": False},
+                "executive_summary": {"enabled": False}, "visual_outline": {"enabled": False},
+            }
+            pr = {"number": 7, "head": {"sha": "c" * 40}, "base": {"ref": "main", "sha": "b" * 40},
+                  "title": "t", "body": "", "user": {"login": "someone"}}
+            with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None), \
+                    mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
+                    mock.patch.object(svc, "run_agent", fake_run_agent):
+                svc.review_pr(client, config, root / "config" / "reviewer.json", pr, {"reviewed": {}})
+        self.assertEqual(compared, [("b" * 40, "c" * 40)], "the diff of exactly the reviewed commits")
+        self.assertIn("+const a = 1", seen[0])
+        self.assertIn("Files read in full: 2/2\n", client.reviews[0])
 
 
 class _Response(io.BytesIO):
@@ -154,7 +257,12 @@ class _Response(io.BytesIO):
         return False
 
 
-class ClientListFilesTest(unittest.TestCase):
+class ReviewFillTest(unittest.TestCase):
+    """svc.fill_missing_patches: the diff of the reviewed commits, through the real client."""
+
+    BASE, HEAD = "b" * 40, "c" * 40
+    FILES = [{"filename": "scripts/big.js", "status": "added", "additions": 3, "deletions": 0}]
+
     def _client(self):
         # No gh login on CI: the constructor must not ask gh for a token.
         with mock.patch.object(svc.GitHubClient, "_load_token", return_value="token"):
@@ -162,49 +270,49 @@ class ClientListFilesTest(unittest.TestCase):
         client._auth_token = lambda: "token"  # type: ignore[assignment]
         return client
 
-    def test_list_files_reads_missing_patches_from_the_pull_request_diff(self) -> None:
-        files = '[{"filename": "scripts/big.js", "status": "added", "additions": 3, "deletions": 0}]'
+    def fill(self, urlopen, base=BASE, head=HEAD, logged=None):
+        with mock.patch.object(svc.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(svc, "log", (logged if logged is not None else []).append):
+            return svc.fill_missing_patches(self._client(), [dict(item) for item in self.FILES], base, head, 7)
+
+    def test_the_diff_of_exactly_the_reviewed_commits_fills_the_patch(self) -> None:
         seen = []
 
         def urlopen(request, timeout=None):
             seen.append((request.full_url, request.get_header("Accept")))
-            return _Response(files if request.full_url.endswith("/files?per_page=100") else DIFF)
+            return _Response(DIFF)
 
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen), mock.patch.object(svc, "log"):
-            out = self._client().list_files(7)
-        self.assertEqual(seen, [
-            ("https://api.github.com/repos/acme-corp/app/pulls/7/files?per_page=100", "application/vnd.github+json"),
-            ("https://api.github.com/repos/acme-corp/app/pulls/7", "application/vnd.github.v3.diff"),
-        ])
+        out = self.fill(urlopen)
+        self.assertEqual(seen, [(f"https://api.github.com/repos/acme-corp/app/compare/{self.BASE}...{self.HEAD}",
+                                 "application/vnd.github.v3.diff")])
         self.assertTrue(out[0]["patch"].startswith("@@ -0,0 +1,3 @@"))
 
-    def test_a_diff_that_is_not_utf8_is_still_read(self) -> None:
-        # A Latin-1 file elsewhere in the pull request: the diff is not valid UTF-8.
-        # Strict decoding raised UnicodeDecodeError, which failed the whole fetch.
-        files = '[{"filename": "scripts/big.js", "status": "added", "additions": 3, "deletions": 0}]'
-        latin1 = ("diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-caf").encode() \
-            + b"\xe9\n+the\n" + DIFF.encode("utf-8")
-
-        def urlopen(request, timeout=None):
-            return _Response(files if request.full_url.endswith("/files?per_page=100") else latin1)
-
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen), mock.patch.object(svc, "log"):
-            out = self._client().list_files(7)
+    def test_a_latin1_file_elsewhere_does_not_stop_the_fill(self) -> None:
+        # Decoding the whole diff strictly raised UnicodeDecodeError and failed the fetch.
+        latin1 = b"diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-caf\xe9\n+the\n"
+        out = self.fill(lambda request, timeout=None: _Response(latin1 + DIFF.encode("utf-8")))
         self.assertTrue(out[0]["patch"].startswith("@@ -0,0 +1,3 @@"))
 
-    def test_a_failed_diff_fetch_leaves_the_files_as_github_sent_them(self) -> None:
-        files = '[{"filename": "scripts/big.js", "status": "added", "additions": 3, "deletions": 0}]'
-
+    def test_a_refused_diff_leaves_the_files_as_github_sent_them(self) -> None:
         def urlopen(request, timeout=None):
-            if request.full_url.endswith("/files?per_page=100"):
-                return _Response(files)
             raise svc.urllib.error.HTTPError(request.full_url, 406, "diff too large", {}, io.BytesIO(b"too large"))
 
         logged = []
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen), mock.patch.object(svc, "log", logged.append):
-            out = self._client().list_files(7)
+        out = self.fill(urlopen, logged=logged)
         self.assertNotIn("patch", out[0])
         self.assertTrue(any("stay unread" in line for line in logged), logged)
+
+    def test_without_both_commits_nothing_is_fetched(self) -> None:
+        def urlopen(request, timeout=None):
+            raise AssertionError("fetched")
+
+        self.assertNotIn("patch", self.fill(urlopen, base="")[0])
+
+    def test_a_raw_request_is_one_uncached_page(self) -> None:
+        client = self._client()
+        for flags in ({"paginate": True}, {"conditional": True}, {"with_next": True}):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                client.request("GET", "repos/acme-corp/app/pulls/7", accept="application/vnd.github.v3.diff", **flags)
 
 
 if __name__ == "__main__":

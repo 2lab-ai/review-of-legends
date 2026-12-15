@@ -2070,8 +2070,10 @@ class GitHubClient:
         with_next: bool = False,
         accept: str | None = None,
     ) -> Any:
-        # ``accept``: a media type other than JSON (the pull request's diff); the body
-        # is returned as text, one page, without the ETag cache.
+        # ``accept``: a media type other than JSON (a diff, a raw file). The body is
+        # returned as bytes, undecoded: one page, never through the ETag cache.
+        if accept and (paginate or conditional or with_next):
+            raise ValueError("a request with accept returns one raw page: no pagination, no ETag cache")
         if endpoint.startswith("http"):
             url = endpoint
             parsed_url = urllib.parse.urlparse(url)
@@ -2113,9 +2115,12 @@ class GitHubClient:
 
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
-                    # JSON is always UTF-8; a diff carries file bytes as they are (a
-                    # Latin-1 file), and one bad byte must not fail the whole fetch.
-                    raw = response.read().decode("utf-8", errors="replace" if accept else "strict")
+                    body_bytes = response.read()
+                    if accept:
+                        # A diff carries file bytes as they are (a Latin-1 file): the
+                        # caller decodes what it uses, each part on its own.
+                        return body_bytes
+                    raw = body_bytes.decode("utf-8")
                     link_header = response.headers.get("Link", "")
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
@@ -2158,8 +2163,6 @@ class GitHubClient:
                 error.transport_error = True  # type: ignore[attr-defined]
                 raise error from exc
 
-            if accept:
-                return raw
             # Parsed per call, also from the cache, so no caller shares objects.
             parsed = json.loads(raw) if raw else None
             if not paginate:
@@ -2203,22 +2206,14 @@ class GitHubClient:
 
     def list_files(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
-        files = self.request("GET", f"repos/{self.repo}/pulls/{number}/files?{query}", paginate=True)
-        # GitHub's file list sends no patch for a large file even in a small pull
-        # request; the pull request's whole diff still carries it (pr_diff).
-        try:
-            files, filled = pr_diff.fill_missing_patches(files, lambda: self.pull_diff(number))
-        except ServiceError as exc:
-            log(f"{self.repo} pr #{number}: the pull request diff for files GitHub sent without a patch "
-                f"failed; they stay unread: {_redacted_detail(str(exc))}")
-            return files
-        if filled:
-            log(f"{self.repo} pr #{number}: {len(filled)} file(s) GitHub sent without a patch read from the pull request diff")
-        return files
+        return self.request("GET", f"repos/{self.repo}/pulls/{number}/files?{query}", paginate=True)
 
-    def pull_diff(self, number: int) -> str:
-        """The pull request's unified diff (base...head), as GitHub's ``.diff`` media type sends it."""
-        return str(self.request("GET", f"repos/{self.repo}/pulls/{number}", accept="application/vnd.github.v3.diff") or "")
+    def compare_diff(self, base_sha: str, head_sha: str) -> bytes:
+        """The unified diff of ``base_sha...head_sha`` (from their merge base, as a pull request shows it), bytes."""
+        base, head = urllib.parse.quote(base_sha, safe=""), urllib.parse.quote(head_sha, safe="")
+        return bytes(self.request(
+            "GET", f"repos/{self.repo}/compare/{base}...{head}", accept="application/vnd.github.v3.diff"
+        ) or b"")
 
     def create_review(
         self,
@@ -3537,6 +3532,32 @@ def commentable_added_lines(files: list[dict[str, Any]]) -> dict[str, set[int]]:
             else:
                 new_line += 1
     return lines
+
+
+def fill_missing_patches(
+    client: Any, files: list[dict[str, Any]], base_sha: str, head_sha: str, number: Any
+) -> list[dict[str, Any]]:
+    """``files`` with the patches GitHub's file list left out, read from the diff of the reviewed commits.
+
+    GitHub's file list sends no patch for a large file even in a small pull
+    request; the diff of ``base_sha...head_sha`` still carries it (pr_diff).
+    Pinned to those commits, a push while the review starts cannot mix two
+    revisions, and a filled patch must carry exactly the lines GitHub counts.
+    Best effort: without both commits, or when the diff cannot be had, the
+    files stay as GitHub sent them, and the review names them as not read.
+    """
+    if not (base_sha and head_sha):
+        return files
+    try:
+        filled_files, filled = pr_diff.fill_missing_patches(files, lambda: client.compare_diff(base_sha, head_sha))
+    except Exception as exc:  # noqa: BLE001 - those files stay unread and are named on the review
+        log(f"{client.repo} pr #{number}: the diff for files GitHub sent without a patch failed; they stay unread: "
+            f"{_redacted_detail(str(exc))}")
+        return files
+    if filled:
+        log(f"{client.repo} pr #{number}: {len(filled)} file(s) GitHub sent without a patch read from the diff "
+            f"of {base_sha[:12]}...{head_sha[:12]}")
+    return filled_files
 
 
 def diff_and_shown_files(files: list[dict[str, Any]], max_chars: int) -> tuple[str, frozenset]:
@@ -7068,7 +7089,11 @@ def review_pr(
         try:
             # ``files`` stays every file of the PR (lists, renames, thread
             # evidence); the agents read the patches of ``scope.reviewed`` only.
-            files = client.list_files(number)
+            # GitHub's listing as it came: the approval's diff identity is taken from it.
+            listed_files = client.list_files(number)
+            files = fill_missing_patches(
+                client, listed_files, str((pr.get("base") or {}).get("sha") or ""), str(head_sha), number
+            )
             scope = review_scope.select_files(files, review_scope.settings_for(config, client.repo))
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
@@ -7781,7 +7806,7 @@ def review_pr(
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under
                 # the same head gives another one.
-                reviewed_diff=approver.diff_identity(files),
+                reviewed_diff=approver.diff_identity(listed_files),
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),
