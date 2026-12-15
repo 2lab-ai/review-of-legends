@@ -117,6 +117,22 @@ class PatchesFromDiffTest(unittest.TestCase):
         ])
         self.assertEqual(pr_diff.patches_from_diff(diff), {})
 
+    def test_a_diff_cut_inside_its_last_line_drops_that_part(self) -> None:
+        whole = "diff --git a/z.py b/z.py\n--- a/z.py\n+++ b/z.py\n@@ -1 +1 @@\n-a\n+complete line\n"
+        self.assertIn("z.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()))
+        self.assertNotIn("z.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()[:-6]))
+        self.assertIn("app.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()[:-6]))
+
+    def test_a_hunkless_header_names_a_path_only_when_both_names_agree(self) -> None:
+        # A binary rename x -> y: its header names two paths, so it claims neither, and
+        # the text file y in another part is still read.
+        diff = "\n".join(["diff --git a/x b/y", "similarity index 100%", "rename from x", "rename to y",
+                          "diff --git a/y b/y", "--- a/y", "+++ b/y", "@@ -1 +1 @@", "-a", "+b", ""])
+        self.assertEqual(pr_diff.patches_from_diff(diff), {"y": "@@ -1 +1 @@\n-a\n+b"})
+        # "a/x b/y b/x b/y" is the one file "x b/y", named the same on both sides.
+        self.assertEqual(pr_diff._unquoted_same_path("diff --git a/x b/y b/x b/y"), "x b/y")
+        self.assertIsNone(pr_diff._unquoted_same_path('diff --git "a/caf\\303\\251" "b/caf\\303\\251"'))
+
     def test_a_path_with_a_hunkless_second_part_is_not_filled(self) -> None:
         # A symlink replaced by a binary file: one part with a hunk, one without.
         diff = "\n".join([
@@ -245,6 +261,9 @@ class ReviewPrFillTest(unittest.TestCase):
                 compared.append((base, head))
                 return DIFF.encode("utf-8")
 
+            def get_pr(self, number):
+                return {"base": {"sha": "b" * 40}, "head": {"sha": "c" * 40}}
+
             def create_review(self, number, commit_id, body, comments, event="COMMENT"):
                 self.reviews.append(body)
                 return {"id": 1}
@@ -272,11 +291,22 @@ class ReviewPrFillTest(unittest.TestCase):
             }
             pr = {"number": 7, "head": {"sha": "c" * 40}, "base": {"ref": "main", "sha": "b" * 40},
                   "title": "t", "body": "", "user": {"login": "someone"}}
+            identities = []
+            real_identity = svc.approver.diff_identity
+
+            def diff_identity(files):
+                identities.append([dict(item) for item in files])
+                return real_identity(files)
+
             with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None), \
                     mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
+                    mock.patch.object(svc.approver, "diff_identity", diff_identity), \
                     mock.patch.object(svc, "run_agent", fake_run_agent):
                 svc.review_pr(client, config, root / "config" / "reviewer.json", pr, {"reviewed": {}})
         self.assertEqual(compared, [("b" * 40, "c" * 40)], "the diff of exactly the reviewed commits")
+        # The approval is for GitHub's listing as it came, which a later listing reproduces.
+        self.assertTrue(identities, "the approver was asked")
+        self.assertNotIn("patch", next(item for item in identities[0] if item["filename"] == "scripts/big.js"))
         self.assertIn("+const a = 1", seen[0])
         self.assertIn("Files read in full: 2/2\n", client.reviews[0])
 
@@ -306,6 +336,9 @@ class ReviewFillTest(unittest.TestCase):
         client._auth_token = lambda: "token"  # type: ignore[assignment]
         return client
 
+    def unmoved(self) -> str:
+        return '{"base": {"sha": "%s"}, "head": {"sha": "%s"}}' % (self.BASE, self.HEAD)
+
     def fill(self, urlopen, base=BASE, head=HEAD, logged=None):
         with mock.patch.object(svc.urllib.request, "urlopen", urlopen), \
                 mock.patch.object(svc, "log", (logged if logged is not None else []).append):
@@ -316,17 +349,22 @@ class ReviewFillTest(unittest.TestCase):
 
         def urlopen(request, timeout=None):
             seen.append((request.full_url, request.get_header("Accept")))
-            return _Response(DIFF)
+            return _Response(self.unmoved() if request.full_url.endswith("/pulls/7") else DIFF)
 
         out = self.fill(urlopen)
-        self.assertEqual(seen, [(f"https://api.github.com/repos/acme-corp/app/compare/{self.BASE}...{self.HEAD}",
-                                 "application/vnd.github.v3.diff")])
+        self.assertEqual(seen, [
+            (f"https://api.github.com/repos/acme-corp/app/compare/{self.BASE}...{self.HEAD}",
+             "application/vnd.github.v3.diff"),
+            # Read again after the diff: still the same base and head.
+            ("https://api.github.com/repos/acme-corp/app/pulls/7", "application/vnd.github+json"),
+        ])
         self.assertTrue(out[0]["patch"].startswith("@@ -0,0 +1,3 @@"))
 
     def test_a_latin1_file_elsewhere_does_not_stop_the_fill(self) -> None:
         # Decoding the whole diff strictly raised UnicodeDecodeError and failed the fetch.
         latin1 = b"diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-caf\xe9\n+the\n"
-        out = self.fill(lambda request, timeout=None: _Response(latin1 + DIFF.encode("utf-8")))
+        out = self.fill(lambda request, timeout=None: _Response(
+            self.unmoved() if request.full_url.endswith("/pulls/7") else latin1 + DIFF.encode("utf-8")))
         self.assertTrue(out[0]["patch"].startswith("@@ -0,0 +1,3 @@"))
 
     def test_a_refused_diff_leaves_the_files_as_github_sent_them(self) -> None:
@@ -343,6 +381,18 @@ class ReviewFillTest(unittest.TestCase):
             raise AssertionError("fetched")
 
         self.assertNotIn("patch", self.fill(urlopen, base="")[0])
+        self.assertNotIn("patch", self.fill(urlopen, head="")[0])
+
+    def test_a_pull_request_that_moved_meanwhile_gets_nothing_filled(self) -> None:
+        # Retargeted, or its base advanced: the file list may be of another comparison.
+        moved = '{"base": {"sha": "%s"}, "head": {"sha": "%s"}}' % ("d" * 40, self.HEAD)
+
+        def urlopen(request, timeout=None):
+            return _Response(moved if request.full_url.endswith("/pulls/7") else DIFF)
+
+        logged = []
+        self.assertNotIn("patch", self.fill(urlopen, logged=logged)[0])
+        self.assertTrue(any("moved while its files were read" in line for line in logged), logged)
 
     def test_a_raw_request_is_one_uncached_page(self) -> None:
         client = self._client()

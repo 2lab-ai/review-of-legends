@@ -66,6 +66,18 @@ def _git_path(raw: str, prefix: str) -> Optional[str]:
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
+def _unquoted_same_path(header: str) -> Optional[str]:
+    """The path of ``diff --git a/X b/X`` when both names are the same and unquoted, else None.
+
+    Only such a header names one path for certain: ``a/x b/y b/z`` splits two ways.
+    """
+    rest = header[len("diff --git "):]
+    if not rest.startswith("a/") or (len(rest) - 5) % 2:
+        return None
+    name = rest[2:2 + (len(rest) - 5) // 2]
+    return name if name and rest == f"a/{name} b/{name}" else None
+
+
 def _is_dev_null(raw: str) -> bool:
     return raw.rstrip("\r").split("\t", 1)[0] == "/dev/null"
 
@@ -119,6 +131,11 @@ def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
     """``{path: (patch, old blob, new blob)}`` (patches_from_diff); a blob is ``""`` when the
     part has no ``index`` line."""
     data = diff.encode("utf-8") if isinstance(diff, str) else bytes(diff)
+    if data and not data.endswith(b"\n"):
+        # A diff cut inside its last line: that line, and so its part, is not whole.
+        data = data[:data.rfind(b"\n") + 1]
+        cut_at = data.rfind(b"\ndiff --git ")
+        data = data[:cut_at + 1] if cut_at >= 0 else (b"" if not data.startswith(b"diff --git ") else data[:0])
     lines = data.split(b"\n")
     starts = [index for index, line in enumerate(lines) if line.startswith(b"diff --git ")]
     parts: Dict[str, Tuple[str, str, str]] = {}
@@ -152,8 +169,7 @@ def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
         path = new_path or old_path
         if not path:
             # A part without ---/+++ lines (binary, a mode change) still names its path.
-            header = re.match(r"diff --git a/(.*) b/(.*)$", part[0])
-            path = header.group(2) if header else None
+            path = _unquoted_same_path(part[0])
         if path and (path in parts or path in seen_twice):
             # Two parts under one path (a type change): neither is the file's patch.
             seen_twice.add(path)

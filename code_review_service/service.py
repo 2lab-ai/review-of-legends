@@ -3541,15 +3541,27 @@ def fill_missing_patches(
 
     GitHub's file list sends no patch for a large file even in a small pull
     request; the diff of ``base_sha...head_sha`` still carries it (pr_diff).
-    Pinned to those commits, a push while the review starts cannot mix two
-    revisions, and a filled patch must carry exactly the lines GitHub counts.
-    Best effort: without both commits, or when the diff cannot be had, the
-    files stay as GitHub sent them, and the review names them as not read.
+    The file list follows the pull request as it is when it is read, so the
+    pull request is read again after the diff: only when its base and head are
+    still ``base_sha`` and ``head_sha`` (as before the file list) do the list
+    and the diff describe the same comparison, and only then is anything
+    filled. A filled patch must also name the listed blob and carry exactly
+    the lines GitHub counts (pr_diff). Best effort: without both commits, when
+    the pull request moved, or when the diff cannot be had, the files stay as
+    GitHub sent them, and the review names them as not read.
     """
     if not (base_sha and head_sha):
         return files
     try:
         filled_files, filled = pr_diff.fill_missing_patches(files, lambda: client.compare_diff(base_sha, head_sha))
+        if filled:
+            now = client.get_pr(number) or {}
+            moved = (str((now.get("base") or {}).get("sha") or ""), str((now.get("head") or {}).get("sha") or ""))
+            if moved != (base_sha, head_sha):
+                log(f"{client.repo} pr #{number}: the pull request moved while its files were read "
+                    f"({base_sha[:12]}...{head_sha[:12]} -> {moved[0][:12]}...{moved[1][:12]}); "
+                    f"{len(filled)} file(s) GitHub sent without a patch stay unread")
+                return files
     except Exception as exc:  # noqa: BLE001 - those files stay unread and are named on the review
         log(f"{client.repo} pr #{number}: the diff for files GitHub sent without a patch failed; they stay unread: "
             f"{_redacted_detail(str(exc))}")

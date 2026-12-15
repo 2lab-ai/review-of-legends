@@ -345,7 +345,9 @@ the Codex rollback runner — can still read them; it is outside this guarantee.
   large file even in a small pull request (a 104 KB, 1,476-line added file, for one); the daemon then
   fetches the whole diff of exactly the commits it reviews once (`compare/<base>...<head>`,
   `Accept: application/vnd.github.v3.diff`) and reads those files from it. A patch is used only when
-  it carries exactly the added and deleted lines GitHub counts for the file. Listed here: a file that
+  every hunk is whole, its added and its deleted lines each equal GitHub's counts for the file, and its
+  `index` line names the blob GitHub's file list gives; and only when the pull request, read again
+  after the diff, still has the base and head the review started with. Listed here: a file that
   diff does not carry, whose part of it is not UTF-8 or appears twice (a type change), or a diff
   GitHub refuses to send (the daemon log says so);
 - `GitHub's patch is shorter than the change (cut by GitHub)` — the patch carries fewer added and
