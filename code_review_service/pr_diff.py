@@ -8,7 +8,9 @@ review reads it from there instead of leaving the file unread.
 
 Only files that changed lines and arrived without a patch are filled, and only
 with a patch that carries exactly the added and deleted lines GitHub counts for
-the file: a patch of another revision, or one GitHub cut, is not used. Each
+the file and, when the file list names the file's blob (``sha``), whose
+``index`` line names the same blob: a patch of another revision, or one GitHub
+cut, is not used. Each
 file's part of the diff is decoded on its own, strictly: a file whose bytes are
 not UTF-8 (a Latin-1 source file), whose name cannot be read, or that appears
 twice (a type change: one part deletes it, one adds it) is not filled. A file
@@ -23,6 +25,8 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 _OCTAL = re.compile(r"\\([0-7]{1,3})")
+_INDEX = re.compile(r"index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: |$)")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _ESCAPES = {"a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 
 
@@ -81,10 +85,16 @@ def patches_from_diff(diff: Union[bytes, str]) -> Dict[str, str]:
     rename or a mode change), a part that is not UTF-8, and a path that has
     two parts.
     """
+    return {path: part[0] for path, part in _parts(diff).items()}
+
+
+def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
+    """``{path: (patch, old blob, new blob)}`` (patches_from_diff); a blob is ``""`` when the
+    part has no ``index`` line."""
     data = diff.encode("utf-8") if isinstance(diff, str) else bytes(diff)
     lines = data.split(b"\n")
     starts = [index for index, line in enumerate(lines) if line.startswith(b"diff --git ")]
-    patches: Dict[str, str] = {}
+    parts: Dict[str, Tuple[str, str, str]] = {}
     seen_twice = set()
     for position, start in enumerate(starts):
         end = starts[position + 1] if position + 1 < len(starts) else len(lines)
@@ -94,28 +104,45 @@ def patches_from_diff(diff: Union[bytes, str]) -> Dict[str, str]:
             continue
         old_path: Optional[str] = None
         new_path: Optional[str] = None
+        old_blob = new_blob = ""
         hunk_at: Optional[int] = None
         for index, line in enumerate(part[1:], 1):
             if line.startswith("@@"):
                 hunk_at = index
                 break
-            if line.startswith("--- "):
+            blobs = _INDEX.match(line)
+            if blobs:
+                old_blob, new_blob = blobs.group(1), blobs.group(2)
+            elif line.startswith("--- "):
                 old_path = _git_path(line[4:], "a/")
             elif line.startswith("+++ "):
                 new_path = _git_path(line[4:], "b/")
         path = new_path or old_path
         if hunk_at is None or not path:
             continue
-        if path in patches or path in seen_twice:
+        if path in parts or path in seen_twice:
             seen_twice.add(path)
-            patches.pop(path, None)
+            parts.pop(path, None)
             continue
         body = part[hunk_at:]
         # The text ends in "\n": its last split piece is empty, not a context line.
         while body and body[-1] == "":
             body.pop()
-        patches[path] = "\n".join(body)
-    return patches
+        parts[path] = ("\n".join(body), old_blob, new_blob)
+    return parts
+
+
+def _same_blob(file_info: Dict[str, Any], old_blob: str, new_blob: str) -> bool:
+    """Whether the diff part is of the file the list names: its blob, when the list gives one.
+
+    GitHub's ``sha`` is the file's blob after the change; a removed file has no
+    blob after it, so either side may match there.
+    """
+    listed = str(file_info.get("sha") or "")
+    if not _FULL_SHA.fullmatch(listed):
+        return True  # nothing to compare: the line count still has to match
+    candidates = [new_blob] + ([old_blob] if file_info.get("status") == "removed" else [])
+    return any(blob and listed.startswith(blob) for blob in candidates)
 
 
 def _changed(file_info: Dict[str, Any]) -> int:
@@ -137,21 +164,21 @@ def fill_missing_patches(
 
     ``fetch_diff`` is called once, and only when a file needs a patch. A patch is
     used only when its added and deleted lines equal GitHub's count for the
-    file. Returns the files (a filled file is a copy; the others are the same
+    file and its blob is the one the list names (_same_blob). Returns the files (a filled file is a copy; the others are the same
     objects, in the same order) and the paths that were filled. An exception
     from ``fetch_diff`` propagates: the caller decides whether a review goes on
     without those files.
     """
     if not any(needs_patch(item) for item in files):
         return files, []
-    patches = patches_from_diff(fetch_diff())
+    parts = _parts(fetch_diff())
     out: List[Dict[str, Any]] = []
     filled: List[str] = []
     for item in files:
         path = str(item.get("filename") or "")
-        patch = patches.get(path) if needs_patch(item) else None
-        if patch and _patch_lines(patch) == _changed(item):
-            item = dict(item, patch=patch)
+        part = parts.get(path) if needs_patch(item) else None
+        if part and part[0] and _patch_lines(part[0]) == _changed(item) and _same_blob(item, part[1], part[2]):
+            item = dict(item, patch=part[0])
             filled.append(path)
         out.append(item)
     return out, filled

@@ -160,6 +160,16 @@ class FillMissingPatchesTest(unittest.TestCase):
         self.assertEqual(filled, ["scripts/big.js", "gone.sql", "new/name.py"])
         self.assertEqual(out[1]["patch"], "@@ -1,1 +0,0 @@\n-DROP TABLE x;")
 
+    def test_a_patch_of_another_blob_is_not_used(self) -> None:
+        # Same path, same line count, another revision: the index line names another blob.
+        other = _file("scripts/big.js", additions=3, status="added", sha="9" * 40)
+        self.assertEqual(pr_diff.fill_missing_patches([other], lambda: DIFF)[1], [])
+        same = _file("scripts/big.js", additions=3, status="added", sha="3333333" + "a" * 33)
+        self.assertEqual(pr_diff.fill_missing_patches([same], lambda: DIFF)[1], ["scripts/big.js"])
+        # A removed file has no blob after the change: its old one matches.
+        gone = _file("gone.sql", additions=0, deletions=1, status="removed", sha="4444444" + "b" * 33)
+        self.assertEqual(pr_diff.fill_missing_patches([gone], lambda: DIFF)[1], ["gone.sql"])
+
     def test_a_patch_whose_lines_differ_from_github_s_count_is_not_used(self) -> None:
         # Another revision's patch, or one cut short: the file stays unread instead.
         for additions in (2, 900):
