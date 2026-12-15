@@ -616,6 +616,8 @@ def settle(
     stored_readable: bool = True,
     runner: Callable[..., Any] = subprocess.run,
     reviewed_base: str = "",
+    scope_base: str = "",
+    scope_holds: Optional[Callable[[str], bool]] = None,
 ) -> str:
     """Approve a passing reviewed head, or take back the approver's approval of a failing one.
 
@@ -630,13 +632,16 @@ def settle(
     (set when the review read a file from the diff of its base and head, not
     from GitHub's list) is the base commit that diff was of: the pull request
     must still have it, since GitHub's list alone does not show that change.
+    ``scope_base`` is the base commit the review read its scope at (the
+    repository's own file); when the pull request's base moved since,
+    ``scope_holds(new base)`` must say that scope still applies there.
     """
     prefix = f"{repo} pr #{number}"
     try:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
-            runner, prefix, reviewed_base,
+            runner, prefix, reviewed_base, scope_base, scope_holds,
         )
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -668,6 +673,8 @@ def _settle(
     runner: Callable[..., Any],
     prefix: str,
     reviewed_base: str = "",
+    scope_base: str = "",
+    scope_holds: Optional[Callable[[str], bool]] = None,
 ) -> str:
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
@@ -726,10 +733,20 @@ def _settle(
     if diff_identity(current_files()) != reviewed_diff:
         return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                "Not approved: the pull request's diff changed since this review (its base moved).")
-    if reviewed_base and str((current.get("base") or {}).get("sha") or "") != reviewed_base:
+    current_base = str((current.get("base") or {}).get("sha") or "")
+    if reviewed_base and current_base != reviewed_base:
         return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                "Not approved: the pull request's base moved since this review read a file "
                                "from the diff of the old base.")
+    if scope_base and scope_holds is not None and current_base and current_base != scope_base:
+        try:
+            holds = scope_holds(current_base)
+        except Exception:  # noqa: BLE001 - unknown is not the same scope
+            holds = False
+        if not holds:
+            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
+                                   "Not approved: the pull request's base moved since this review, and the "
+                                   "repository's review scope there is not the one this review used.")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).

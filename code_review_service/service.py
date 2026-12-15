@@ -2124,6 +2124,13 @@ class GitHubClient:
                     body_bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
                     if max_bytes is not None and len(body_bytes) > max_bytes:
                         raise ServiceError(f"GitHub API {method} {url}: the body is larger than {max_bytes:,} bytes")
+                    expected = str(response.headers.get("Content-Length") or "").strip()
+                    if max_bytes is not None and expected.isdigit() and len(body_bytes) < int(expected):
+                        # read(n) returns what came when the connection closes early: a passing failure.
+                        cut = ServiceError(f"GitHub API {method} {url}: the body was cut short "
+                                           f"({len(body_bytes)} of {expected} bytes)")
+                        cut.transport_error = True  # type: ignore[attr-defined]
+                        raise cut
                     if accept:
                         # A diff carries file bytes as they are (a Latin-1 file): the
                         # caller decodes what it uses, each part on its own.
@@ -7951,6 +7958,10 @@ def review_pr(
                 # the same head gives another one.
                 reviewed_diff=approver.diff_identity(listed_files),
                 reviewed_base=filled_base,
+                # The scope came from the repository's file at the review's base: a moved base
+                # approves only where that file still says the same.
+                scope_base=str((pr.get("base") or {}).get("sha") or ""),
+                scope_holds=lambda base: read_repository_config(client, base)[0] == repo_config,
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),

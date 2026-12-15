@@ -241,6 +241,33 @@ class SettleTest(unittest.TestCase):
             log=self.logs.append, stored_readable=stored_readable, runner=fake, reviewed_base=reviewed_base,
         )
 
+    def test_a_moved_base_approves_only_where_the_repository_scope_is_the_same(self) -> None:
+        self.key()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        asked = []
+
+        def holds(base):
+            asked.append(base)
+            return False
+
+        note = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
+            stored=None, current_pr=lambda: moved, current_files=lambda: self.listed,
+            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
+            log=self.logs.append, runner=FakeGh(), scope_base="d" * 40, scope_holds=holds,
+        )
+        self.assertEqual(asked, ["e" * 40])
+        self.assertIn("review scope there is not the one this review used", note)
+        same = approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
+            stored=None, current_pr=lambda: moved, current_files=lambda: self.listed,
+            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
+            log=self.logs.append, runner=FakeGh(), scope_base="d" * 40, scope_holds=lambda base: True,
+        )
+        self.assertIn("Approved by approver-bot", same)
+
     def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
         self.key()
         fake = FakeGh()

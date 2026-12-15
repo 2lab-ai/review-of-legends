@@ -356,13 +356,15 @@ a JSON object at `.github/rol.config`:
 - A key starting with `_` is a comment. Any other key, bad JSON, JSON nested too deeply or a file over
   64 KB (the service stops reading there) makes the service ignore the whole file; the review says
   why on its `Repository config:` line, the reason shown as code. So does a refusal such as 403. A
-  passing failure (a 5xx, a rate limit, a network error or a body cut short) fails the attempt
+  passing failure (a 5xx, a rate limit, a network error, or a body shorter than its Content-Length) fails the attempt
   instead, and the poll loop retries it, so no review is posted with another scope than the
   repository asked for.
 - The service reads the file **at the pull request's base commit**, never at its head (GitHub's
   contents API, as the App). A pull request that changes the file is reviewed with the version it
   started from; the change applies to pull requests opened after it merges. Neither key can bring
-  back a secret path or a file the config leaves out.
+  back a secret path or a file the config leaves out. When the base moved between the review and
+  its auto-approval, the service reads the file at the new base and approves only if it says the
+  same.
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 

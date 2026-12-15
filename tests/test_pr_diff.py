@@ -321,6 +321,9 @@ class ReviewPrFillTest(unittest.TestCase):
         self.assertNotIn("patch", next(item for item in identities[0] if item["filename"] == "scripts/big.js"))
         # A file came from the diff of base...head: the approval must also hold that base.
         self.assertEqual(settled[0]["reviewed_base"], "b" * 40)
+        # The scope was read at that base too: a moved base re-checks it before approving.
+        self.assertEqual(settled[0]["scope_base"], "b" * 40)
+        self.assertTrue(settled[0]["scope_holds"]("b" * 40), "no file at either base: the same scope")
         self.assertIn("+const a = 1", seen[0])
         self.assertIn("Files read in full: 2/2\n", client.reviews[0])
 

@@ -323,6 +323,14 @@ class RepositoryFileTest(unittest.TestCase):
             with self.assertRaisesRegex(svc.ServiceError, "No commit found"):
                 self._client().repository_file(".github/rol.config", "abc")
 
+    def test_a_body_cut_short_is_a_passing_failure(self) -> None:
+        response = _Response(b'{"exclude')
+        response.headers = {"Content-Length": "40"}
+        with mock.patch.object(svc.urllib.request, "urlopen", lambda request, timeout=None: response):
+            with self.assertRaisesRegex(svc.ServiceError, "cut short") as caught:
+                self._client().repository_file(".github/rol.config", "abc")
+        self.assertTrue(caught.exception.transport_error)
+
     def test_stops_reading_past_the_size_limit(self) -> None:
         reads = []
 
