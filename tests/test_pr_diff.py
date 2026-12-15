@@ -156,7 +156,9 @@ class _Response(io.BytesIO):
 
 class ClientListFilesTest(unittest.TestCase):
     def _client(self):
-        client = svc.GitHubClient("acme-corp/app")
+        # No gh login on CI: the constructor must not ask gh for a token.
+        with mock.patch.object(svc.GitHubClient, "_load_token", return_value="token"):
+            client = svc.GitHubClient("acme-corp/app")
         client._auth_token = lambda: "token"  # type: ignore[assignment]
         return client
 
