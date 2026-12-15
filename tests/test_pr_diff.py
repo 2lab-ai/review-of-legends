@@ -266,6 +266,9 @@ class ReviewPrFillTest(unittest.TestCase):
             def get_pr(self, number):
                 return {"base": {"sha": "b" * 40}, "head": {"sha": "c" * 40}}
 
+            def repository_file(self, path, ref):
+                return None  # no .github/rol.config
+
             def create_review(self, number, commit_id, body, comments, event="COMMENT"):
                 self.reviews.append(body)
                 return {"id": 1}
