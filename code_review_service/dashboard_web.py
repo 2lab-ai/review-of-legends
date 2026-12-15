@@ -2015,8 +2015,12 @@ def create_app(
         return payload
 
     async def get_review_limits(request: Request) -> Response:
-        await require_session(request)
-        return _json(await _limits_payload(store))
+        session = await require_session(request)
+        payload = await _limits_payload(store)
+        if session.get("role") != dashboard_auth.ADMIN_ROLE:
+            # Who changed it is the admins' business; a viewer sees the value and its source.
+            payload["updated_by"] = None
+        return _json(payload)
 
     async def put_review_limits(request: Request) -> Response:
         session = await require_admin(request)

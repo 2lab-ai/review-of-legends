@@ -106,8 +106,8 @@ def stacked_pr_advice(
     causes = []
     if "budget" in found:
         causes.append(
-            f"its diff is {diff_chars:,} characters and this review reads up to {max_diff_chars:,} "
-            f"(`max_diff_chars`, {describe_source(source)})"
+            f"the diff of the files it reviews is {diff_chars:,} characters and this review reads up to "
+            f"{max_diff_chars:,} (`max_diff_chars`, {describe_source(source)})"
         )
     if found & {"no-patch", "cut-patch"}:
         causes.append("GitHub does not send the whole diff of a file this large")

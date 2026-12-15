@@ -367,8 +367,9 @@ review partial.
 **Too large: stacked pull requests.** A partial review also tells the author to split the change
 into stacked pull requests (the first part against the base branch, each next part against the
 branch of the part before, merged in order), with the numbers that decided it. Past the diff budget
-it names the diff's size and the limit and where that limit is set, e.g. *its diff is 274,012
-characters and this review reads up to 180,000 (`max_diff_chars`, config/reviewer.json)*, and asks
+it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
+diff of the files it reviews is 274,012 characters and this review reads up to 180,000
+(`max_diff_chars`, config/reviewer.json)*, and asks
 for parts under that limit. For a file GitHub sends no whole patch for, it asks to spread that
 file's change over several parts, so GitHub sends the file's whole diff in each.
 
@@ -1560,7 +1561,7 @@ set-aside text and both buttons show at once and the next keystroke cannot land 
 #### Review limits on the dashboard
 
 The Settings page's **Review limits** section shows how many characters of diff the agents read
-(`max_diff_chars`) and where the value comes from: set on the dashboard (by whom, when), from
+(`max_diff_chars`) and where the value comes from: set on the dashboard (when; by whom, for admins), from
 `config/reviewer.json`, or the built-in default of 180,000. Every signed-in account reads it. An
 admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use config** hands it back
 to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a

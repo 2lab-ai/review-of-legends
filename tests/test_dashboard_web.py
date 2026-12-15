@@ -3488,10 +3488,20 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(self.store.calls_named("set_setting"), [])
         self.assertEqual(self.store.calls_named("delete_setting"), [])
 
+    def test_a_signed_out_client_reads_nothing(self) -> None:
+        self.assertEqual(self.make_client().get("/api/settings/review-limits").status_code, 401)
+
     def test_a_viewer_reads_but_cannot_change_it(self) -> None:
+        admin = self.make_client()
+        admin.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                  headers=self.auth_headers(self.login(admin)))
         client = self.make_client()
         identity = self.viewer_login(client)
-        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200)
+        seen = client.get("/api/settings/review-limits")
+        self.assertEqual(seen.status_code, 200)
+        self.assertEqual((seen.json()["max_diff_chars"], seen.json()["source"]), (400000, "dashboard"))
+        self.assertIsNone(seen.json()["updated_by"], "who changed it is not shown to a viewer")
+        self.store.calls.clear()
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                          headers=self.auth_headers(identity))
         self.assertEqual(put.status_code, 403, put.text)

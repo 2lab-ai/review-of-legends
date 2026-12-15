@@ -68,7 +68,7 @@ class AdviceTest(unittest.TestCase):
 
     def test_the_budget_names_both_numbers_and_where_the_limit_is_set(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["budget"], 274012, 180000, "dashboard"))
-        self.assertIn("its diff is 274,012 characters and this review reads up to 180,000", text)
+        self.assertIn("the diff of the files it reviews is 274,012 characters and this review reads up to 180,000", text)
         self.assertIn("set on the dashboard", text)
         self.assertIn("**stacked pull requests**", text)
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
@@ -82,9 +82,9 @@ class AdviceTest(unittest.TestCase):
 
     def test_both_limits_name_both_causes_and_both_asks(self) -> None:
         lines = limits.stacked_pr_advice(["cut-patch", "budget"], 274012, 180000, "config")
-        self.assertEqual(lines[0], "**Too large to review in full:** its diff is 274,012 characters and this review "
-                                   "reads up to 180,000 (`max_diff_chars`, config/reviewer.json); GitHub does not "
-                                   "send the whole diff of a file this large.")
+        self.assertEqual(lines[0], "**Too large to review in full:** the diff of the files it reviews is 274,012 "
+                                   "characters and this review reads up to 180,000 (`max_diff_chars`, "
+                                   "config/reviewer.json); GitHub does not send the whole diff of a file this large.")
         self.assertIn("Keep each part under 180,000 characters of diff. Spread a large file's change", lines[1])
 
 
@@ -162,7 +162,7 @@ class ReviewPrLimitTest(unittest.TestCase):
         body = client.reviews[0][0]
         self.assertIn("**Partial review:**", body)
         needed = svc.diff_chars_needed(files)
-        self.assertIn(f"its diff is {needed:,} characters and this review reads up to 400 "
+        self.assertIn(f"the diff of the files it reviews is {needed:,} characters and this review reads up to 400 "
                       "(`max_diff_chars`, config/reviewer.json)", body)
         self.assertIn("**stacked pull requests**", body)
 
@@ -173,6 +173,12 @@ class ReviewPrLimitTest(unittest.TestCase):
         body = client.reviews[0][0]
         self.assertIn("Files read in full: 2/2\n", body)
         self.assertNotIn("stacked pull requests", body)
+
+    def test_a_lower_dashboard_value_cuts_what_the_config_would_read(self) -> None:
+        files = [_file("app.py"), _file("big.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")]
+        client, seen = self.run_review(files, max_diff_chars=180000, stored={"max_diff_chars": 10000})
+        self.assertNotIn("x" * 20000, seen[0])
+        self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
 
     def test_a_review_that_read_everything_says_nothing_about_stacking(self) -> None:
         client, _ = self.run_review([_file("app.py"), _file("README.md")], max_diff_chars=180000)

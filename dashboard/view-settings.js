@@ -355,7 +355,10 @@ export function renderRepositorySettings({
 /** Patch the save button and the inline errors while typing, without rebuilding the input. */
 export function syncLimitForm(form, { busy = false, unchanged = false } = {}) {
   const button = document.getElementById('limits-save');
-  if (button) button.disabled = busy || !form.ok || unchanged;
+  if (button) {
+    button.disabled = busy || !form.ok || unchanged;
+    if (!busy) button.textContent = unchanged ? 'Saved' : 'Save limit';
+  }
   const errors = document.getElementById('limits-errors');
   if (errors) {
     replace(errors, form.errors.map((message) => el('li', { text: message })));

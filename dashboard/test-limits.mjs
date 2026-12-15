@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 
 import { createDomShim, findById } from './dom-shim.js';
 import { describeLimitSource, nextLimitDraft, parseLimitDraft, projectLimits, resetLimitNotice, savedLimitNotice } from './limits.js';
-import { limitDraftUnchanged, renderLimitSettings } from './view-settings.js';
+import { limitDraftUnchanged, renderLimitSettings, syncLimitForm } from './view-settings.js';
 
 const CONFIG = {
   max_diff_chars: 180000, source: 'config', config_max_diff_chars: 180000,
@@ -133,6 +133,19 @@ describe('review limits section', () => {
     const form = section.childNodes.find((node) => node.tagName === 'FORM');
     form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault() {} }));
     assert.equal(saves.length, 1);
+  }));
+
+  it('relabels the button while typing: Saved only for the saved value', () => withShim(() => {
+    const section = render(DASHBOARD, { draft: '400000' });
+    const button = findById(section, 'limits-save');
+    assert.equal(button.textContent, 'Saved');
+    const limits = projectLimits(DASHBOARD);
+    syncLimitForm(parseLimitDraft('500000', limits), { unchanged: false });
+    assert.equal(button.textContent, 'Save limit');
+    assert.equal(button.disabled, false);
+    syncLimitForm(parseLimitDraft('400000', limits), { unchanged: true });
+    assert.equal(button.textContent, 'Saved');
+    assert.equal(button.disabled, true);
   }));
 
   it('disables save for a bad draft and for the value already saved', () => withShim(() => {
