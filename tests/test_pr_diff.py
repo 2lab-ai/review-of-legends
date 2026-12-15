@@ -117,6 +117,22 @@ class PatchesFromDiffTest(unittest.TestCase):
         ])
         self.assertEqual(pr_diff.patches_from_diff(diff), {})
 
+    def test_a_path_with_a_hunkless_second_part_is_not_filled(self) -> None:
+        # A symlink replaced by a binary file: one part with a hunk, one without.
+        diff = "\n".join([
+            "diff --git a/link b/link", "deleted file mode 120000", "--- a/link", "+++ /dev/null",
+            "@@ -1 +0,0 @@", "-target", "\\ No newline at end of file",
+            "diff --git a/link b/link", "new file mode 100644", "Binary files /dev/null and b/link differ", "",
+        ])
+        self.assertEqual(pr_diff.patches_from_diff(diff), {})
+
+    def test_a_rename_to_a_name_that_is_not_utf8_is_never_a_key(self) -> None:
+        diff = "\n".join(['diff --git a/ok.txt "b/caf\\351.txt"', "--- a/ok.txt", '+++ "b/caf\\351.txt"',
+                          "@@ -1 +1 @@", "-a", "+b", ""])
+        # The new name is unreadable: the part is not keyed by the old one either.
+        self.assertNotIn("caf\ufffd.txt", pr_diff.patches_from_diff(diff))
+        self.assertNotIn("ok.txt", pr_diff.patches_from_diff(diff))
+
     def test_an_empty_or_hunkless_diff_gives_nothing(self) -> None:
         self.assertEqual(pr_diff.patches_from_diff(""), {})
         self.assertEqual(pr_diff.patches_from_diff("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"), {})
@@ -169,6 +185,16 @@ class FillMissingPatchesTest(unittest.TestCase):
         # A removed file has no blob after the change: its old one matches.
         gone = _file("gone.sql", additions=0, deletions=1, status="removed", sha="4444444" + "b" * 33)
         self.assertEqual(pr_diff.fill_missing_patches([gone], lambda: DIFF)[1], ["gone.sql"])
+
+    def test_the_same_total_split_otherwise_is_not_used(self) -> None:
+        # app.py's patch adds 1 and deletes 1; GitHub says 2 added, 0 deleted.
+        other = _file("app.py", additions=2, deletions=0)
+        self.assertEqual(pr_diff.fill_missing_patches([other], lambda: DIFF)[1], [])
+
+    def test_a_hunk_cut_short_is_not_used(self) -> None:
+        # The header promises 2 old and 2 new lines; the trailing context line is missing.
+        cut = "diff --git a/c.py b/c.py\n--- a/c.py\n+++ b/c.py\n@@ -1,2 +1,2 @@\n-a\n+b\n"
+        self.assertEqual(pr_diff.fill_missing_patches([_file("c.py", additions=1, deletions=1)], lambda: cut)[1], [])
 
     def test_a_patch_whose_lines_differ_from_github_s_count_is_not_used(self) -> None:
         # Another revision's patch, or one cut short: the file stays unread instead.

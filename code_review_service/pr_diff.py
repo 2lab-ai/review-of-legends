@@ -63,16 +63,43 @@ def _git_path(raw: str, prefix: str) -> Optional[str]:
     return raw[len(prefix):]
 
 
-def _patch_lines(patch: str) -> int:
-    """The added and deleted lines a patch carries (inside hunks)."""
-    count = 0
-    in_hunk = False
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _is_dev_null(raw: str) -> bool:
+    return raw.rstrip("\r").split("\t", 1)[0] == "/dev/null"
+
+
+def _complete_counts(patch: str) -> Optional[Tuple[int, int]]:
+    """``(added, deleted)`` lines of a patch whose every hunk carries the lines its header
+    counts, or None for a patch with a hunk cut short (or none)."""
+    added = deleted = 0
+    old_left = new_left = None
     for raw in patch.split("\n"):
-        if raw.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and raw[:1] in ("+", "-"):
-            count += 1
-    return count
+        hunk = _HUNK.match(raw)
+        if hunk:
+            if old_left or new_left:
+                return None
+            old_left = int(hunk.group(1) if hunk.group(1) is not None else 1)
+            new_left = int(hunk.group(2) if hunk.group(2) is not None else 1)
+            continue
+        if old_left is None or raw.startswith("\\"):
+            continue
+        kind = raw[:1]
+        if kind == "+":
+            added += 1
+            new_left -= 1
+        elif kind == "-":
+            deleted += 1
+            old_left -= 1
+        else:
+            old_left -= 1
+            new_left -= 1
+        if old_left < 0 or new_left < 0:
+            return None
+    if old_left is None or old_left or new_left:
+        return None
+    return added, deleted
 
 
 def patches_from_diff(diff: Union[bytes, str]) -> Dict[str, str]:
@@ -85,7 +112,7 @@ def patches_from_diff(diff: Union[bytes, str]) -> Dict[str, str]:
     rename or a mode change), a part that is not UTF-8, and a path that has
     two parts.
     """
-    return {path: part[0] for path, part in _parts(diff).items()}
+    return {path: part[0] for path, part in _parts(diff).items() if part[0]}
 
 
 def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
@@ -105,6 +132,7 @@ def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
         old_path: Optional[str] = None
         new_path: Optional[str] = None
         old_blob = new_blob = ""
+        unreadable = False
         hunk_at: Optional[int] = None
         for index, line in enumerate(part[1:], 1):
             if line.startswith("@@"):
@@ -115,14 +143,26 @@ def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
                 old_blob, new_blob = blobs.group(1), blobs.group(2)
             elif line.startswith("--- "):
                 old_path = _git_path(line[4:], "a/")
+                unreadable = unreadable or (old_path is None and not _is_dev_null(line[4:]))
             elif line.startswith("+++ "):
                 new_path = _git_path(line[4:], "b/")
+                unreadable = unreadable or (new_path is None and not _is_dev_null(line[4:]))
+        if unreadable:
+            continue  # a name that is not UTF-8: never keyed, not even by the other name
         path = new_path or old_path
-        if hunk_at is None or not path:
-            continue
-        if path in parts or path in seen_twice:
+        if not path:
+            # A part without ---/+++ lines (binary, a mode change) still names its path.
+            header = re.match(r"diff --git a/(.*) b/(.*)$", part[0])
+            path = header.group(2) if header else None
+        if path and (path in parts or path in seen_twice):
+            # Two parts under one path (a type change): neither is the file's patch.
             seen_twice.add(path)
             parts.pop(path, None)
+            continue
+        if hunk_at is None or not path:
+            if path:
+                seen_twice.discard(path)
+                parts[path] = ("", old_blob, new_blob)  # marks the path as seen; never filled
             continue
         body = part[hunk_at:]
         # The text ends in "\n": its last split piece is empty, not a context line.
@@ -146,10 +186,16 @@ def _same_blob(file_info: Dict[str, Any], old_blob: str, new_blob: str) -> bool:
 
 
 def _changed(file_info: Dict[str, Any]) -> int:
+    counts = _counts(file_info)
+    return counts[0] + counts[1] if counts else 0
+
+
+def _counts(file_info: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    """GitHub's ``(additions, deletions)`` for the file, or None when it does not say."""
     try:
-        return int(file_info.get("additions") or 0) + int(file_info.get("deletions") or 0)
+        return int(file_info.get("additions") or 0), int(file_info.get("deletions") or 0)
     except (TypeError, ValueError):
-        return 0
+        return None
 
 
 def needs_patch(file_info: Dict[str, Any]) -> bool:
@@ -163,8 +209,9 @@ def fill_missing_patches(
     """``files`` with the patches GitHub left out filled from the diff ``fetch_diff`` returns.
 
     ``fetch_diff`` is called once, and only when a file needs a patch. A patch is
-    used only when its added and deleted lines equal GitHub's count for the
-    file and its blob is the one the list names (_same_blob). Returns the files (a filled file is a copy; the others are the same
+    used only when every hunk carries the lines its header counts, its added and
+    its deleted lines each equal GitHub's count for the file, and its blob is the
+    one the list names (_same_blob). Returns the files (a filled file is a copy; the others are the same
     objects, in the same order) and the paths that were filled. An exception
     from ``fetch_diff`` propagates: the caller decides whether a review goes on
     without those files.
@@ -177,7 +224,7 @@ def fill_missing_patches(
     for item in files:
         path = str(item.get("filename") or "")
         part = parts.get(path) if needs_patch(item) else None
-        if part and part[0] and _patch_lines(part[0]) == _changed(item) and _same_blob(item, part[1], part[2]):
+        if part and part[0] and _complete_counts(part[0]) == _counts(item) and _same_blob(item, part[1], part[2]):
             item = dict(item, patch=part[0])
             filled.append(path)
         out.append(item)

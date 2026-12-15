@@ -2115,6 +2115,8 @@ class GitHubClient:
 
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
+                    self._note_rate_limit(response.headers)
+                    self._note_server_time(response.headers)
                     body_bytes = response.read()
                     if accept:
                         # A diff carries file bytes as they are (a Latin-1 file): the
@@ -2122,8 +2124,6 @@ class GitHubClient:
                         return body_bytes
                     raw = body_bytes.decode("utf-8")
                     link_header = response.headers.get("Link", "")
-                    self._note_rate_limit(response.headers)
-                    self._note_server_time(response.headers)
                     etag = response.headers.get("ETag", "") if conditional else ""
                 if conditional and self._etag_cache is not None:
                     if etag:
