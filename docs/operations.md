@@ -339,7 +339,8 @@ the Codex rollback runner — can still read them; it is outside this guarantee.
 
 - a scope reason above: a secret path, a category, or `review_scope.exclude`;
 - `past the diff budget (max_diff_chars)` — the patch did not fit in `max_diff_chars` (default
-  180,000 characters, filled in GitHub's file order);
+  180,000 characters, filled in GitHub's file order). The dashboard's Settings page shows the value in
+  effect and lets an admin replace it (see *Review limits on the dashboard*);
 - `GitHub sent no patch (the diff is too large)` — lines changed, but neither GitHub's file list nor the
   diff of the reviewed commits carries a usable patch. GitHub's file list leaves out the patch of a
   large file even in a small pull request (a 104 KB, 1,476-line added file, for one); the daemon then
@@ -362,6 +363,14 @@ patch, kept the agents from a file in the scope, the review is
 files in the review scope, not the files left out by it). The status stays
 `success`: it records that a review was posted. Files left out by the scope alone do not make a
 review partial.
+
+**Too large: stacked pull requests.** A partial review also tells the author to split the change
+into stacked pull requests (the first part against the base branch, each next part against the
+branch of the part before, merged in order), with the numbers that decided it. Past the diff budget
+it names the diff's size and the limit and where that limit is set, e.g. *its diff is 274,012
+characters and this review reads up to 180,000 (`max_diff_chars`, config/reviewer.json)*, and asks
+for parts under that limit. For a file GitHub sends no whole patch for, it asks to spread that
+file's change over several parts, so GitHub sends the file's whole diff in each.
 
 A name that looks generated or like documentation is not proof: the patterns also leave out code
 named `*.min.js` or `*.md`. Such a file is still named on the review, so the people reading it see
@@ -1547,6 +1556,22 @@ read finds that the default changed under an unsaved prompt edit, the editor sho
 and the unsaved text is kept below it, read-only, with **Put back in editor** (the text then
 applies to the new default) and **Drop**. If that editor had focus, the read releases it, so the
 set-aside text and both buttons show at once and the next keystroke cannot land in the new default.
+
+#### Review limits on the dashboard
+
+The Settings page's **Review limits** section shows how many characters of diff the agents read
+(`max_diff_chars`) and where the value comes from: set on the dashboard (by whom, when), from
+`config/reviewer.json`, or the built-in default of 180,000. Every signed-in account reads it. An
+admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use config** hands it back
+to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a
+running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
+`DELETE /api/settings/review-limits` (store key `review_limits`). A stored value out of range is
+ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number;
+anything else fails at startup.
+
+The limit counts characters, not lines. In one measured pull request the diff ran about 73
+characters per line, so 5,000 lines took about 365,000 characters: a deployment that wants pull
+requests of that size read in full sets about 400,000.
 
 #### Repositories added on the dashboard
 

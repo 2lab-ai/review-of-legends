@@ -3,6 +3,9 @@
  * `@review-of-legends` comments (read-only for everyone). Reviewer agents
  * have their own page (view-agents.js).
  *
+ * The review limits section shows how many characters of diff the agents read
+ * and where that value comes from; the admin can replace it (limits.js).
+ *
  * The form edits a draft; nothing changes on the server until Save. What is in
  * effect right now is always printed above the form, with its source, so an
  * operator can tell a saved dashboard policy from the config default at a glance.
@@ -39,6 +42,7 @@ import {
 } from './authors.js';
 import { cell, el, field, headerCell, replace, statusChip } from './dom.js';
 import { formatTimestamp, relativeTime } from './format.js';
+import { LIMITS_NOTE, describeLimitSource, formatChars, parseLimitDraft } from './limits.js';
 import {
   CLAUDE_NOTE,
   MAX_FALLBACKS,
@@ -348,6 +352,112 @@ export function renderRepositorySettings({
   return el('section', { class: 'panel__section', 'aria-labelledby': 'repositories-heading' }, body);
 }
 
+/** Patch the save button and the inline errors while typing, without rebuilding the input. */
+export function syncLimitForm(form, { busy = false, unchanged = false } = {}) {
+  const button = document.getElementById('limits-save');
+  if (button) button.disabled = busy || !form.ok || unchanged;
+  const errors = document.getElementById('limits-errors');
+  if (errors) {
+    replace(errors, form.errors.map((message) => el('li', { text: message })));
+    errors.hidden = form.errors.length === 0;
+  }
+}
+
+/** Whether the draft names the value already saved on the dashboard. */
+export function limitDraftUnchanged(model) {
+  const parsed = model.limits ? parseLimitDraft(model.draft, model.limits) : null;
+  return !!(parsed && parsed.ok && model.limits.source === 'dashboard' && parsed.value === model.limits.maxDiffChars);
+}
+
+/** How many characters of diff the agents read: the value in effect, its
+ *  source, and (admin) a field to change it or hand it back to the config. */
+export function renderLimitSettings({
+  model,
+  readOnly = false,
+  now = Date.now(),
+  onDraft,
+  onSave,
+  onReset,
+  onReload,
+}) {
+  const limits = model.limits;
+  const body = [
+    el('h2', { class: 'section__heading', id: 'limits-heading', text: 'Review limits' }),
+    el('p', { class: 'prose prose--quiet', text: LIMITS_NOTE }),
+  ];
+  if (model.error) body.push(errorNotice(model.error, onReload));
+  if (model.notice) body.push(el('div', { class: 'notice', role: 'status' }, [el('span', { text: model.notice })]));
+  if (limits) {
+    if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));
+    body.push(el('div', { class: 'fields' }, [
+      field('Diff the agents read, at most', formatChars(limits.maxDiffChars), { mono: true }),
+      field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
+      limits.source === 'dashboard'
+        ? field('Config default', formatChars(limits.configMaxDiffChars), { mono: true })
+        : null,
+    ].filter(Boolean)));
+  }
+  if (model.loading) body.push(el('p', { class: 'loading', role: 'status', text: 'Loading the review limits...' }));
+  if (readOnly) {
+    if (limits) body.push(el('p', { class: 'prose prose--quiet', text: 'Read-only account: only an admin can change the review limits.' }));
+    return el('section', { class: 'panel__section', 'aria-labelledby': 'limits-heading' }, body);
+  }
+  if (limits) {
+    const saving = model.saving !== null;
+    const form = parseLimitDraft(model.draft, limits);
+    const unchanged = limitDraftUnchanged(model);
+    // Typing patches the button without a render (syncLimitForm): the submit
+    // handler judges the draft at submit time, in onSave, never this render's.
+    body.push(el('form', { class: 'repo-add', on: { submit: (event) => { event.preventDefault(); onSave(); } } }, [
+      el('label', { class: 'control__label', for: 'limits-input', text: 'Characters of diff the agents read (max_diff_chars)' }),
+      el('div', { class: 'repo-add__row' }, [
+        // readonly, not disabled, while saving: a disabled input drops focus.
+        el('input', {
+          class: 'control repo-add__input mono',
+          id: 'limits-input',
+          type: 'text',
+          inputmode: 'numeric',
+          value: model.draft,
+          autocomplete: 'off',
+          spellcheck: 'false',
+          readonly: saving,
+          'aria-describedby': 'limits-errors limits-range',
+          on: { input: (event) => onDraft(event.target.value) },
+        }),
+        el('button', {
+          class: 'button button--primary',
+          type: 'submit',
+          id: 'limits-save',
+          disabled: saving || !form.ok || unchanged,
+          'aria-busy': model.saving === 'save' ? 'true' : null,
+          text: model.saving === 'save' ? 'Saving...' : unchanged ? 'Saved' : 'Save limit',
+        }),
+        limits.source === 'dashboard'
+          ? el('button', {
+            class: 'button',
+            type: 'button',
+            id: 'limits-reset',
+            disabled: saving,
+            'aria-busy': model.saving === 'reset' ? 'true' : null,
+            text: 'Use config',
+            'aria-label': 'Use config/reviewer.json for max_diff_chars',
+            on: { click: onReset },
+          })
+          : null,
+      ]),
+      el('ul', { class: 'policy__errors', id: 'limits-errors', role: 'alert', hidden: form.errors.length === 0 },
+        form.errors.map((message) => el('li', { text: message }))),
+      el('p', {
+        class: 'prose prose--quiet',
+        id: 'limits-range',
+        text: `From ${limits.min.toLocaleString('en-US')} to ${limits.max.toLocaleString('en-US')}. `
+          + `The built-in default is ${limits.defaultMaxDiffChars.toLocaleString('en-US')}.`,
+      }),
+    ]));
+  }
+  return el('section', { class: 'panel__section', 'aria-labelledby': 'limits-heading' }, body);
+}
+
 function adminItem(row, index, { controls, saving, now, onRemove }) {
   const removing = saving === row.email;
   return el('li', { class: 'repo' }, [
@@ -558,6 +668,7 @@ export function renderSettings({
   onReset,
   onReload,
   readOnly = false,
+  limits = null,
   repositories = null,
   admins = null,
   authors = null,
@@ -586,6 +697,7 @@ export function renderSettings({
         el('p', { class: 'panel__intent', text: 'Which models review pull requests, at what effort, and in which fallback order.' }),
       ]),
       ...body,
+      limits ? renderLimitSettings({ ...limits, readOnly: true, now }) : null,
       repositories ? renderRepositorySettings({ ...repositories, readOnly: true, now }) : null,
       admins ? renderAdminSettings({ ...admins, now }) : null,
       authors ? renderAuthorSettings({ ...authors, now }) : null,
@@ -668,6 +780,7 @@ export function renderSettings({
       el('p', { class: 'panel__intent', text: 'Which models review pull requests, at what effort, and in which fallback order. The choice is stored by the service and applies to every repository it reviews.' }),
     ]),
     ...body,
+    limits ? renderLimitSettings({ ...limits, readOnly: false, now }) : null,
     repositories ? renderRepositorySettings({ ...repositories, readOnly: false, now }) : null,
     // Its own rule, not readOnly: an added admin edits the sections above, not this one.
     admins ? renderAdminSettings({ ...admins, now }) : null,

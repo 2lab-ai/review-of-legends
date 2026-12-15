@@ -148,6 +148,21 @@ export class ApiClient {
     return this.request('/api/settings/model-policy', { method: 'DELETE', csrf: true });
   }
 
+  /** How many characters of diff the agents read, and where the value comes from. */
+  reviewLimits() {
+    return this.get('/api/settings/review-limits');
+  }
+
+  /** Admin: `{ max_diff_chars }`, a whole number in the server's range. */
+  putReviewLimits(limits) {
+    return this.request('/api/settings/review-limits', { method: 'PUT', body: limits, csrf: true });
+  }
+
+  /** Admin: hand the value back to config/reviewer.json. */
+  deleteReviewLimits() {
+    return this.request('/api/settings/review-limits', { method: 'DELETE', csrf: true });
+  }
+
   agentSettings() {
     return this.get('/api/settings/agents');
   }

@@ -3420,6 +3420,86 @@ class ModelPolicySettingsTest(AppTestCase):
         self.assertEqual(client.delete("/api/settings/agents/arch", headers={"Origin": PUBLIC_URL}).status_code, 401)
 
 
+class ReviewLimitsSettingsTest(AppTestCase):
+    """max_diff_chars on the Settings page: every session reads it, the admin sets it (review_limits)."""
+
+    def viewer_login(self, client: TestClient) -> dict[str, Any]:
+        self.oauth.token = {"access_token": "at", "userinfo": dict(VIEWER_USERINFO)}
+        return self.login(client)
+
+    def test_get_reports_the_config_value_until_the_dashboard_sets_one(self) -> None:
+        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
+                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
+                                    encoding="utf-8")
+        client = self.make_client()
+        self.viewer_login(client)
+        payload = client.get("/api/settings/review-limits").json()
+        self.assertEqual(payload["max_diff_chars"], 250000, payload)
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["source"], "config")
+        self.assertEqual(payload["config_max_diff_chars"], 250000)
+        self.assertEqual((payload["min"], payload["max"], payload["default"]), (10000, 2000000, 180000))
+        self.assertIsNone(payload["updated_by"])
+
+    def test_without_a_config_value_the_default_is_in_effect(self) -> None:
+        client = self.make_client()
+        self.login(client)
+        payload = client.get("/api/settings/review-limits").json()
+        self.assertEqual((payload["max_diff_chars"], payload["source"]), (180000, "default"))
+
+    def test_put_stores_the_value_and_delete_hands_it_back_to_the_config(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        response = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                              headers=self.auth_headers(identity))
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual((payload["max_diff_chars"], payload["source"]), (400000, "dashboard"))
+        self.assertEqual(payload["updated_by"], ADMIN_EMAIL)
+        self.assertEqual(payload["config_max_diff_chars"], 180000)
+        call = self.store.calls_named("set_setting")[-1]
+        self.assertEqual(call[1][:2], ("review_limits", {"max_diff_chars": 400000}))
+        self.assertEqual(client.get("/api/settings/review-limits").json()["source"], "dashboard")
+        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (180000, "default"))
+
+    def test_put_rejects_a_bad_value_without_writing(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        for body in ({"max_diff_chars": 5}, {"max_diff_chars": "400000"}, {"max_diff_chars": True},
+                     {"max_diff_chars": 400000, "max_lines": 1}, {}):
+            with self.subTest(body=body):
+                response = client.put("/api/settings/review-limits", content=json.dumps(body),
+                                      headers=self.auth_headers(identity))
+                self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+
+    def test_put_and_delete_need_csrf_and_origin(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        headers = self.auth_headers(identity)
+        no_csrf = {k: v for k, v in headers.items() if k != "X-CSRF-Token"}
+        body = json.dumps({"max_diff_chars": 400000})
+        self.assertEqual(client.put("/api/settings/review-limits", content=body, headers=no_csrf).status_code, 403)
+        bad_origin = {**headers, "Origin": "https://evil.example"}
+        self.assertEqual(client.put("/api/settings/review-limits", content=body, headers=bad_origin).status_code, 403)
+        self.assertEqual(client.delete("/api/settings/review-limits", headers=no_csrf).status_code, 403)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
+
+    def test_a_viewer_reads_but_cannot_change_it(self) -> None:
+        client = self.make_client()
+        identity = self.viewer_login(client)
+        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200)
+        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                         headers=self.auth_headers(identity))
+        self.assertEqual(put.status_code, 403, put.text)
+        self.assertEqual(client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).status_code, 403)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
+
+
 # ---------------------------------------------------------------------------
 # Agent settings: prompt + required per reviewer agent
 # ---------------------------------------------------------------------------

@@ -32,6 +32,7 @@
   "poll_interval_seconds": 180,
   "max_parallel_agents": 6,
   "max_review_comments": 30,
+  "_max_diff_chars_comment": "Characters (not lines) of diff the agents read; past it the review is partial and tells the author to split the pull request into stacked ones. The dashboard Settings page (Review limits) shows the value in effect and an admin can replace it there. See docs/operations.md 'Review limits on the dashboard'.",
   "max_diff_chars": 180000,
   "agent_timeout_seconds": 2300,
   "clone_timeout_seconds": 900,
