@@ -266,6 +266,20 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
             self.assertEqual(client.reviews, [], "nothing posted: the poll loop retries the attempt")
 
 
+class SameRepositoryConfigTest(unittest.TestCase):
+    def test_the_same_keys_hold_and_an_unreadable_file_does_not(self) -> None:
+        used = {"exclude_comments": True}
+        self.assertTrue(svc.same_repository_config(_Client([], rol_config='{"exclude_comments": true}'), "e" * 40, used))
+        self.assertFalse(svc.same_repository_config(_Client([], rol_config='{"exclude_comments": false}'), "e" * 40, used))
+        self.assertFalse(svc.same_repository_config(_Client([], rol_config=None), "e" * 40, used), "removed there")
+        self.assertTrue(svc.same_repository_config(_Client([], rol_config=None), "e" * 40, None), "absent at both")
+        refused = svc.ServiceError("GitHub API GET failed: 403")
+        refused.status_code = 403  # type: ignore[attr-defined]
+        self.assertFalse(svc.same_repository_config(_Client([], fail=refused), "e" * 40, None),
+                         "unreadable is not the same as absent")
+        self.assertFalse(svc.same_repository_config(_Client([], rol_config="{"), "e" * 40, None), "unusable either")
+
+
 class PromptTest(unittest.TestCase):
     def test_the_prompt_says_comments_are_left_out_only_when_they_are(self) -> None:
         pr = {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "x"}}

@@ -3599,6 +3599,18 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
     return block, f"`{path}` at the base commit: {review_scope.describe_repo_config(block)}"
 
 
+def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None) -> bool:
+    """Whether ``.github/rol.config`` at ``base_sha`` gives the scope keys ``used`` (None: no file).
+
+    A file that cannot be read or is not used there is not the same: unknown is
+    not the same scope.
+    """
+    block, note = read_repository_config(client, base_sha)
+    if block is None and note:
+        return False
+    return block == used
+
+
 def fill_missing_patches(
     client: Any, files: list[dict[str, Any]], base_sha: str, head_sha: str, number: Any
 ) -> list[dict[str, Any]]:
@@ -7961,7 +7973,7 @@ def review_pr(
                 # The scope came from the repository's file at the review's base: a moved base
                 # approves only where that file still says the same.
                 scope_base=str((pr.get("base") or {}).get("sha") or ""),
-                scope_holds=lambda base: read_repository_config(client, base)[0] == repo_config,
+                scope_holds=lambda base: same_repository_config(client, base, repo_config),
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),
