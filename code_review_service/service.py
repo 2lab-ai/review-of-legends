@@ -36,6 +36,7 @@ from . import contributors
 from . import dashboard_execution
 from . import gate
 from . import mentions
+from . import pr_diff
 from . import review_scope
 from . import ui_diff
 
@@ -2067,7 +2068,10 @@ class GitHubClient:
         paginate: bool = False,
         conditional: bool = False,
         with_next: bool = False,
+        accept: str | None = None,
     ) -> Any:
+        # ``accept``: a media type other than JSON (the pull request's diff); the body
+        # is returned as text, one page, without the ETag cache.
         if endpoint.startswith("http"):
             url = endpoint
             parsed_url = urllib.parse.urlparse(url)
@@ -2085,7 +2089,7 @@ class GitHubClient:
                 token = self._auth_token()
                 payload = None if body is None else json.dumps(body).encode("utf-8")
                 headers = {
-                    "Accept": "application/vnd.github+json",
+                    "Accept": accept or "application/vnd.github+json",
                     "Authorization": f"Bearer {token}",
                     "X-GitHub-Api-Version": self.api_version,
                 }
@@ -2109,7 +2113,9 @@ class GitHubClient:
 
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
-                    raw = response.read().decode("utf-8")
+                    # JSON is always UTF-8; a diff carries file bytes as they are (a
+                    # Latin-1 file), and one bad byte must not fail the whole fetch.
+                    raw = response.read().decode("utf-8", errors="replace" if accept else "strict")
                     link_header = response.headers.get("Link", "")
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
@@ -2152,6 +2158,8 @@ class GitHubClient:
                 error.transport_error = True  # type: ignore[attr-defined]
                 raise error from exc
 
+            if accept:
+                return raw
             # Parsed per call, also from the cache, so no caller shares objects.
             parsed = json.loads(raw) if raw else None
             if not paginate:
@@ -2195,7 +2203,22 @@ class GitHubClient:
 
     def list_files(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
-        return self.request("GET", f"repos/{self.repo}/pulls/{number}/files?{query}", paginate=True)
+        files = self.request("GET", f"repos/{self.repo}/pulls/{number}/files?{query}", paginate=True)
+        # GitHub's file list sends no patch for a large file even in a small pull
+        # request; the pull request's whole diff still carries it (pr_diff).
+        try:
+            files, filled = pr_diff.fill_missing_patches(files, lambda: self.pull_diff(number))
+        except ServiceError as exc:
+            log(f"{self.repo} pr #{number}: the pull request diff for files GitHub sent without a patch "
+                f"failed; they stay unread: {_redacted_detail(str(exc))}")
+            return files
+        if filled:
+            log(f"{self.repo} pr #{number}: {len(filled)} file(s) GitHub sent without a patch read from the pull request diff")
+        return files
+
+    def pull_diff(self, number: int) -> str:
+        """The pull request's unified diff (base...head), as GitHub's ``.diff`` media type sends it."""
+        return str(self.request("GET", f"repos/{self.repo}/pulls/{number}", accept="application/vnd.github.v3.diff") or "")
 
     def create_review(
         self,
