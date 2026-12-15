@@ -3573,7 +3573,9 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         text = client.repository_file(path, base_sha)
     except Exception as exc:  # noqa: BLE001 - the file is optional; the review goes on without it
         status = getattr(exc, "status_code", None)
-        if getattr(exc, "transport_error", False) or (isinstance(status, int) and status >= 500):
+        throttled = status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+        cut = isinstance(exc, (OSError, http.client.HTTPException))  # a body cut short, a socket error
+        if getattr(exc, "transport_error", False) or throttled or cut or (isinstance(status, int) and status >= 500):
             # A passing failure: the attempt fails and is retried, instead of posting a
             # review with another scope than the repository asked for.
             raise
@@ -3729,7 +3731,8 @@ def render_prompt(
             "typos, or on comments that are missing or out of date. Anything a tool or compiler reads or runs "
             "from a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
             "//go:build, pragmas), doctests, magic comments, and a comment that changes what the code around it "
-            "is (a line splice, a Unicode escape, a commented-out or uncommented block)."
+            "is (a line splice, a Unicode escape, a commented-out or uncommented block). A security problem in a "
+            "comment is still reported: a credential, a secret or personal data written in one."
         )
     title = pr.get("title", "")
     body = pr.get("body") or ""

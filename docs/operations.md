@@ -356,8 +356,9 @@ a JSON object at `.github/rol.config`:
 - A key starting with `_` is a comment. Any other key, bad JSON, JSON nested too deeply or a file over
   64 KB (the service stops reading there) makes the service ignore the whole file; the review says
   why on its `Repository config:` line, the reason shown as code. So does a refusal such as 403. A
-  passing failure (a 5xx or a network error) fails the attempt instead, and the poll loop retries
-  it, so no review is posted with another scope than the repository asked for.
+  passing failure (a 5xx, a rate limit, a network error or a body cut short) fails the attempt
+  instead, and the poll loop retries it, so no review is posted with another scope than the
+  repository asked for.
 - The service reads the file **at the pull request's base commit**, never at its head (GitHub's
   contents API, as the App). A pull request that changes the file is reviewed with the version it
   started from; the change applies to pull requests opened after it merges. Neither key can bring
@@ -370,7 +371,8 @@ comments out: no finding on comment wording, typos, or comments that are missing
 diff is not changed — every line, comments included, still reaches the agents and counts toward
 `max_diff_chars` — because a comment can be code: directives (`eslint-disable`, `@ts-ignore`, `NOLINT`,
 `//go:build`, pragmas), doctests, magic comments, cgo preambles, template text, a Java Unicode escape
-or a C line splice that ends a comment. The prompt tells the agents to review those as code.
+or a C line splice that ends a comment. The prompt tells the agents to review those as code, and to
+still report a security problem written in a comment (a credential, a secret, personal data).
 
 **What the review says.** The header carries `Files read in full: <read>/<changed>`, and the section
 *Files this review did not read* lists each file with its reason (up to 50; the count covers all):

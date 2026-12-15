@@ -497,8 +497,11 @@ def parse_repo_config(text: str) -> dict[str, Any]:
     reported instead of silently doing nothing. Raises ValueError.
     """
     where = REPO_CONFIG_PATH
+    def no_constant(name: str) -> Any:
+        raise ValueError(f"{name} is not JSON")
+
     try:
-        raw = json.loads(text)
+        raw = json.loads(text, parse_constant=no_constant)
     except ValueError as exc:
         raise ValueError(f"{where} is not valid JSON ({exc})") from None
     except RecursionError:

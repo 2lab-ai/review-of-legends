@@ -60,6 +60,7 @@ class ParseRepoConfigTest(unittest.TestCase):
             ('{"generated": "dist/**"}', "list of non-empty strings"),
             (json.dumps({"generated": [f"g{i}/**" for i in range(201)]}), "more than 200 globs"),
             ("[" * 100000 + "]" * 100000, "nested too deeply"),
+            ('{"exclude_comments": true, "_n": NaN}', "not valid JSON"),
         ):
             with self.subTest(text=text[:40]), self.assertRaisesRegex(ValueError, why):
                 scope.parse_repo_config(text)
@@ -249,12 +250,18 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         self.assertIn("could not be read, so it was not used", broken.reviews[0][0])
 
     def test_a_passing_failure_fails_the_attempt_instead_of_reviewing_with_another_scope(self) -> None:
-        for status, transport in ((502, False), (None, True)):
-            error = svc.ServiceError("GitHub API GET failed")
+        import http.client
+        errors = []
+        for status, transport, text in ((502, False, "failed"), (None, True, "failed"), (429, False, "slow down"),
+                                        (403, False, "API rate limit exceeded")):
+            error = svc.ServiceError(f"GitHub API GET failed: {status} {text}")
             error.status_code = status  # type: ignore[attr-defined]
             error.transport_error = transport  # type: ignore[attr-defined]
+            errors.append(error)
+        errors.append(http.client.IncompleteRead(b"{", 40))  # a body cut short
+        for error in errors:
             client = _Client(self.files(), fail=error)
-            with self.subTest(status=status, transport=transport), self.assertRaises(svc.ServiceError):
+            with self.subTest(error=repr(error)[:60]), self.assertRaises(Exception):
                 self.run_review(client)
             self.assertEqual(client.reviews, [], "nothing posted: the poll loop retries the attempt")
 
@@ -266,6 +273,7 @@ class PromptTest(unittest.TestCase):
         on = svc.render_prompt("acme-corp/app", pr, files, "diff", "agent", comments_excluded=True)
         self.assertIn("do not report on comment text", on)
         self.assertIn("doctests", on)
+        self.assertIn("A security problem in a comment is still reported", on)
         off = svc.render_prompt("acme-corp/app", pr, files, "diff", "agent")
         self.assertNotIn("leave comments out", off)
 
