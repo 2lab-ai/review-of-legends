@@ -63,6 +63,7 @@ from . import approver
 from . import contributors
 from . import dashboard_auth
 from . import mentions
+from . import review_limits
 from . import service as svc
 from . import ui_diff
 from .dashboard_store import (
@@ -1979,6 +1980,70 @@ def create_app(
         await run_in_threadpool(active_store.delete_setting, MODEL_POLICY_SETTING, session["email"])
         return _json(await _policy_payload(active_store))
 
+    # ----------------------------------------------------------- review limits
+    # How many characters of diff the agents read (store key review_limits.SETTING).
+    # Every session reads what is in effect and where it comes from; the admin
+    # sets a value or hands it back to config/reviewer.json (DELETE). The daemon
+    # reads it at the start of every review attempt.
+    async def _limits_payload(active_store: Any) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "min": review_limits.MIN_MAX_DIFF_CHARS,
+            "max": review_limits.MAX_MAX_DIFF_CHARS,
+            "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
+            "updated_at": None,
+            "updated_by": None,
+        }
+        try:
+            config = await current_config()
+        except (svc.ServiceError, ValueError) as exc:
+            config = {}
+            payload["error"] = sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
+        payload["config_max_diff_chars"] = review_limits.config_max_diff_chars(config)
+        stored = None
+        if active_store is not None:
+            try:
+                stored = await run_in_threadpool(active_store.get_setting, review_limits.SETTING)
+            except Exception:  # noqa: BLE001 - the config answer stands without the store
+                payload["error"] = STORE_READ_FAILED
+        value = stored.get("value") if isinstance(stored, dict) else None
+        chars, source = review_limits.effective(config, value if isinstance(value, dict) else None)
+        payload["max_diff_chars"] = chars
+        payload["source"] = source
+        if source == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
+            payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
+            payload["updated_by"] = sanitize_text(stored.get("updated_by"), 254) or None
+        return payload
+
+    async def get_review_limits(request: Request) -> Response:
+        session = await require_session(request)
+        payload = await _limits_payload(store)
+        if session.get("role") != dashboard_auth.ADMIN_ROLE:
+            # Who changed it is the admins' business; a viewer sees the value and its source.
+            payload["updated_by"] = None
+        return _json(payload)
+
+    async def put_review_limits(request: Request) -> Response:
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        active_store = require_store()
+        body = await _read_json_object(request)
+        try:
+            value = review_limits.validate_stored(body)
+        except ValueError as exc:
+            raise _bad_request(sanitize_text(str(exc), 300)) from None
+        try:
+            await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
+        except ValueError:
+            raise _bad_request("the review limits were rejected by the store") from None
+        return _json(await _limits_payload(active_store))
+
+    async def delete_review_limits(request: Request) -> Response:
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        active_store = require_store()
+        await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
+        return _json(await _limits_payload(active_store))
+
     # ---------------------------------------------------------- agent settings
     # Per-agent prompt, required flag and model (store key ``agent:<id>``). Every
     # session reads them; only the admin writes. The prompt is operator content
@@ -3267,6 +3332,9 @@ def create_app(
         Route("/api/settings/model-policy", get_model_policy, methods=["GET"]),
         Route("/api/settings/model-policy", put_model_policy, methods=["PUT"]),
         Route("/api/settings/model-policy", delete_model_policy, methods=["DELETE"]),
+        Route("/api/settings/review-limits", get_review_limits, methods=["GET"]),
+        Route("/api/settings/review-limits", put_review_limits, methods=["PUT"]),
+        Route("/api/settings/review-limits", delete_review_limits, methods=["DELETE"]),
         Route("/api/settings/agents", get_agent_settings, methods=["GET"]),
         Route("/api/settings/agents/{agent_id}", put_agent_setting, methods=["PUT"], max_body_size=AGENT_SETTING_MAX_BODY_BYTES),
         Route("/api/settings/agents/{agent_id}", delete_agent_setting, methods=["DELETE"]),

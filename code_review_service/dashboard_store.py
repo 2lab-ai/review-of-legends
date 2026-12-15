@@ -249,12 +249,16 @@ VISUAL_OUTLINE_REPOSITORIES_SETTING = "visual_outline_repositories"
 #: ``{"repositories": {owner/name: {"enabled": bool}}}``; the web tier validates
 #: it (approver.validate_stored), the store bounds its size.
 AUTO_APPROVE_REPOSITORIES_SETTING = "auto_approve_repositories"
+#: How much diff the agents read (review_limits.SETTING): ``{"max_diff_chars": int}``;
+#: the web tier validates it (review_limits.validate_stored).
+REVIEW_LIMITS_SETTING = "review_limits"
 SETTING_KEYS = (
     MODEL_POLICY_SETTING,
     REPOSITORIES_SETTING,
     ADMINS_SETTING,
     VISUAL_OUTLINE_REPOSITORIES_SETTING,
     AUTO_APPROVE_REPOSITORIES_SETTING,
+    REVIEW_LIMITS_SETTING,
 )
 #: Per-agent overrides (prompt text, required flag) live under ``agent:<agent id>``.
 AGENT_SETTING_PREFIX = "agent:"

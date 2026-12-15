@@ -37,6 +37,7 @@ from . import dashboard_execution
 from . import gate
 from . import mentions
 from . import pr_diff
+from . import review_limits
 from . import review_scope
 from . import ui_diff
 
@@ -376,6 +377,7 @@ def load_config(path: Path) -> dict[str, Any]:
     try:
         contributors.gate_settings(config)
         review_scope.validate(config)
+        review_limits.validate_config(config)
         ui_diff.validate(config)
         approver.validate(config)
     except ValueError as exc:
@@ -3572,6 +3574,32 @@ def fill_missing_patches(
     return filled_files
 
 
+def _diff_chunk_parts(file_info: dict[str, Any]) -> tuple[str, str]:
+    """One file's part of the agents' diff: its header (name and status) and its patch."""
+    filename = file_info.get("filename", "<unknown>")
+    status = file_info.get("status", "modified")
+    patch = file_info.get("patch") or "[patch omitted by GitHub API]"
+    return f"diff --git a/{filename} b/{filename}\n# status: {status}\n", patch
+
+
+def _diff_chunk(file_info: dict[str, Any]) -> str:
+    header, patch = _diff_chunk_parts(file_info)
+    return header + patch + "\n"
+
+
+def diff_chars_needed(files: list[dict[str, Any]]) -> int:
+    """The characters the agents' diff of ``files`` takes with no limit (diff_and_shown_files).
+
+    Counted without building that diff: a pull request sets the size of its own
+    patches, and the uncut diff is never needed.
+    """
+    total = 0
+    for file_info in files:
+        header, patch = _diff_chunk_parts(file_info)
+        total += len(header) + len(patch) + 1
+    return total + max(len(files) - 1, 0)
+
+
 def diff_and_shown_files(files: list[dict[str, Any]], max_chars: int) -> tuple[str, frozenset]:
     """The diff the agents read, and the files whose whole patch is in it.
 
@@ -3583,10 +3611,7 @@ def diff_and_shown_files(files: list[dict[str, Any]], max_chars: int) -> tuple[s
     used = 0
     for file_info in files:
         filename = file_info.get("filename", "<unknown>")
-        status = file_info.get("status", "modified")
-        patch = file_info.get("patch") or "[patch omitted by GitHub API]"
-        header = f"diff --git a/{filename} b/{filename}\n# status: {status}\n"
-        chunk = header + patch + "\n"
+        chunk = _diff_chunk(file_info)
         if used + len(chunk) > max_chars:
             remaining = max_chars - used
             if remaining > 200:
@@ -4869,6 +4894,7 @@ def build_review_body(
     unplaced: list[Finding] | None = None,
     files_total: int | None = None,
     not_read: list[tuple[str, str]] | None = None,
+    diff_limit: tuple[int, int, str] | None = None,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -4878,7 +4904,9 @@ def build_review_body(
     ``files_total`` (the PR's changed files) and ``not_read``
     (review_scope.files_not_read) give the "Files read in full" header line and
     the section naming every file the agents did not read; a review that
-    skipped a file it meant to read says it is partial."""
+    skipped a file it meant to read says it is partial and, with ``diff_limit``
+    (the diff's characters, ``max_diff_chars`` and its source), tells the author
+    to split the pull request into stacked ones (review_limits.stacked_pr_advice)."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -4986,6 +5014,10 @@ def build_review_body(
                 "**Partial review:** the agents did not read every file this review covers "
                 "(past the diff budget, or GitHub sent no patch). Problems in those files went unseen."
             )
+            if diff_limit is not None:
+                head.extend(["", *review_limits.stacked_pr_advice(
+                    [reason for _, reason in not_read if reason in review_scope.PARTIAL_REASONS], *diff_limit
+                )])
         lines.extend(bounded_section(
             head,
             [f"- {code_span(path)} — {review_scope.REASON_TEXT.get(reason, reason)}" for path, reason in not_read],
@@ -6971,6 +7003,11 @@ def review_pr(
     if "dashboard" in (outline_settings["enabled_source"], outline_settings["ui_diff_source"]):
         log(f"{client.repo} pr #{number}: visual outline {'on' if outline_settings['enabled'] else 'off'}, "
             f"ui diff {'on' if outline_settings['ui_diff_effective'] else 'off'} (dashboard)")
+    # How many characters of diff the agents read: the dashboard's review limits,
+    # else config max_diff_chars (review_limits.effective). Read once.
+    max_diff_chars, max_diff_chars_source = review_limits.effective(config, recorder.setting(review_limits.SETTING))
+    if max_diff_chars_source == review_limits.SOURCE_DASHBOARD:
+        log(f"{client.repo} pr #{number}: max_diff_chars {max_diff_chars} (dashboard)")
     # Which models review this attempt: an operator's retry choice, else the
     # dashboard-set policy, else the config. Resolved once, recorded on the
     # attempt, and shown on the PR before any agent starts.
@@ -7114,9 +7151,9 @@ def review_pr(
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
             diff_anchors = anchors.DiffAnchors(list(scope.reviewed))
-            max_diff_chars = int(config.get("max_diff_chars", 180000))
             diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
             not_read = review_scope.files_not_read(scope, shown_files)
+            diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source)
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue
@@ -7657,6 +7694,7 @@ def review_pr(
                 repo=client.repo,
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
+                diff_limit=diff_limit,
             )
 
             if dry_run:

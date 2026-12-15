@@ -87,7 +87,8 @@ import {
 } from './authors.js';
 import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
-import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
+import { limitDraftUnchanged, renderSettings, syncAdminForm, syncLimitForm, syncRepositoryForm } from './view-settings.js';
+import { nextLimitDraft, parseLimitDraft, projectLimits, resetLimitNotice, savedLimitNotice } from './limits.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
@@ -165,6 +166,16 @@ function emptyAdmins() {
   };
 }
 
+/** Review limits on the Settings page: `limits` is the server's answer
+ *  (limits.js projectLimits), `draft` what the admin typed, `saving` is
+ *  'save' or 'reset' while a change is in flight. */
+function emptyLimits() {
+  return {
+    limits: null, draft: '', draftTouched: false, loading: false, again: false, saving: null, error: null, notice: null,
+    loaded: false,
+  };
+}
+
 /** The Retrigger page (`#retrigger/owner/name/42`): the server's answer for
  *  `target`, and this tab's optimistic dispatch phase, as on the attempt page. */
 function emptyRetrigger() {
@@ -199,6 +210,7 @@ const state = {
   usage: { data: null, loading: false, error: null, loaded: false },
   settings: { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false },
   agents: emptyAgents(),
+  limits: emptyLimits(),
   repositories: emptyRepositories(),
   admins: emptyAdmins(),
   retrigger: emptyRetrigger(),
@@ -234,6 +246,7 @@ function toSignIn(reason) {
   state.usage = { data: null, loading: false, error: null, loaded: false };
   state.settings = { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false };
   state.agents = emptyAgents();
+  state.limits = emptyLimits();
   state.repositories = emptyRepositories();
   state.admins = emptyAdmins();
   state.retrigger = emptyRetrigger();
@@ -400,6 +413,8 @@ const refreshers = {
   // Re-read the policy in effect (draft kept) once it is held at all.
   settings: createCoalescer(() => (state.settings.loaded ? loadSettings({ keepDraft: true }) : null)),
   agents: createCoalescer(() => (state.agents.loaded ? loadAgentSettings({ keepDrafts: true }) : null)),
+  // Also while the first load runs: the change it announces may postdate that read.
+  limits: createCoalescer(() => (state.limits.loaded || state.limits.loading ? loadLimitSettings() : null)),
   repositories: createCoalescer(() => (state.repositories.loaded ? loadRepositorySettings() : null)),
   // Also while the first load runs: the change it announces may postdate that read.
   admins: createCoalescer(() => (state.admins.loaded || state.admins.loading ? loadAdminSettings() : null)),
@@ -447,6 +462,82 @@ const {
 } = createAgentHandlers({
   getModel: () => state.agents, api, render, handleError, editingPrompt, releasePromptFocus,
 });
+
+function applyLimitsPayload(model, payload) {
+  model.limits = projectLimits(payload);
+  model.draft = nextLimitDraft(model.draft, model.draftTouched, model.limits);
+  model.loaded = true;
+}
+
+async function loadLimitSettings() {
+  const model = state.limits;
+  if (model.loading) {
+    // A refresh asked for while a read is in flight reads once more after it.
+    model.again = true;
+    return;
+  }
+  model.again = false;
+  model.loading = true;
+  model.error = null;
+  render();
+  try {
+    applyLimitsPayload(model, await api.reviewLimits());
+  } catch (error) {
+    handleError(error, (described) => {
+      model.error = described;
+    });
+  } finally {
+    model.loading = false;
+    render();
+  }
+  if (model.again && state.limits === model) loadLimitSettings();
+}
+
+function editLimitDraft(value) {
+  const model = state.limits;
+  model.draft = value;
+  model.draftTouched = true;
+  model.notice = null;
+  if (!model.limits) return;
+  syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null, unchanged: limitDraftUnchanged(model) });
+}
+
+async function changeLimits(saving, request, noticeFor) {
+  const model = state.limits;
+  if (model.saving) return;
+  model.saving = saving;
+  model.error = null;
+  model.notice = null;
+  render();
+  try {
+    const payload = await request();
+    model.draftTouched = false;
+    applyLimitsPayload(model, payload);
+    model.notice = noticeFor(model.limits);
+  } catch (error) {
+    handleError(error, (described) => {
+      model.error = described;
+    });
+  } finally {
+    model.saving = null;
+    render();
+  }
+}
+
+function saveLimits() {
+  const model = state.limits;
+  const parsed = model.limits ? parseLimitDraft(model.draft, model.limits) : null;
+  // Judged now, not at render: typing changes the draft without a render.
+  if (!parsed || !parsed.ok || model.saving || limitDraftUnchanged(model)) {
+    if (parsed && !parsed.ok) syncLimitForm(parsed, { busy: model.saving !== null });
+    return;
+  }
+  changeLimits('save', () => api.putReviewLimits({ max_diff_chars: parsed.value }), (limits) => savedLimitNotice(limits, parsed.value));
+}
+
+function resetLimits() {
+  changeLimits('reset', () => api.deleteReviewLimits(), (limits) => resetLimitNotice(limits));
+}
 
 function applyRepositoryPayload(model, payload) {
   const projected = projectRepositorySettings(payload);
@@ -1053,6 +1144,13 @@ function renderMain() {
       onReset: () => resetPolicy(),
       onReload: () => loadSettings(),
       readOnly: !canAct(state.identity),
+      limits: {
+        model: state.limits,
+        onDraft: editLimitDraft,
+        onSave: saveLimits,
+        onReset: resetLimits,
+        onReload: () => loadLimitSettings(),
+      },
       repositories: {
         model: state.repositories,
         onDraft: editRepositoryDraft,
@@ -1240,6 +1338,9 @@ function onRouteChange() {
     state.repositories.actionError = null;
     state.admins.notice = null;
     state.admins.actionError = null;
+    state.limits.notice = null;
+    state.limits.error = null;
+    if (!state.limits.loaded) loadLimitSettings();
     if (!state.repositories.loaded) loadRepositorySettings();
     if (!state.admins.loaded) loadAdminSettings();
     if (!state.authors.loaded) loadAuthorSettings();
@@ -1330,6 +1431,7 @@ function onStreamEvent(event) {
   if (isSettingEvent(event)) {
     refreshers.settings.schedule();
     refreshers.agents.schedule();
+    refreshers.limits.schedule();
     refreshers.repositories.schedule();
     refreshers.admins.schedule();
   }
@@ -1375,6 +1477,7 @@ function resyncFromDurableData() {
   if (state.route.view === 'accounts') refreshers.usage.schedule();
   refreshers.settings.schedule();
   refreshers.agents.schedule();
+  refreshers.limits.schedule();
   refreshers.repositories.schedule();
   refreshers.admins.schedule();
   refreshers.identity.schedule();
