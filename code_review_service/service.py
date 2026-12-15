@@ -2071,9 +2071,11 @@ class GitHubClient:
         conditional: bool = False,
         with_next: bool = False,
         accept: str | None = None,
+        max_bytes: int | None = None,
     ) -> Any:
         # ``accept``: a media type other than JSON (a diff, a raw file). The body is
         # returned as bytes, undecoded: one page, never through the ETag cache.
+        # ``max_bytes`` (with ``accept``) stops reading past that size and raises.
         if accept and (paginate or conditional or with_next):
             raise ValueError("a request with accept returns one raw page: no pagination, no ETag cache")
         if endpoint.startswith("http"):
@@ -2119,7 +2121,16 @@ class GitHubClient:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
-                    body_bytes = response.read()
+                    body_bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
+                    if max_bytes is not None and len(body_bytes) > max_bytes:
+                        raise ServiceError(f"GitHub API {method} {url}: the body is larger than {max_bytes:,} bytes")
+                    expected = str(response.headers.get("Content-Length") or "").strip()
+                    if max_bytes is not None and expected.isdigit() and len(body_bytes) < int(expected):
+                        # read(n) returns what came when the connection closes early: a passing failure.
+                        cut = ServiceError(f"GitHub API {method} {url}: the body was cut short "
+                                           f"({len(body_bytes)} of {expected} bytes)")
+                        cut.transport_error = True  # type: ignore[attr-defined]
+                        raise cut
                     if accept:
                         # A diff carries file bytes as they are (a Latin-1 file): the
                         # caller decodes what it uses, each part on its own.
@@ -2216,6 +2227,24 @@ class GitHubClient:
         return bytes(self.request(
             "GET", f"repos/{self.repo}/compare/{base}...{head}", accept="application/vnd.github.v3.diff"
         ) or b"")
+
+    def repository_file(self, path: str, ref: str) -> str | None:
+        """One file's text at ``ref``, or None when the repository has no such file there."""
+        query = urllib.parse.urlencode({"ref": ref})
+        endpoint = f"repos/{self.repo}/contents/{urllib.parse.quote(path)}?{query}"
+        try:
+            raw = bytes(self.request(
+                "GET", endpoint, accept="application/vnd.github.raw+json", max_bytes=review_scope.REPO_CONFIG_MAX_BYTES
+            ) or b"")
+        except ServiceError as exc:
+            # 404 is "no such file", unless the commit itself is missing.
+            if getattr(exc, "status_code", None) == 404 and "No commit found" not in str(exc):
+                return None
+            raise
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ServiceError(f"{path} at {ref[:12]} is not UTF-8 text") from None
 
     def create_review(
         self,
@@ -3536,6 +3565,52 @@ def commentable_added_lines(files: list[dict[str, Any]]) -> dict[str, set[int]]:
     return lines
 
 
+def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] | None, str]:
+    """The repository's ``.github/rol.config`` scope keys at the base commit, and the review's line about it.
+
+    ``(None, "")`` when the file is not there. A file that cannot be read or does
+    not validate is not used: ``(None, why)``, and the review says so. Read at
+    the base commit, never the head, so a pull request cannot change its own
+    review (review_scope.parse_repo_config).
+    """
+    path = review_scope.REPO_CONFIG_PATH
+    if not base_sha:
+        return None, ""
+    try:
+        text = client.repository_file(path, base_sha)
+    except Exception as exc:  # noqa: BLE001 - the file is optional; the review goes on without it
+        status = getattr(exc, "status_code", None)
+        throttled = status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+        cut = isinstance(exc, (OSError, http.client.HTTPException))  # a body cut short, a socket error
+        if getattr(exc, "transport_error", False) or throttled or cut or (isinstance(status, int) and status >= 500):
+            # A passing failure: the attempt fails and is retried, instead of posting a
+            # review with another scope than the repository asked for.
+            raise
+        # The reason is shown as code: it can quote the file, whatever the file holds.
+        return None, f"`{path}` at the base commit could not be read, so it was not used: {code_span(_redacted_detail(str(exc))[:200])}"
+    if text is None:
+        return None, ""
+    if len(text.encode("utf-8")) > review_scope.REPO_CONFIG_MAX_BYTES:
+        return None, f"`{path}` at the base commit is larger than {review_scope.REPO_CONFIG_MAX_BYTES:,} bytes, so it was not used"
+    try:
+        block = review_scope.parse_repo_config(text)
+    except ValueError as exc:
+        return None, f"`{path}` at the base commit was not used: {code_span(str(exc)[:300])}"
+    return block, f"`{path}` at the base commit: {review_scope.describe_repo_config(block)}"
+
+
+def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None) -> bool:
+    """Whether ``.github/rol.config`` at ``base_sha`` gives the scope keys ``used`` (None: no file).
+
+    A file that cannot be read or is not used there is not the same: unknown is
+    not the same scope.
+    """
+    block, note = read_repository_config(client, base_sha)
+    if block is None and note:
+        return False
+    return block == used
+
+
 def fill_missing_patches(
     client: Any, files: list[dict[str, Any]], base_sha: str, head_sha: str, number: Any
 ) -> list[dict[str, Any]]:
@@ -3635,6 +3710,7 @@ def render_prompt(
     language: str = "",
     answered: str = "",
     not_read: dict[str, str] | None = None,
+    comments_excluded: bool = False,
 ) -> str:
     """The prompt one reviewer agent reads.
 
@@ -3643,7 +3719,9 @@ def render_prompt(
     before the output contract, and an empty one leaves the prompt as it was.
     ``not_read`` maps each changed file the diff does not carry in full to its
     reason (review_scope.files_not_read); those files are marked in the list,
-    and none leaves the prompt as it was.
+    and none leaves the prompt as it was. ``comments_excluded`` (the
+    repository's exclude_comments) asks for no finding about comment text; the
+    diff keeps every line, since a comment can be code.
     """
     not_read = not_read or {}
 
@@ -3665,6 +3743,15 @@ def render_prompt(
         file_list += (
             "\n\nFiles marked [only part of this change is in the diff below] are reviewed as shown: report on "
             "their visible hunks, and do not guess at the part GitHub left out."
+        )
+    if comments_excluded:
+        file_list += (
+            "\n\nThis repository's reviews leave comments out: do not report on comment text, its wording or "
+            "typos, or on comments that are missing or out of date. Anything a tool or compiler reads or runs "
+            "from a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
+            "//go:build, pragmas), doctests, magic comments, and a comment that changes what the code around it "
+            "is (a line splice, a Unicode escape, a commented-out or uncommented block). A security problem in a "
+            "comment is still reported: a credential, a secret or personal data written in one."
         )
     title = pr.get("title", "")
     body = pr.get("body") or ""
@@ -4260,6 +4347,7 @@ def run_agent(
     language: str = "",
     answered: str = "",
     not_read: dict[str, str] | None = None,
+    comments_excluded: bool = False,
 ) -> dict[str, Any]:
     agent_id = agent["id"]
     # ``prompt_text`` is the prompt review_pr read at attempt start (agent_prompt_texts:
@@ -4272,6 +4360,7 @@ def run_agent(
     prompt = render_prompt(
         repo, pr, files, diff_text, agent_prompt, repository_rules, language=language, answered=answered,
         **({"not_read": not_read} if not_read else {}),
+        **({"comments_excluded": True} if comments_excluded else {}),
     )
 
     artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
@@ -4895,6 +4984,7 @@ def build_review_body(
     files_total: int | None = None,
     not_read: list[tuple[str, str]] | None = None,
     diff_limit: tuple[int, int, str] | None = None,
+    repository_config: str = "",
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -4906,7 +4996,9 @@ def build_review_body(
     the section naming every file the agents did not read; a review that
     skipped a file it meant to read says it is partial and, with ``diff_limit``
     (the diff's characters, ``max_diff_chars`` and its source), tells the author
-    to split the pull request into stacked ones (review_limits.stacked_pr_advice)."""
+    to split the pull request into stacked ones (review_limits.stacked_pr_advice).
+    ``repository_config`` is the line about the repository's ``.github/rol.config``
+    (read_repository_config); empty leaves the header as it was."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -4960,6 +5052,9 @@ def build_review_body(
             f"Files read in full: {files_total - len(not_read)}/{files_total}"
             + (" (partial review)" if partial else "")
         )
+    if repository_config:
+        lines[-1] += "  "
+        lines.append(f"Repository config: {repository_config}")
     if required_note:
         lines.extend(["", f"**{required_note}**"])
     lines.extend(unposted_blockers_section(list(unposted_blockers or [])))
@@ -7147,10 +7242,21 @@ def review_pr(
             # approval must also hold that base (the list does not show its change).
             filled_base = str((pr.get("base") or {}).get("sha") or "") if any(
                 a is not b for a, b in zip(files, listed_files)) else ""
-            scope = review_scope.select_files(files, review_scope.settings_for(config, client.repo))
+            # The repository's own scope keys, at the base commit (never the head).
+            repo_config, repo_config_note = read_repository_config(
+                client, str((pr.get("base") or {}).get("sha") or "")
+            )
+            scope_settings = review_scope.settings_for(config, client.repo, repo_config)
+            scope = review_scope.select_files(files, scope_settings)
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
             diff_anchors = anchors.DiffAnchors(list(scope.reviewed))
+            if repo_config is not None:
+                # What the review did, which the service config may have overridden.
+                repo_config_note = (f"`{review_scope.REPO_CONFIG_PATH}` at the base commit: "
+                                    f"{review_scope.describe_repo_config(repo_config, scope_settings)}")
+            if repo_config_note:
+                log(f"{client.repo} pr #{number}: {repo_config_note}")
             diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
             not_read = review_scope.files_not_read(scope, shown_files)
             diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source)
@@ -7177,6 +7283,8 @@ def review_pr(
         # Every agent prompt names the files left out, so no agent reports on them
         # or on their absence ("the docs were not updated").
         scope_kwargs: dict[str, Any] = {"not_read": dict(not_read)} if not_read else {}
+        if scope_settings.exclude_comments:
+            scope_kwargs["comments_excluded"] = True
         reused: dict[str, dict[str, Any]] = {}
         if reuse_results is not None:
             reused_base = str((pr.get("base") or {}).get("sha") or "")
@@ -7694,7 +7802,7 @@ def review_pr(
                 repo=client.repo,
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
-                diff_limit=diff_limit,
+                diff_limit=diff_limit, repository_config=repo_config_note,
             )
 
             if dry_run:
@@ -7862,6 +7970,10 @@ def review_pr(
                 # the same head gives another one.
                 reviewed_diff=approver.diff_identity(listed_files),
                 reviewed_base=filled_base,
+                # The scope came from the repository's file at the review's base: a moved base
+                # approves only where that file still says the same.
+                scope_base=str((pr.get("base") or {}).get("sha") or ""),
+                scope_holds=lambda base: same_repository_config(client, base, repo_config),
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),
