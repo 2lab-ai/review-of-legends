@@ -131,11 +131,8 @@ def stacked_pr_advice(
     if found & {"no-patch", "cut-patch"}:
         causes.append("GitHub does not send the whole diff of a file this large")
     split = [
-        "Split it into **stacked pull requests**: open the first part against the base branch and each "
-        "next part against the branch of the part before it, and merge them in order. When a part has "
-        "merged, rebase the next part onto the base branch (`git rebase --onto <base> <merged part's "
-        "branch>` drops the merged part's commits, which a squash merge needs) and point it at the base "
-        "branch before it is reviewed and merged."
+        "Split it into **stacked pull requests**: smaller parts, each built on the one before it, "
+        "reviewed and merged in order."
     ]
     if "budget" in found:
         split.append(f"Keep each part under {max_diff_chars:,} characters of diff.")

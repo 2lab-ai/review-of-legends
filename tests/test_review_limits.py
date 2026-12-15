@@ -78,8 +78,7 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("**stacked pull requests**", text)
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
         self.assertNotIn("Spread a large file", text)
-        self.assertIn("git rebase --onto <base> <merged part's branch>", text)
-        self.assertIn("point it at the base branch before it is reviewed and merged", text)
+        self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))

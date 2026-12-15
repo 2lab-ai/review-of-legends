@@ -365,10 +365,8 @@ files in the review scope, not the files left out by it). The status stays
 review partial.
 
 **Too large: stacked pull requests.** A partial review also tells the author to split the change
-into stacked pull requests (the first part against the base branch, each next part against the
-branch of the part before, merged in order; after a part merges, the next one is rebased onto the
-base branch — `git rebase --onto <base> <merged part's branch>`, which a squash merge needs — and
-pointed at it), with the numbers that decided it. Past the diff budget
+into stacked pull requests (smaller parts, each built on the one before it, reviewed and merged in
+order), with the numbers that decided it. Past the diff budget
 it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
 diff of the files it reviews is 274,012 characters and this review reads up to 180,000
 (`max_diff_chars`, config/reviewer.json)*, and asks
