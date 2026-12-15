@@ -7106,6 +7106,10 @@ def review_pr(
             files = fill_missing_patches(
                 client, listed_files, str((pr.get("base") or {}).get("sha") or ""), str(head_sha), number
             )
+            # A file read from the diff of base...head, not from GitHub's list: the
+            # approval must also hold that base (the list does not show its change).
+            filled_base = str((pr.get("base") or {}).get("sha") or "") if any(
+                a is not b for a, b in zip(files, listed_files)) else ""
             scope = review_scope.select_files(files, review_scope.settings_for(config, client.repo))
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
@@ -7819,6 +7823,7 @@ def review_pr(
                 # The approval is for this diff: a retarget or a base that moved under
                 # the same head gives another one.
                 reviewed_diff=approver.diff_identity(listed_files),
+                reviewed_base=filled_base,
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),

@@ -132,10 +132,14 @@ def _parts(diff: Union[bytes, str]) -> Dict[str, Tuple[str, str, str]]:
     part has no ``index`` line."""
     data = diff.encode("utf-8") if isinstance(diff, str) else bytes(diff)
     if data and not data.endswith(b"\n"):
-        # A diff cut inside its last line: that line, and so its part, is not whole.
-        data = data[:data.rfind(b"\n") + 1]
-        cut_at = data.rfind(b"\ndiff --git ")
-        data = data[:cut_at + 1] if cut_at >= 0 else (b"" if not data.startswith(b"diff --git ") else data[:0])
+        # A diff cut inside its last line: that line is not whole, nor is the part it is in.
+        whole = data[:data.rfind(b"\n") + 1]
+        tail = data[len(whole):]
+        if (b"diff --git ").startswith(tail[:11]):
+            data = whole  # the cut line was the next part's header: the parts before are whole
+        else:
+            cut_at = whole.rfind(b"\ndiff --git ")
+            data = whole[:cut_at + 1] if cut_at >= 0 else b""
     lines = data.split(b"\n")
     starts = [index for index, line in enumerate(lines) if line.startswith(b"diff --git ")]
     parts: Dict[str, Tuple[str, str, str]] = {}

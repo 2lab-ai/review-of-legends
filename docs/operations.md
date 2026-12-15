@@ -347,7 +347,8 @@ the Codex rollback runner — can still read them; it is outside this guarantee.
   `Accept: application/vnd.github.v3.diff`) and reads those files from it. A patch is used only when
   every hunk is whole, its added and its deleted lines each equal GitHub's counts for the file, and its
   `index` line names the blob GitHub's file list gives; and only when the pull request, read again
-  after the diff, still has the base and head the review started with. Listed here: a file that
+  after the diff, still has the base and head the review started with. Auto-approve of such a review
+  also requires that the base has not moved since. Listed here: a file that
   diff does not carry, whose part of it is not UTF-8 or appears twice (a type change), or a diff
   GitHub refuses to send (the daemon log says so);
 - `GitHub's patch is shorter than the change (cut by GitHub)` — the patch carries fewer added and

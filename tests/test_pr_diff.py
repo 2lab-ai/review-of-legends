@@ -122,6 +122,8 @@ class PatchesFromDiffTest(unittest.TestCase):
         self.assertIn("z.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()))
         self.assertNotIn("z.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()[:-6]))
         self.assertIn("app.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode()[:-6]))
+        # Cut inside the next part's header: the part before it is whole and still read.
+        self.assertIn("z.py", pr_diff.patches_from_diff(DIFF.encode() + whole.encode() + b"diff --g"))
 
     def test_a_hunkless_header_names_a_path_only_when_both_names_agree(self) -> None:
         # A binary rename x -> y: its header names two paths, so it claims neither, and
@@ -298,15 +300,24 @@ class ReviewPrFillTest(unittest.TestCase):
                 identities.append([dict(item) for item in files])
                 return real_identity(files)
 
+            settled = []
+
+            def settle(**kwargs):
+                settled.append(kwargs)
+                return ""
+
             with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None), \
                     mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""), \
                     mock.patch.object(svc.approver, "diff_identity", diff_identity), \
+                    mock.patch.object(svc.approver, "settle", settle), \
                     mock.patch.object(svc, "run_agent", fake_run_agent):
                 svc.review_pr(client, config, root / "config" / "reviewer.json", pr, {"reviewed": {}})
         self.assertEqual(compared, [("b" * 40, "c" * 40)], "the diff of exactly the reviewed commits")
         # The approval is for GitHub's listing as it came, which a later listing reproduces.
         self.assertTrue(identities, "the approver was asked")
         self.assertNotIn("patch", next(item for item in identities[0] if item["filename"] == "scripts/big.js"))
+        # A file came from the diff of base...head: the approval must also hold that base.
+        self.assertEqual(settled[0]["reviewed_base"], "b" * 40)
         self.assertIn("+const a = 1", seen[0])
         self.assertIn("Files read in full: 2/2\n", client.reviews[0])
 
