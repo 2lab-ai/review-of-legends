@@ -167,7 +167,7 @@ case "$1" in
   bootout) rm -f "$state/$key"; exit 0 ;;
   bootstrap)
     label=$(basename "$3" .plist)
-    case "$2" in gui/*) [ -f "$state/gui" ] || exit 5 ;; esac
+    case "$2" in gui/*) { [ -f "$state/gui" ] && [ ! -f "$state/gui-refused" ]; } || exit 5 ;; esac
     touch "$state/$(printf '%s/%s' "$2" "$label" | tr '/' '_')"; exit 0 ;;
   *) exit 0 ;;
 esac
@@ -220,18 +220,36 @@ class ServiceShDomainTest(unittest.TestCase):
     def plist(self) -> str:
         return (self.home / "Library" / "LaunchAgents" / ("%s.plist" % self.LABEL)).read_text(encoding="utf-8")
 
-    def test_install_moves_a_job_loaded_in_user_to_gui(self) -> None:
-        # The failed deploys: "bootstrap gui/<uid>" while the job is loaded in user/<uid> is launchctl error 5.
+    def test_install_keeps_a_job_loaded_in_user_while_a_console_login_exists(self) -> None:
+        # A host kept running headless: the job stays in user/ and outlives the console login.
         (self.state / "gui").touch()
         self.loaded("user")
         result = self.service("install")
         self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
         log = self.log()
         self.assertLess(log.index("bootout user/%d/%s" % (self.uid, self.LABEL)),
-                        next(i for i, line in enumerate(log) if line.startswith("bootstrap gui/%d " % self.uid)))
+                        next(i for i, line in enumerate(log) if line.startswith("bootstrap user/%d " % self.uid)))
+        self.assertTrue(self.is_loaded("user"))
+        self.assertFalse(self.is_loaded("gui"), "loaded once, in user/ only")
+        self.assertEqual("Background", plistlib.loads(self.plist().encode("utf-8"))["LimitLoadToSessionType"])
+
+    def test_install_of_a_new_job_goes_to_gui_when_there_is_a_console_login(self) -> None:
+        (self.state / "gui").touch()
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
         self.assertTrue(self.is_loaded("gui"))
-        self.assertFalse(self.is_loaded("user"), "loaded once, in gui/ only")
         self.assertNotIn("LimitLoadToSessionType", self.plist(), "a gui/ job keeps the default (Aqua)")
+
+    def test_a_runner_that_cannot_reach_gui_installs_into_user(self) -> None:
+        # The deploy runner: a console login exists, but bootstrap gui/<uid> from its session fails with 5.
+        (self.state / "gui").touch()
+        (self.state / "gui-refused").touch()
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        self.assertTrue(self.is_loaded("user"))
+        self.assertFalse(self.is_loaded("gui"))
+        self.assertEqual("Background", plistlib.loads(self.plist().encode("utf-8"))["LimitLoadToSessionType"])
+        self.assertIn("kickstart -k user/%d/%s" % (self.uid, self.LABEL), self.log())
 
     def test_install_on_a_host_with_no_console_login_uses_user(self) -> None:
         result = self.service("install")
@@ -886,6 +904,7 @@ class LaunchdDomainTest(unittest.TestCase):
         self.calls = []
         self.loaded = set()  # "domain/label" pairs launchd has loaded
         self.gui = True
+        self.gui_refused = False  # the caller is in the background session: bootstrap gui/ fails
 
     def fake_run(self, cmd, check=True, capture=False):
         cmd = [str(part) for part in cmd]
@@ -902,6 +921,8 @@ class LaunchdDomainTest(unittest.TestCase):
         elif cmd[1] == "bootout":
             self.loaded.discard(cmd[2])
         elif cmd[1] == "bootstrap":
+            if cmd[2] == mod.gui_domain() and self.gui_refused:
+                return subprocess.CompletedProcess(cmd, 5, stdout="Bootstrap failed: 5: Input/output error\n", stderr="")
             self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
         return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
 
@@ -909,15 +930,28 @@ class LaunchdDomainTest(unittest.TestCase):
         with mock.patch.object(mod, "run", side_effect=self.fake_run):
             mod.bootstrap_job(destination, target)
 
-    def test_a_job_loaded_by_hand_in_user_moves_to_gui(self) -> None:
-        # The failed deploys: "bootstrap gui/<uid>" while the job is loaded in user/<uid> is launchctl error 5.
+    def test_a_job_loaded_in_user_stays_in_user_while_a_console_login_exists(self) -> None:
+        # A host kept running headless: its jobs live in user/ and must outlive the console login.
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.restart(Path("/tmp/job.plist"))
-        self.assertIn(["launchctl", "bootout", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls)
         bootout = self.calls.index(["launchctl", "bootout", "%s/%s" % (mod.user_domain(), mod.LABEL)])
-        bootstrap = self.calls.index(["launchctl", "bootstrap", mod.gui_domain(), "/tmp/job.plist"])
+        bootstrap = self.calls.index(["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"])
         self.assertLess(bootout, bootstrap)
-        self.assertEqual({"%s/%s" % (mod.gui_domain(), mod.LABEL)}, self.loaded, "loaded once, in gui/ only")
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded, "loaded once, in user/")
+
+    def test_a_background_caller_that_cannot_reach_gui_installs_into_user(self) -> None:
+        # The deploy runner: gui/<uid> exists (a console login) but bootstrap into it fails with 5.
+        self.gui_refused = True
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "job.plist"
+            root = Path("/opt/review-of-legends/main")
+            mod.write_plist(mod.build_plist(root, root / "venv", root / "settings.json", mod.gui_domain()), destination)
+            with mock.patch.object(mod, "run", side_effect=self.fake_run):
+                self.assertEqual(mod.user_domain(), mod.bootstrap_job(destination))
+            with destination.open("rb") as handle:
+                self.assertEqual("Background", plistlib.load(handle)["LimitLoadToSessionType"])
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+        self.assertIn(["launchctl", "kickstart", "-k", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls)
 
     def test_a_host_with_no_console_login_installs_into_user(self) -> None:
         self.gui = False

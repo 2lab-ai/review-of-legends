@@ -1784,21 +1784,17 @@ Everything that names a host, a company or a person is configuration, never code
 `./install.sh` refuses to install when another LaunchAgent already runs from the same tree (two
 daemons on one tree would post every review twice): uninstall the other job first.
 
-Both jobs (the daemon and the dashboard) are installed into the launchd domain of the console
-login, `gui/<uid>`, when the host has one, and into the per-user background domain `user/<uid>`
-when nobody is logged in at the console (then their plists carry `LimitLoadToSessionType`
-`Background`, which launchd requires there). A deployment's verify step finds them by the same
-rule. Every install, stop and uninstall first unloads the job from both domains: a job
-loaded by hand into `user/<uid>` would otherwise make the install's `launchctl bootstrap gui/<uid>`
-fail (`Bootstrap failed: 5: Input/output error`). A restart checks that its target domain exists
-before it unloads anything, and the drain below counts the daemon as running when it runs in either
-domain.
-
-The console login decides: a deploy while someone is logged in at the console installs both jobs
-into `gui/<uid>`, and they stop when that login ends, as they always have. A host that must keep
-reviewing with nobody logged in should have no console login when it deploys (then the jobs go to
-`user/<uid>` and start at boot), until the installers keep `user/` jobs where they are, which waits
-on the deployment's verify step looking in both domains.
+Both jobs (the daemon and the dashboard) stay in the launchd domain they are loaded in: the console
+login's `gui/<uid>`, or the per-user background domain `user/<uid>` of a host kept running with
+nobody logged in. A job loaded nowhere goes to `gui/<uid>` when the host has a console login, else
+to `user/<uid>`. A process in the background session (a deploy runner started before anyone logged
+in) cannot bootstrap into `gui/<uid>` even while a console login exists
+(`Bootstrap failed: 5: Input/output error`); the install then puts the job in `user/<uid>`. A
+`user/` plist carries `LimitLoadToSessionType` `Background`, which launchd requires there. Every
+install, stop and uninstall first unloads the job from both domains, so it is loaded once; a
+restart checks that its target domain exists before it unloads anything. The drain below counts the
+daemon as running when it runs in either domain, and a deployment's verify step should look for it
+in both.
 
 A deployment repository can automate the steps: pin a released commit of this repository, copy its
 own `config/reviewer.json` and `config/deploy.env` over the tree, run the test suite with the
