@@ -248,10 +248,10 @@ def user_domain() -> str:
 
 
 def install_domain() -> str:
-    """The launchd domain a job is installed into: the console login's ``gui/``
-    domain when the host has one, else the per-user background ``user/`` domain
-    (a host nobody is logged into at the console). The deploy workflow's verify
-    step looks for the daemon by the same rule."""
+    """The launchd domain a job that is not loaded anywhere is installed into:
+    the console login's ``gui/`` domain when the host has one, else the
+    per-user background ``user/`` domain (a host nobody is logged into at the
+    console). A job already loaded stays in its domain (domain)."""
     completed = run(["launchctl", "print", gui_domain()], check=False, capture=True)
     return gui_domain() if completed.returncode == 0 else user_domain()
 
@@ -268,7 +268,11 @@ def loaded_domains(label: str) -> List[str]:
 
 
 def domain(label: Optional[str] = None) -> str:
-    """Where ``label`` (default: the dashboard job) is loaded, else where it would be installed."""
+    """Where ``label`` (default: the dashboard job) is loaded, else where it would be installed.
+
+    A job stays where it runs: on a host kept running with nobody logged in,
+    the jobs live in ``user/`` and must survive a console login coming and
+    going."""
     loaded = loaded_domains(label or LABEL)
     return loaded[0] if loaded else install_domain()
 
@@ -766,17 +770,34 @@ def boot_out(label: str) -> None:
         run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
 
 
-def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> None:
-    """(Re)start the job in ``target_domain`` (default: install_domain), after
-    unloading it from wherever it runs now. The plist must carry that domain's
-    session type (build_plist)."""
-    target = target_domain or install_domain()
+def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> str:
+    """(Re)start the job in ``target_domain`` (default: domain), after unloading
+    it from wherever it runs now, and return the domain it runs in. The plist
+    must carry that domain's session type (build_plist).
+
+    A process in the background session (a deploy runner started before anyone
+    logged in) cannot bootstrap into ``gui/`` even while a console login exists
+    (launchctl error 5): the job then goes to ``user/``, its plist rewritten for
+    the Background session.
+    """
+    target = target_domain or domain(LABEL)
     if run(["launchctl", "print", target], check=False, capture=True).returncode != 0:
         # Checked before anything is unloaded: a running job stays up.
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target)
     boot_out(LABEL)
-    run(["launchctl", "bootstrap", target, str(destination)])
+    completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
+    if completed.returncode != 0:
+        if target != gui_domain():
+            fail("launchctl bootstrap %s failed: %s" % (target, (completed.stdout or "").strip()))
+        warn("launchctl bootstrap %s failed (%s); installing into %s" % (target, (completed.stdout or "").strip(), user_domain()))
+        target = user_domain()
+        with destination.open("rb") as handle:
+            spec = plistlib.load(handle)
+        spec["LimitLoadToSessionType"] = session_type(target)
+        write_plist(spec, destination)
+        run(["launchctl", "bootstrap", target, str(destination)])
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target, LABEL)])
+    return target
 
 
 # ------------------------------------------------------------------ preflight
@@ -1093,7 +1114,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     live_venv = plist_venv(destination)  # read before the new plist replaces it
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
     # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
-    target = plist_domain(destination) if args.no_launchctl else install_domain()
+    target = plist_domain(destination) if args.no_launchctl else domain(LABEL)
     write_plist(build_plist(root, venv_dir, settings_file, target), destination)
     info("launchd job written: %s" % destination)
 

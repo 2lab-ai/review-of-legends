@@ -105,11 +105,12 @@ ensure_dirs() {
     fi
 }
 
-# launchd domains. A job runs in the console login's gui/ domain, or, on a host
-# nobody is logged into at the console, in the per-user background user/
-# domain (the deploy workflow's verify step uses the same rule). A job loaded
-# in user/ makes "bootstrap gui/" fail with error 5, so every restart unloads
-# it from both.
+# launchd domains. A job that is loaded stays in its domain: on a host kept
+# running with nobody logged in, the jobs live in the per-user background user/
+# domain and must survive a console login coming and going. A job loaded
+# nowhere goes to the console login's gui/ domain when there is one, else to
+# user/. A job loaded in user/ makes "bootstrap gui/" fail with error 5, so
+# every restart unloads it from both.
 install_domain() {
     if launchctl print "$GUI_DOMAIN" >/dev/null 2>&1; then
         echo "$GUI_DOMAIN"
@@ -300,13 +301,26 @@ cmd_install() {
     ensure_dirs
     refuse_other_jobs_for_root
     local domain
-    domain="$(install_domain)"
+    domain="$(loaded_domain "$LABEL")"
+    [[ -n "$domain" ]] || domain="$(install_domain)"
     generate_plist "$domain" > "$PLIST"
     chmod 600 "$PLIST"
 
     boot_out "$LABEL"
 
-    launchctl bootstrap "$domain" "$PLIST"
+    if ! launchctl bootstrap "$domain" "$PLIST"; then
+        if [[ "$domain" != "$GUI_DOMAIN" ]]; then
+            err "launchctl bootstrap $domain failed"
+            return 1
+        fi
+        # A process in the background session (a deploy runner started before
+        # anyone logged in) cannot reach gui/ even while a console login exists.
+        warn "launchctl bootstrap $GUI_DOMAIN failed; installing into $USER_DOMAIN"
+        domain="$USER_DOMAIN"
+        generate_plist "$domain" > "$PLIST"
+        chmod 600 "$PLIST"
+        launchctl bootstrap "$domain" "$PLIST"
+    fi
     launchctl kickstart -k "$domain/$LABEL"
     sleep 2
 
