@@ -239,8 +239,45 @@ def plist_path() -> Path:
     return launch_agents_dir() / ("%s.plist" % LABEL)
 
 
-def domain() -> str:
+def gui_domain() -> str:
     return "gui/%d" % os.getuid()
+
+
+def user_domain() -> str:
+    return "user/%d" % os.getuid()
+
+
+def install_domain() -> str:
+    """The launchd domain a job is installed into: the console login's ``gui/``
+    domain when the host has one, else the per-user background ``user/`` domain
+    (a host nobody is logged into at the console). The deploy workflow's verify
+    step looks for the daemon by the same rule."""
+    completed = run(["launchctl", "print", gui_domain()], check=False, capture=True)
+    return gui_domain() if completed.returncode == 0 else user_domain()
+
+
+def loaded_domains(label: str) -> List[str]:
+    """The domains ``label`` is loaded in now. A job a person loaded by hand
+    into ``user/`` blocks ``bootstrap`` into ``gui/`` (launchctl error 5), so
+    every restart boots it out of both."""
+    return [
+        candidate
+        for candidate in (gui_domain(), user_domain())
+        if run(["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True).returncode == 0
+    ]
+
+
+def domain(label: Optional[str] = None) -> str:
+    """Where ``label`` (default: the dashboard job) is loaded, else where it would be installed."""
+    loaded = loaded_domains(label or LABEL)
+    return loaded[0] if loaded else install_domain()
+
+
+def session_type(target_domain: str) -> Optional[str]:
+    """``LimitLoadToSessionType`` for a job in ``target_domain``: launchd refuses
+    a plist without ``Background`` in ``user/`` (error 5). A ``gui/`` job keeps
+    the default (``Aqua``), so it is never loaded a second time at boot."""
+    return "Background" if target_domain.startswith("user/") else None
 
 
 def read_version(root: Path) -> str:
@@ -408,12 +445,23 @@ def plist_venv(destination: Path) -> Optional[Path]:
     return python.parent.parent if python.parent.name == "bin" else None
 
 
+def plist_domain(destination: Path) -> str:
+    """The domain an installed plist was written for: ``user/`` when it is limited
+    to the ``Background`` session (session_type), else ``gui/``."""
+    try:
+        with destination.open("rb") as handle:
+            limit = plistlib.load(handle).get("LimitLoadToSessionType")
+    except Exception:  # noqa: BLE001 - unreadable plist: the default domain, as before
+        return gui_domain()
+    return user_domain() if limit == "Background" else gui_domain()
+
+
 def loaded_venv(label: str) -> Optional[Path]:
     """The venv of the job launchd has loaded now (``program = <venv>/bin/python`` in
     ``launchctl print``), or None when there is none or it cannot be read. Read
     before the plist is rewritten: ``install --no-launchctl`` changes the plist
     but not what launchd runs."""
-    completed = run(["launchctl", "print", "%s/%s" % (domain(), label)], check=False, capture=True)
+    completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True)
     if completed.returncode != 0:
         return None
     for line in (completed.stdout or "").splitlines():
@@ -614,9 +662,9 @@ def describe_unconfigured(path: Path) -> Optional[str]:
 # ---------------------------------------------------------------------- plist
 
 
-def build_plist(root: Path, venv_dir: Path, settings_file: Path) -> Dict[str, Any]:
+def build_plist(root: Path, venv_dir: Path, settings_file: Path, target_domain: Optional[str] = None) -> Dict[str, Any]:
     log_dir = root / "logs"
-    return {
+    spec: Dict[str, Any] = {
         "Label": LABEL,
         "ProgramArguments": [
             str(venv_python(venv_dir)),
@@ -638,6 +686,10 @@ def build_plist(root: Path, venv_dir: Path, settings_file: Path) -> Dict[str, An
         "StandardErrorPath": str(log_dir / "dashboard.err.log"),
         "ThrottleInterval": 10,
     }
+    limit = session_type(target_domain or gui_domain())
+    if limit:
+        spec["LimitLoadToSessionType"] = limit
+    return spec
 
 
 def write_plist(spec: Dict[str, Any], destination: Path) -> None:
@@ -655,7 +707,7 @@ def write_plist(spec: Dict[str, Any], destination: Path) -> None:
 
 
 def launchctl_state(label: str) -> Optional[str]:
-    completed = run(["launchctl", "print", "%s/%s" % (domain(), label)], check=False, capture=True)
+    completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True)
     if completed.returncode != 0:
         return None
     for line in (completed.stdout or "").splitlines():
@@ -667,7 +719,9 @@ def launchctl_state(label: str) -> Optional[str]:
 
 #: ``launchctl print`` wording when the job simply is not loaded. Anything else
 #: that makes launchctl fail is an *unknown* state, never a stopped one.
-NOT_LOADED_MARKERS = ("could not find service", "no such process", "no such file or directory")
+#: "could not find domain": ``launchctl print gui/<uid>/<label>`` on a host with
+#: no console login, which has no ``gui/`` domain, so nothing is loaded there.
+NOT_LOADED_MARKERS = ("could not find service", "no such process", "no such file or directory", "could not find domain")
 
 DAEMON_RUNNING = "running"
 DAEMON_STOPPED = "stopped"
@@ -678,16 +732,25 @@ def daemon_status() -> str:
     """Tri-state review-daemon status: running / stopped / unknown.
 
     "Stopped" is only returned when launchctl positively says the job is not
-    loaded. A launchctl error, a missing state line, or any other state is
-    ``unknown`` -- deploy decisions must never read "I could not tell" as "no
-    executor is running".
+    loaded in either domain it can run in (``gui/`` and ``user/``; a host with
+    no console login has no ``gui/`` domain at all). A launchctl error, a
+    missing state line, or any other state is ``unknown`` -- deploy decisions
+    must never read "I could not tell" as "no executor is running".
     """
-    completed = run(["launchctl", "print", "%s/%s" % (domain(), DAEMON_LABEL)], check=False, capture=True)
-    output = (completed.stdout or "").lower()
+    results = [_daemon_status_in(candidate) for candidate in (gui_domain(), user_domain())]
+    if DAEMON_RUNNING in results:
+        return DAEMON_RUNNING
+    if all(result == DAEMON_STOPPED for result in results):
+        return DAEMON_STOPPED
+    return DAEMON_UNKNOWN
+
+
+def _daemon_status_in(candidate: str) -> str:
+    """The daemon's status in one launchd domain (daemon_status)."""
+    completed = run(["launchctl", "print", "%s/%s" % (candidate, DAEMON_LABEL)], check=False, capture=True)
     if completed.returncode != 0:
-        if any(marker in output for marker in NOT_LOADED_MARKERS):
-            return DAEMON_STOPPED
-        return DAEMON_UNKNOWN
+        output = (completed.stdout or "").lower()
+        return DAEMON_STOPPED if any(marker in output for marker in NOT_LOADED_MARKERS) else DAEMON_UNKNOWN
     for line in (completed.stdout or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("state = "):
@@ -696,10 +759,24 @@ def daemon_status() -> str:
     return DAEMON_UNKNOWN
 
 
-def bootstrap_job(destination: Path) -> None:
-    run(["launchctl", "bootout", domain(), str(destination)], check=False, capture=True)
-    run(["launchctl", "bootstrap", domain(), str(destination)])
-    run(["launchctl", "kickstart", "-k", "%s/%s" % (domain(), LABEL)])
+def boot_out(label: str) -> None:
+    """Unload ``label`` from both domains. Not only from the ones ``launchctl
+    print`` names: a failed print must not leave a running job loaded."""
+    for candidate in (gui_domain(), user_domain()):
+        run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
+
+
+def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> None:
+    """(Re)start the job in ``target_domain`` (default: install_domain), after
+    unloading it from wherever it runs now. The plist must carry that domain's
+    session type (build_plist)."""
+    target = target_domain or install_domain()
+    if run(["launchctl", "print", target], check=False, capture=True).returncode != 0:
+        # Checked before anything is unloaded: a running job stays up.
+        fail("launchd domain %s does not exist here; run install to write the plist for this host" % target)
+    boot_out(LABEL)
+    run(["launchctl", "bootstrap", target, str(destination)])
+    run(["launchctl", "kickstart", "-k", "%s/%s" % (target, LABEL)])
 
 
 # ------------------------------------------------------------------ preflight
@@ -1015,13 +1092,15 @@ def cmd_install(args: argparse.Namespace) -> int:
     destination = plist_path()
     live_venv = plist_venv(destination)  # read before the new plist replaces it
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
-    write_plist(build_plist(root, venv_dir, settings_file), destination)
+    # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
+    target = plist_domain(destination) if args.no_launchctl else install_domain()
+    write_plist(build_plist(root, venv_dir, settings_file, target), destination)
     info("launchd job written: %s" % destination)
 
     if args.no_launchctl:
         info("--no-launchctl: plist written, job not (re)started")
     else:
-        bootstrap_job(destination)
+        bootstrap_job(destination, target)
         deadline = time.time() + args.timeout
         state = None
         while time.time() < deadline:
@@ -1183,21 +1262,20 @@ def cmd_start(args: argparse.Namespace) -> int:
     destination = plist_path()
     if not destination.is_file():
         fail("%s not found; run install first" % destination)
-    bootstrap_job(destination)
+    bootstrap_job(destination, plist_domain(destination))
     info("%s started" % LABEL)
     return 0
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    destination = plist_path()
-    run(["launchctl", "bootout", domain(), str(destination)], check=False, capture=True)
+    boot_out(LABEL)
     info("%s stopped" % LABEL)
     return 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
     destination = plist_path()
-    run(["launchctl", "bootout", domain(), str(destination)], check=False, capture=True)
+    boot_out(LABEL)
     if destination.exists():
         destination.unlink()
     info("%s uninstalled" % LABEL)
