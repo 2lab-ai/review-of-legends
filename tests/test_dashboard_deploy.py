@@ -145,6 +145,111 @@ class ServiceShContractTest(unittest.TestCase):
         self.assertIn("dashboard_cmd start", helper)
 
 
+#: A launchctl stand-in with state: which domain/label pairs are loaded, and
+#: whether the host has a console login (a gui/ domain). Every call is logged.
+FAKE_LAUNCHCTL = r"""#!/bin/sh
+state="$FAKE_LAUNCHD"
+echo "$@" >> "$state/log"
+key=$(printf '%s' "$2" | tr '/' '_')
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/*|user/*/*)
+        if [ -f "$state/$key" ]; then printf '\tstate = running\n\tpid = 42\n'; exit 0; fi
+        echo "Could not find service"; exit 113 ;;
+      gui/*) [ -f "$state/gui" ] && exit 0; echo "Could not find domain"; exit 112 ;;
+      *) exit 0 ;;
+    esac ;;
+  bootout) rm -f "$state/$key"; exit 0 ;;
+  bootstrap)
+    label=$(basename "$3" .plist)
+    case "$2" in gui/*) [ -f "$state/gui" ] || exit 5 ;; esac
+    touch "$state/$(printf '%s/%s' "$2" "$label" | tr '/' '_')"; exit 0 ;;
+  *) exit 0 ;;
+esac
+"""
+
+
+class ServiceShDomainTest(unittest.TestCase):
+    """service.sh install and stop with the job in gui/ or user/ (a fake launchctl)."""
+
+    LABEL = "ai.2lab.review-of-legends"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root = base / "tree"
+        (self.root / "config").mkdir(parents=True)
+        shutil.copy(SERVICE_SH, self.root / "service.sh")
+        self.home = base / "home"
+        self.home.mkdir()
+        self.state = base / "launchd"
+        self.state.mkdir()
+        fake_bin = base / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "launchctl").write_text(FAKE_LAUNCHCTL, encoding="utf-8")
+        (fake_bin / "launchctl").chmod(0o755)
+        (fake_bin / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (fake_bin / "sleep").chmod(0o755)
+        keys = ("ROL_SERVICE_LABEL", "ROL_DASHBOARD_LABEL", "ROL_DASHBOARD_OWNER",
+                "ROL_DASHBOARD_VIEWER_DOMAINS", "ROL_DASHBOARD_PUBLIC_URL")
+        self.env = {k: v for k, v in os.environ.items() if k not in keys}
+        self.env.update(HOME=str(self.home), FAKE_LAUNCHD=str(self.state),
+                        PATH="%s:%s" % (fake_bin, os.environ.get("PATH", "")))
+        self.uid = os.getuid()
+
+    def loaded(self, domain: str) -> None:
+        (self.state / ("%s_%d_%s" % (domain, self.uid, self.LABEL))).touch()
+
+    def is_loaded(self, domain: str) -> bool:
+        return (self.state / ("%s_%d_%s" % (domain, self.uid, self.LABEL))).exists()
+
+    def service(self, command: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(self.root / "service.sh"), command], env=self.env,
+                              capture_output=True, text=True, check=False)
+
+    def log(self) -> list:
+        path = self.state / "log"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def plist(self) -> str:
+        return (self.home / "Library" / "LaunchAgents" / ("%s.plist" % self.LABEL)).read_text(encoding="utf-8")
+
+    def test_install_moves_a_job_loaded_in_user_to_gui(self) -> None:
+        # The failed deploys: "bootstrap gui/<uid>" while the job is loaded in user/<uid> is launchctl error 5.
+        (self.state / "gui").touch()
+        self.loaded("user")
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        log = self.log()
+        self.assertLess(log.index("bootout user/%d/%s" % (self.uid, self.LABEL)),
+                        next(i for i, line in enumerate(log) if line.startswith("bootstrap gui/%d " % self.uid)))
+        self.assertTrue(self.is_loaded("gui"))
+        self.assertFalse(self.is_loaded("user"), "loaded once, in gui/ only")
+        self.assertNotIn("LimitLoadToSessionType", self.plist(), "a gui/ job keeps the default (Aqua)")
+
+    def test_install_on_a_host_with_no_console_login_uses_user(self) -> None:
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        self.assertTrue(self.is_loaded("user"))
+        self.assertIn("<key>LimitLoadToSessionType</key>\n  <string>Background</string>", self.plist())
+        if shutil.which("plutil"):
+            plist = self.home / "Library" / "LaunchAgents" / ("%s.plist" % self.LABEL)
+            subprocess.run(["plutil", "-lint", str(plist)], check=True, capture_output=True)
+
+    def test_stop_finds_the_job_in_user(self) -> None:
+        (self.state / "gui").touch()
+        self.loaded("user")
+        result = self.service("stop")
+        self.assertIn("Service stopped", result.stdout, result.stdout + result.stderr)
+        self.assertFalse(self.is_loaded("user"))
+
+    def test_status_commands_never_touch_launchd_for_labels(self) -> None:
+        self.assertEqual(0, self.service("labels").returncode)
+        self.assertEqual([], self.log())
+
+
 # ------------------------------------------------------------- dashboard-ci.py
 
 
@@ -717,6 +822,94 @@ class DaemonStatusTest(unittest.TestCase):
     def test_other_states_are_unknown_not_stopped(self) -> None:
         self.assertEqual(mod.DAEMON_UNKNOWN, self._status(0, "\tstate = waiting\n"))
 
+    def _status_by_domain(self, answers: dict) -> str:
+        def fake_run(cmd, check=True, capture=False):
+            code, stdout = answers[cmd[2].rsplit("/", 1)[0]]
+            return subprocess.CompletedProcess(list(cmd), code, stdout=stdout, stderr="")
+
+        with mock.patch.object(mod, "run", side_effect=fake_run):
+            return mod.daemon_status()
+
+    def test_a_daemon_loaded_in_the_user_domain_is_running(self) -> None:
+        # A job loaded by hand into user/ while the console login's gui/ exists (launchctl's own wording).
+        not_here = (113, 'Bad request.\nCould not find service "x" in domain for user gui: 501\n')
+        running = (0, "\tstate = running\n\tpid = 42\n")
+        self.assertEqual(mod.DAEMON_RUNNING, self._status_by_domain({mod.gui_domain(): not_here, mod.user_domain(): running}))
+
+    def test_a_host_with_no_console_login_has_no_gui_domain(self) -> None:
+        no_gui = (112, "Bad request.\nCould not find domain for user gui: 501\n")
+        not_loaded = (113, 'Bad request.\nCould not find service "x" in domain for uid: 501\n')
+        self.assertEqual(mod.DAEMON_STOPPED, self._status_by_domain({mod.gui_domain(): no_gui, mod.user_domain(): not_loaded}))
+        running = (0, "\tstate = running\n\tpid = 42\n")
+        self.assertEqual(mod.DAEMON_RUNNING, self._status_by_domain({mod.gui_domain(): no_gui, mod.user_domain(): running}))
+
+    def test_an_error_in_either_domain_is_unknown(self) -> None:
+        not_loaded = (113, "Could not find service\n")
+        error = (1, "Could not print domain: 1: Operation not permitted\n")
+        self.assertEqual(mod.DAEMON_UNKNOWN, self._status_by_domain({mod.gui_domain(): not_loaded, mod.user_domain(): error}))
+
+
+class LaunchdDomainTest(unittest.TestCase):
+    """Where a job is (re)started: gui/ when the host has a console login, else user/."""
+
+    def setUp(self) -> None:
+        self.calls = []
+        self.loaded = set()  # "domain/label" pairs launchd has loaded
+        self.gui = True
+
+    def fake_run(self, cmd, check=True, capture=False):
+        cmd = [str(part) for part in cmd]
+        self.calls.append(cmd)
+        code = 0
+        if cmd[1] == "print":
+            target = cmd[2]
+            if target == mod.gui_domain():
+                code = 0 if self.gui else 112
+            else:
+                code = 0 if target in self.loaded else 113
+        elif cmd[1] == "bootout":
+            self.loaded.discard(cmd[2])
+        elif cmd[1] == "bootstrap":
+            self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
+        return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+
+    def restart(self, destination: Path, target=None):
+        with mock.patch.object(mod, "run", side_effect=self.fake_run):
+            mod.bootstrap_job(destination, target)
+
+    def test_a_job_loaded_by_hand_in_user_moves_to_gui(self) -> None:
+        # The failed deploys: "bootstrap gui/<uid>" while the job is loaded in user/<uid> is launchctl error 5.
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.restart(Path("/tmp/job.plist"))
+        self.assertIn(["launchctl", "bootout", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls)
+        bootout = self.calls.index(["launchctl", "bootout", "%s/%s" % (mod.user_domain(), mod.LABEL)])
+        bootstrap = self.calls.index(["launchctl", "bootstrap", mod.gui_domain(), "/tmp/job.plist"])
+        self.assertLess(bootout, bootstrap)
+        self.assertEqual({"%s/%s" % (mod.gui_domain(), mod.LABEL)}, self.loaded, "loaded once, in gui/ only")
+
+    def test_a_host_with_no_console_login_installs_into_user(self) -> None:
+        self.gui = False
+        self.assertEqual(mod.user_domain(), self.installed_domain())
+        self.restart(Path("/tmp/job.plist"))
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def installed_domain(self) -> str:
+        with mock.patch.object(mod, "run", side_effect=self.fake_run):
+            return mod.install_domain()
+
+    def test_a_user_domain_plist_is_limited_to_the_background_session(self) -> None:
+        root = Path("/opt/review-of-legends/main")
+        gui = mod.build_plist(root, root / "venv", root / "settings.json", mod.gui_domain())
+        user = mod.build_plist(root, root / "venv", root / "settings.json", mod.user_domain())
+        self.assertNotIn("LimitLoadToSessionType", gui, "a gui/ job keeps the default (Aqua)")
+        self.assertEqual("Background", user["LimitLoadToSessionType"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for spec, expected in ((gui, mod.gui_domain()), (user, mod.user_domain())):
+                destination = Path(tmp) / "job.plist"
+                mod.write_plist(spec, destination)
+                self.assertEqual(expected, mod.plist_domain(destination))
+            self.assertEqual(mod.gui_domain(), mod.plist_domain(Path(tmp) / "missing.plist"))
+
 
 class DrainPreflightTest(unittest.TestCase):
     """Pause the executor first, then wait for the review to finish itself."""
@@ -1090,7 +1283,8 @@ class InstallFlowTest(unittest.TestCase):
         self.assertTrue(any(cmd[1] == "bootstrap" for cmd in launchctl))
         self.assertTrue(any(cmd[1] == "kickstart" for cmd in launchctl))
         joined = " ".join(" ".join(cmd) for cmd in launchctl)
-        self.assertNotIn("%s/%s " % (mod.domain(), mod.DAEMON_LABEL), joined + " ")
+        for domain in (mod.gui_domain(), mod.user_domain()):
+            self.assertNotIn("bootout %s/%s " % (domain, mod.DAEMON_LABEL), joined + " ")
 
     def test_install_fails_when_job_never_reaches_running(self) -> None:
         # No credentials are provisioned in this tmp home, so the failure must

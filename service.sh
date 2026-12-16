@@ -79,7 +79,8 @@ LOG_DIR="$ROOT/logs"
 OUT_LOG="$LOG_DIR/service.out.log"
 ERR_LOG="$LOG_DIR/service.err.log"
 STATE="$DATA_DIR/state.json"
-DOMAIN="gui/$(id -u)"
+GUI_DOMAIN="gui/$(id -u)"
+USER_DOMAIN="user/$(id -u)"
 
 COMMAND="${1:-}"
 shift 2>/dev/null || true
@@ -104,20 +105,68 @@ ensure_dirs() {
     fi
 }
 
+# launchd domains. A job runs in the console login's gui/ domain, or, on a host
+# nobody is logged into at the console, in the per-user background user/
+# domain (the deploy workflow's verify step uses the same rule). A job loaded
+# in user/ makes "bootstrap gui/" fail with error 5, so every restart unloads
+# it from both.
+install_domain() {
+    if launchctl print "$GUI_DOMAIN" >/dev/null 2>&1; then
+        echo "$GUI_DOMAIN"
+    else
+        echo "$USER_DOMAIN"
+    fi
+}
+
+# The domain label $1 is loaded in now; nothing when it is not loaded.
+loaded_domain() {
+    local candidate
+    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
+        if launchctl print "$candidate/$1" >/dev/null 2>&1; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+}
+
+# Unload label $1 from every domain it is loaded in.
+boot_out() {
+    local candidate
+    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
+        launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
+    done
+}
+
+# The domain the installed plist was written for: user/ when it is limited to
+# the Background session (generate_plist), else gui/.
+plist_domain() {
+    if grep -q '<string>Background</string>' "$PLIST" 2>/dev/null; then
+        echo "$USER_DOMAIN"
+    else
+        echo "$GUI_DOMAIN"
+    fi
+}
+
 is_loaded() {
-    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
+    [[ -n "$(loaded_domain "$LABEL")" ]]
+}
+
+print_job() {
+    local where
+    where="$(loaded_domain "$1")"
+    [[ -n "$where" ]] && launchctl print "$where/$1" 2>/dev/null
 }
 
 is_running() {
-    launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -qE '^[[:space:]]*state = running$'
+    print_job "$LABEL" | grep -qE '^[[:space:]]*state = running$'
 }
 
 get_pid() {
-    launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}'
+    print_job "$LABEL" | awk '/^[[:space:]]*pid = / {print $3; exit}'
 }
 
 dashboard_is_running() {
-    launchctl print "$DOMAIN/$DASHBOARD_LABEL" 2>/dev/null | grep -qE '^[[:space:]]*state = running$'
+    print_job "$DASHBOARD_LABEL" | grep -qE '^[[:space:]]*state = running$'
 }
 
 # /usr/bin/python3 on purpose: the installer is the thing that *creates* the
@@ -166,6 +215,17 @@ generate_plist() {
   <string>$ERR_LOG</string>
   <key>ThrottleInterval</key>
   <integer>10</integer>
+EOF
+    # launchd refuses a plist without the Background session type in user/
+    # (error 5). A gui/ job keeps the default (Aqua), so it is never loaded a
+    # second time, into user/, at boot.
+    if [[ "${1:-}" == "$USER_DOMAIN" ]]; then
+        cat <<EOF
+  <key>LimitLoadToSessionType</key>
+  <string>Background</string>
+EOF
+    fi
+    cat <<EOF
 </dict>
 </plist>
 EOF
@@ -239,13 +299,15 @@ cmd_install() {
     info "Installing $LABEL as LaunchAgent..."
     ensure_dirs
     refuse_other_jobs_for_root
-    generate_plist > "$PLIST"
+    local domain
+    domain="$(install_domain)"
+    generate_plist "$domain" > "$PLIST"
     chmod 600 "$PLIST"
 
-    launchctl bootout "$DOMAIN" "$PLIST" >/dev/null 2>&1 || true
+    boot_out "$LABEL"
 
-    launchctl bootstrap "$DOMAIN" "$PLIST"
-    launchctl kickstart -k "$DOMAIN/$LABEL"
+    launchctl bootstrap "$domain" "$PLIST"
+    launchctl kickstart -k "$domain/$LABEL"
     sleep 2
 
     if is_running; then
@@ -269,7 +331,7 @@ cmd_install() {
 cmd_uninstall() {
     info "Uninstalling $LABEL..."
     dashboard_cmd uninstall || warn "dashboard uninstall reported a problem; continuing"
-    launchctl bootout "$DOMAIN" "$PLIST" >/dev/null 2>&1 || true
+    boot_out "$LABEL"
     rm -f "$PLIST"
     ok "Service uninstalled"
     # Nothing under data/ is removed: state.json is the idempotency ledger and
@@ -301,10 +363,13 @@ cmd_start() {
         err "Plist not found. Run './service.sh install' first."
         return 1
     fi
-    if ! is_loaded; then
-        launchctl bootstrap "$DOMAIN" "$PLIST"
+    local domain
+    domain="$(loaded_domain "$LABEL")"
+    if [[ -z "$domain" ]]; then
+        domain="$(plist_domain)"
+        launchctl bootstrap "$domain" "$PLIST"
     fi
-    launchctl kickstart -k "$DOMAIN/$LABEL"
+    launchctl kickstart -k "$domain/$LABEL"
     sleep 2
     if is_running; then
         ok "Service started (PID: $(get_pid))"
@@ -325,7 +390,7 @@ cmd_stop() {
         warn "Service is not loaded"
         return 0
     fi
-    launchctl bootout "$DOMAIN" "$PLIST" >/dev/null 2>&1 || true
+    boot_out "$LABEL"
     sleep 2
     if ! is_loaded; then
         ok "Service stopped"

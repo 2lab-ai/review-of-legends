@@ -1782,6 +1782,15 @@ Everything that names a host, a company or a person is configuration, never code
 `./install.sh` refuses to install when another LaunchAgent already runs from the same tree (two
 daemons on one tree would post every review twice): uninstall the other job first.
 
+Both jobs (the daemon and the dashboard) are installed into the launchd domain of the console
+login, `gui/<uid>`, when the host has one, and into the per-user background domain `user/<uid>`
+when nobody is logged in at the console (then their plists carry `LimitLoadToSessionType`
+`Background`, which launchd requires there). A deployment's verify step finds them by the same
+rule. Every install, stop and uninstall first unloads the job from both domains: a job
+loaded by hand into `user/<uid>` would otherwise make the install's `launchctl bootstrap gui/<uid>`
+fail (`Bootstrap failed: 5: Input/output error`). The drain below counts the daemon as running
+when it runs in either domain.
+
 A deployment repository can automate the steps: pin a released commit of this repository, copy its
 own `config/reviewer.json` and `config/deploy.env` over the tree, run the test suite with the
 host's `/usr/bin/python3`, drain (below), sync the tree with `data/` and `logs/` excluded, and run
