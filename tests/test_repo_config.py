@@ -81,9 +81,11 @@ class NestingTest(unittest.TestCase):
 
     def test_an_unterminated_string_full_of_escaped_quotes_is_one_linear_pass(self) -> None:
         text = '{"_n": "' + '\\"' * 30000  # 60,000 characters, never closed
-        started = time.monotonic()
+        # CPU time, not wall time: a busy runner must not fail this. One pass takes
+        # milliseconds; a rescan per quote takes minutes.
+        started = time.process_time()
         self.assertFalse(scope.json_text_deeper_than(text, scope.JSON_MAX_DEPTH))
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 2.0)
         with self.assertRaisesRegex(ValueError, "not valid JSON"):
             scope.parse_repo_config(text)
 
