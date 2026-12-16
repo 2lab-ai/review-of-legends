@@ -66,6 +66,18 @@ class ParseRepoConfigTest(unittest.TestCase):
                 scope.parse_repo_config(text)
 
 
+class NestingTest(unittest.TestCase):
+    def test_depth_is_counted_without_recursion(self) -> None:
+        self.assertFalse(scope.nested_deeper_than({"generated": ["a"]}, 2))
+        self.assertTrue(scope.nested_deeper_than({"generated": [["a"]]}, 2))
+        self.assertFalse(scope.nested_deeper_than("text", 0))
+        deep = []
+        for _ in range(100000):  # far past any recursion limit
+            deep = [deep]
+        self.assertTrue(scope.nested_deeper_than(deep, scope.JSON_MAX_DEPTH))
+        self.assertFalse(scope.nested_deeper_than(deep, 100001))
+
+
 class SettingsMergeTest(unittest.TestCase):
     def test_generated_globs_add_up_and_exclude_comments_follows_the_last_layer(self) -> None:
         config = {"review_scope": {"generated": ["global/**"],

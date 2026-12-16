@@ -489,6 +489,25 @@ def _block(raw: Any, where: str) -> dict[str, Any]:
     return block
 
 
+#: JSON nested deeper than this is refused. Python up to 3.13 raised
+#: RecursionError on such input; 3.14 parses it, so the depth is checked here.
+JSON_MAX_DEPTH = 100
+
+
+def nested_deeper_than(value: Any, limit: int) -> bool:
+    """Whether parsed JSON nests lists and objects more than ``limit`` levels deep.
+    Iterative, so it cannot itself run out of stack."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > limit:
+                return True
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
 def parse_repo_config(text: str) -> dict[str, Any]:
     """The scope keys of a repository's ``.github/rol.config`` (a JSON object), checked.
 
@@ -506,6 +525,8 @@ def parse_repo_config(text: str) -> dict[str, Any]:
         raise ValueError(f"{where} is not valid JSON ({exc})") from None
     except RecursionError:
         raise ValueError(f"{where} is nested too deeply") from None
+    if nested_deeper_than(raw, JSON_MAX_DEPTH):
+        raise ValueError(f"{where} is nested too deeply")
     if not isinstance(raw, dict):
         raise ValueError(f"{where} must be a JSON object")
     unknown = sorted(str(key) for key in raw if not str(key).startswith("_") and key not in REPO_CONFIG_KEYS)

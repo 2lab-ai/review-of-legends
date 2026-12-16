@@ -1081,6 +1081,8 @@ def fetch_model_catalog_ids(base_url: str) -> list[str]:
         payload = json.loads(body.decode("utf-8"))
     except RecursionError:
         raise ValueError("the llmux model catalog is nested too deeply") from None
+    if review_scope.nested_deeper_than(payload, review_scope.JSON_MAX_DEPTH):
+        raise ValueError("the llmux model catalog is nested too deeply")
     rows = payload.get("models") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise ValueError("the llmux model catalog has an unexpected shape")
