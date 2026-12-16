@@ -287,6 +287,22 @@ class FetchModelCatalogTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 svc.fetch_model_catalog_ids(server.url)
 
+    def test_the_catalog_depth_limit_is_100_levels_and_counts_replaced_members(self) -> None:
+        def catalog(levels: int) -> bytes:
+            # {"models": [{"id": "m", "x": [[...]]}]}: 3 levels plus the nested lists.
+            return b'{"models": [{"id": "m", "x": ' + b"[" * (levels - 3) + b"]" * (levels - 3) + b"}]}"
+
+        with CatalogServer(catalog(100)) as server:
+            self.assertEqual(["m"], svc.fetch_model_catalog_ids(server.url))
+        wide = b'{"models": [' + b",".join(b'{"id": "m%d"}' % i for i in range(150)) + b"]}"
+        with CatalogServer(wide) as server:
+            self.assertEqual(["m%d" % i for i in range(150)], svc.fetch_model_catalog_ids(server.url))
+        # 101 levels in a member a duplicate key replaces: past the limit, below old decoders' recursion limit.
+        for body in (catalog(101), b'{"models": ' + b"[" * 100 + b"]" * 100 + b', "models": []}'):
+            with self.subTest(body=body[:40]), CatalogServer(body) as server:
+                with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                    svc.fetch_model_catalog_ids(server.url)
+
     def test_a_worker_that_connects_after_the_deadline_closes_its_own_socket(self) -> None:
         import threading
         import time as clock
