@@ -493,25 +493,39 @@ def _block(raw: Any, where: str) -> dict[str, Any]:
 #: RecursionError on such input; 3.14 parses it, so the depth is checked here.
 JSON_MAX_DEPTH = 100
 
-#: A JSON string (skipped whole, so brackets inside it do not count) or one bracket.
-_JSON_DEPTH_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.S)
+#: The only characters the depth count reads: brackets, and what opens, closes
+#: or escapes inside a string. A character class never backtracks, so the scan
+#: is one linear pass even over an unterminated string.
+_JSON_DEPTH_CHARS = re.compile(r'[\[\]{}"\\]')
 
 
 def json_text_deeper_than(text: str, limit: int) -> bool:
     """Whether JSON text opens more than ``limit`` lists and objects inside each other.
 
     Read from the text, before ``json.loads``: the whole input counts (a
-    member a later duplicate key replaces too), memory stays constant, and
-    nothing recurses. Text that is not valid JSON is left to ``json.loads``.
+    member a later duplicate key replaces too), memory stays constant, nothing
+    recurses, and the time is linear in the text. Brackets inside strings do
+    not count. Text that is not valid JSON is left to ``json.loads``.
     """
     depth = 0
-    for match in _JSON_DEPTH_TOKENS.finditer(text):
-        token = match.group()
-        if token in ("[", "{"):
+    in_string = False
+    escaped_at = -1  # the index a backslash in a string escapes
+    for match in _JSON_DEPTH_CHARS.finditer(text):
+        at, char = match.start(), match.group()
+        if in_string:
+            if at == escaped_at:
+                continue
+            if char == "\\":
+                escaped_at = at + 1
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
             depth += 1
             if depth > limit:
                 return True
-        elif token in ("]", "}"):
+        elif char in "]}":
             depth -= 1
     return False
 

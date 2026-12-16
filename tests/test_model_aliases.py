@@ -294,7 +294,11 @@ class FetchModelCatalogTest(unittest.TestCase):
 
         with CatalogServer(catalog(100)) as server:
             self.assertEqual(["m"], svc.fetch_model_catalog_ids(server.url))
-        for body in (catalog(101), b'{"models": ' + b"[" * 2000 + b"]" * 2000 + b', "models": []}'):
+        wide = b'{"models": [' + b",".join(b'{"id": "m%d"}' % i for i in range(150)) + b"]}"
+        with CatalogServer(wide) as server:
+            self.assertEqual(["m%d" % i for i in range(150)], svc.fetch_model_catalog_ids(server.url))
+        # 101 levels in a member a duplicate key replaces: past the limit, below old decoders' recursion limit.
+        for body in (catalog(101), b'{"models": ' + b"[" * 100 + b"]" * 100 + b', "models": []}'):
             with self.subTest(body=body[:40]), CatalogServer(body) as server:
                 with self.assertRaisesRegex(ValueError, "nested too deeply"):
                     svc.fetch_model_catalog_ids(server.url)

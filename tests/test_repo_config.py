@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -70,9 +71,21 @@ class NestingTest(unittest.TestCase):
     def test_depth_is_read_from_the_text(self) -> None:
         self.assertFalse(scope.json_text_deeper_than('{"generated": ["a"]}', 2))
         self.assertTrue(scope.json_text_deeper_than('{"generated": [["a"]]}', 2))
-        # Brackets inside strings, escaped quotes included, are not nesting.
+        # Brackets inside strings, escaped quotes and backslashes included, are not nesting.
         self.assertFalse(scope.json_text_deeper_than('{"generated": ["[[[{{\\"[["]}', 2))
+        self.assertFalse(scope.json_text_deeper_than('{"generated": ["a\\\\", "[[["]}', 2))
+        self.assertTrue(scope.json_text_deeper_than('{"g": ["a\\\\"], "h": [[1]]}', 2))
         self.assertTrue(scope.json_text_deeper_than("[" * 100000 + "]" * 100000, scope.JSON_MAX_DEPTH))
+        # Siblings are width, not depth.
+        self.assertFalse(scope.json_text_deeper_than("[" + ",".join(["[1]"] * 500) + "]", 2))
+
+    def test_an_unterminated_string_full_of_escaped_quotes_is_one_linear_pass(self) -> None:
+        text = '{"_n": "' + '\\"' * 30000  # 60,000 characters, never closed
+        started = time.monotonic()
+        self.assertFalse(scope.json_text_deeper_than(text, scope.JSON_MAX_DEPTH))
+        self.assertLess(time.monotonic() - started, 1.0)
+        with self.assertRaisesRegex(ValueError, "not valid JSON"):
+            scope.parse_repo_config(text)
 
     def test_the_limit_is_100_levels_at_the_repository_config(self) -> None:
         def nested(levels: int) -> str:
@@ -83,7 +96,8 @@ class NestingTest(unittest.TestCase):
             scope.parse_repo_config(nested(101))
         # A member a later duplicate key replaces still counts.
         with self.assertRaisesRegex(ValueError, "nested too deeply"):
-            scope.parse_repo_config('{"_n": ' + "[" * 2000 + "]" * 2000 + ', "_n": [], "exclude_comments": true}')
+            # 101 levels: past the limit, below the recursion limit of the decoders up to 3.13.
+            scope.parse_repo_config('{"_n": ' + "[" * 100 + "]" * 100 + ', "_n": [], "exclude_comments": true}')
 
 
 class SettingsMergeTest(unittest.TestCase):
