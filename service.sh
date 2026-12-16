@@ -130,11 +130,24 @@ loaded_domain() {
     done
 }
 
-# Unload label $1 from every domain it is loaded in.
+# Unload label $1 from every domain it is loaded in, and wait until it is gone.
+# launchctl bootout returns while the job is still exiting (its SIGTERM
+# handler runs for seconds); bootstrapping the label before then fails with
+# "Bootstrap failed: 5: Input/output error". launchd kills a job that has not
+# exited 20 seconds after SIGTERM (ExitTimeOut), so 60 seconds is generous.
+BOOTOUT_WAIT_SECONDS=60
 boot_out() {
-    local candidate
+    local candidate waited=0
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
+    done
+    while [[ -n "$(loaded_domain "$1")" ]]; do
+        if (( waited >= BOOTOUT_WAIT_SECONDS )); then
+            err "$1 is still loaded ${waited}s after launchctl bootout"
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
     done
 }
 
@@ -404,9 +417,7 @@ cmd_stop() {
         warn "Service is not loaded"
         return 0
     fi
-    boot_out "$LABEL"
-    sleep 2
-    if ! is_loaded; then
+    if boot_out "$LABEL" && ! is_loaded; then
         ok "Service stopped"
     else
         err "Failed to stop service"

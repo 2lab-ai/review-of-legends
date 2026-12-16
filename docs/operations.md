@@ -1791,8 +1791,10 @@ to `user/<uid>`. A process in the background session (a deploy runner started be
 in) cannot bootstrap into `gui/<uid>` even while a console login exists
 (`Bootstrap failed: 5: Input/output error`); the install then puts the job in `user/<uid>`. A
 `user/` plist carries `LimitLoadToSessionType` `Background`, which launchd requires there. Every
-install, stop and uninstall first unloads the job from both domains, so it is loaded once; a
-restart checks that its target domain exists before it unloads anything. The drain below counts the
+install, stop and uninstall first unloads the job from both domains, so it is loaded once, and waits
+(up to 60 seconds) until launchd no longer lists it: `launchctl bootout` returns while the job is
+still exiting, and a `bootstrap` of the same label before then fails with error 5. A restart checks
+that its target domain exists before it unloads anything. The drain below counts the
 daemon as running when it runs in either domain, and a deployment's verify step should look for it
 in both.
 

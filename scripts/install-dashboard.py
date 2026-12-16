@@ -763,11 +763,26 @@ def _daemon_status_in(candidate: str) -> str:
     return DAEMON_UNKNOWN
 
 
+#: How long boot_out waits for a job to finish exiting. launchd kills a job
+#: that has not exited 20 seconds after SIGTERM (ExitTimeOut).
+BOOTOUT_WAIT_SECONDS = 60
+
+
 def boot_out(label: str) -> None:
-    """Unload ``label`` from both domains. Not only from the ones ``launchctl
-    print`` names: a failed print must not leave a running job loaded."""
+    """Unload ``label`` from both domains, and wait until it is gone.
+
+    Both domains, not only the ones ``launchctl print`` names: a failed print
+    must not leave a running job loaded. ``launchctl bootout`` returns while
+    the job is still exiting; bootstrapping the label before it is gone fails
+    with "Bootstrap failed: 5: Input/output error".
+    """
     for candidate in (gui_domain(), user_domain()):
         run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
+    deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
+    while loaded_domains(label):
+        if time.monotonic() >= deadline:
+            fail("%s is still loaded %ds after launchctl bootout" % (label, BOOTOUT_WAIT_SECONDS))
+        time.sleep(1)
 
 
 def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> str:
