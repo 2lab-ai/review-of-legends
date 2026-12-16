@@ -367,6 +367,8 @@ a JSON object at `.github/rol.config`:
   same.
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
+- The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is
+  named as unusable and not used.
 
 **Comment text** (`exclude_comments`). The agents' prompt says this repository's reviews leave
 comments out: no finding on comment wording, typos, or comments that are missing or out of date. The

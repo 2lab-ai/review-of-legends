@@ -493,18 +493,26 @@ def _block(raw: Any, where: str) -> dict[str, Any]:
 #: RecursionError on such input; 3.14 parses it, so the depth is checked here.
 JSON_MAX_DEPTH = 100
 
+#: A JSON string (skipped whole, so brackets inside it do not count) or one bracket.
+_JSON_DEPTH_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.S)
 
-def nested_deeper_than(value: Any, limit: int) -> bool:
-    """Whether parsed JSON nests lists and objects more than ``limit`` levels deep.
-    Iterative, so it cannot itself run out of stack."""
-    stack = [(value, 1)]
-    while stack:
-        item, depth = stack.pop()
-        if isinstance(item, (dict, list)):
+
+def json_text_deeper_than(text: str, limit: int) -> bool:
+    """Whether JSON text opens more than ``limit`` lists and objects inside each other.
+
+    Read from the text, before ``json.loads``: the whole input counts (a
+    member a later duplicate key replaces too), memory stays constant, and
+    nothing recurses. Text that is not valid JSON is left to ``json.loads``.
+    """
+    depth = 0
+    for match in _JSON_DEPTH_TOKENS.finditer(text):
+        token = match.group()
+        if token in ("[", "{"):
+            depth += 1
             if depth > limit:
                 return True
-            children = item.values() if isinstance(item, dict) else item
-            stack.extend((child, depth + 1) for child in children)
+        elif token in ("]", "}"):
+            depth -= 1
     return False
 
 
@@ -519,14 +527,14 @@ def parse_repo_config(text: str) -> dict[str, Any]:
     def no_constant(name: str) -> Any:
         raise ValueError(f"{name} is not JSON")
 
+    if json_text_deeper_than(text, JSON_MAX_DEPTH):
+        raise ValueError(f"{where} is nested too deeply (more than {JSON_MAX_DEPTH} levels)")
     try:
         raw = json.loads(text, parse_constant=no_constant)
     except ValueError as exc:
         raise ValueError(f"{where} is not valid JSON ({exc})") from None
     except RecursionError:
         raise ValueError(f"{where} is nested too deeply") from None
-    if nested_deeper_than(raw, JSON_MAX_DEPTH):
-        raise ValueError(f"{where} is nested too deeply")
     if not isinstance(raw, dict):
         raise ValueError(f"{where} must be a JSON object")
     unknown = sorted(str(key) for key in raw if not str(key).startswith("_") and key not in REPO_CONFIG_KEYS)

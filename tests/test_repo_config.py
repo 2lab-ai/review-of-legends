@@ -67,15 +67,23 @@ class ParseRepoConfigTest(unittest.TestCase):
 
 
 class NestingTest(unittest.TestCase):
-    def test_depth_is_counted_without_recursion(self) -> None:
-        self.assertFalse(scope.nested_deeper_than({"generated": ["a"]}, 2))
-        self.assertTrue(scope.nested_deeper_than({"generated": [["a"]]}, 2))
-        self.assertFalse(scope.nested_deeper_than("text", 0))
-        deep = []
-        for _ in range(100000):  # far past any recursion limit
-            deep = [deep]
-        self.assertTrue(scope.nested_deeper_than(deep, scope.JSON_MAX_DEPTH))
-        self.assertFalse(scope.nested_deeper_than(deep, 100001))
+    def test_depth_is_read_from_the_text(self) -> None:
+        self.assertFalse(scope.json_text_deeper_than('{"generated": ["a"]}', 2))
+        self.assertTrue(scope.json_text_deeper_than('{"generated": [["a"]]}', 2))
+        # Brackets inside strings, escaped quotes included, are not nesting.
+        self.assertFalse(scope.json_text_deeper_than('{"generated": ["[[[{{\\"[["]}', 2))
+        self.assertTrue(scope.json_text_deeper_than("[" * 100000 + "]" * 100000, scope.JSON_MAX_DEPTH))
+
+    def test_the_limit_is_100_levels_at_the_repository_config(self) -> None:
+        def nested(levels: int) -> str:
+            return '{"_n": ' + "[" * (levels - 1) + "]" * (levels - 1) + ', "exclude_comments": true}'
+
+        self.assertEqual({"exclude_comments": True}, scope.parse_repo_config(nested(100)))
+        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+            scope.parse_repo_config(nested(101))
+        # A member a later duplicate key replaces still counts.
+        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+            scope.parse_repo_config('{"_n": ' + "[" * 2000 + "]" * 2000 + ', "_n": [], "exclude_comments": true}')
 
 
 class SettingsMergeTest(unittest.TestCase):
