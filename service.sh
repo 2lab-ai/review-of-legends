@@ -140,7 +140,7 @@ boot_out() {
 # The domain the installed plist was written for: user/ when it is limited to
 # the Background session (generate_plist), else gui/.
 plist_domain() {
-    if grep -q '<string>Background</string>' "$PLIST" 2>/dev/null; then
+    if grep -A1 '<key>LimitLoadToSessionType</key>' "$PLIST" 2>/dev/null | grep -q '<string>Background</string>'; then
         echo "$USER_DOMAIN"
     else
         echo "$GUI_DOMAIN"

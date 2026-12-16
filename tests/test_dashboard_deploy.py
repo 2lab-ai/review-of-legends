@@ -68,6 +68,8 @@ class FakeRun:
         self.version_output = version_output
         # What ``launchctl print`` reports as the loaded job's program; None: no program line.
         self.loaded_program = None
+        # False: a host with no console login (``launchctl print gui/<uid>`` fails).
+        self.gui = True
 
     def __call__(self, cmd, check=True, capture=False):
         cmd = [str(part) for part in cmd]
@@ -79,6 +81,8 @@ class FakeRun:
             (target / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
         elif len(cmd) >= 3 and cmd[1] == "-c":
             stdout = self.version_output + "\n"
+        elif cmd[:2] == ["launchctl", "print"] and not self.gui and cmd[2].startswith("gui/"):
+            return subprocess.CompletedProcess(cmd, 112, stdout="Could not find domain for user gui\n", stderr="")
         elif cmd[:2] == ["launchctl", "print"] and self.loaded_program:
             stdout = "\tstate = running\n\tprogram = %s\n" % self.loaded_program
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
@@ -233,10 +237,30 @@ class ServiceShDomainTest(unittest.TestCase):
         result = self.service("install")
         self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
         self.assertTrue(self.is_loaded("user"))
-        self.assertIn("<key>LimitLoadToSessionType</key>\n  <string>Background</string>", self.plist())
-        if shutil.which("plutil"):
-            plist = self.home / "Library" / "LaunchAgents" / ("%s.plist" % self.LABEL)
-            subprocess.run(["plutil", "-lint", str(plist)], check=True, capture_output=True)
+        self.assertEqual("Background", plistlib.loads(self.plist().encode("utf-8"))["LimitLoadToSessionType"])
+
+    def test_start_after_a_console_login_keeps_a_background_plist_in_user(self) -> None:
+        # Installed with no console login, stopped, then someone logs in: start follows the plist.
+        self.service("install")
+        self.service("stop")
+        self.assertFalse(self.is_loaded("user"))
+        (self.state / "gui").touch()
+        (self.state / "log").unlink()
+        self.service("start")
+        log = self.log()
+        self.assertIn("bootstrap user/%d %s" % (self.uid, self.home / "Library" / "LaunchAgents" / ("%s.plist" % self.LABEL)), log)
+        self.assertIn("kickstart -k user/%d/%s" % (self.uid, self.LABEL), log)
+        self.assertTrue(self.is_loaded("user"))
+        self.assertFalse(self.is_loaded("gui"))
+
+    def test_a_label_named_background_is_not_a_session_type(self) -> None:
+        (self.state / "gui").touch()
+        self.env["ROL_SERVICE_LABEL"] = self.LABEL = "Background"
+        self.service("install")
+        self.service("stop")
+        (self.state / "log").unlink()
+        self.service("start")
+        self.assertTrue(any(line.startswith("bootstrap gui/%d " % self.uid) for line in self.log()))
 
     def test_stop_finds_the_job_in_user(self) -> None:
         (self.state / "gui").touch()
@@ -843,6 +867,12 @@ class DaemonStatusTest(unittest.TestCase):
         running = (0, "\tstate = running\n\tpid = 42\n")
         self.assertEqual(mod.DAEMON_RUNNING, self._status_by_domain({mod.gui_domain(): no_gui, mod.user_domain(): running}))
 
+    def test_running_in_one_domain_beats_an_error_in_the_other(self) -> None:
+        error = (1, "Could not print domain: 1: Operation not permitted\n")
+        running = (0, "\tstate = running\n\tpid = 42\n")
+        self.assertEqual(mod.DAEMON_RUNNING, self._status_by_domain({mod.gui_domain(): error, mod.user_domain(): running}))
+        self.assertEqual(mod.DAEMON_RUNNING, self._status_by_domain({mod.gui_domain(): running, mod.user_domain(): error}))
+
     def test_an_error_in_either_domain_is_unknown(self) -> None:
         not_loaded = (113, "Could not find service\n")
         error = (1, "Could not print domain: 1: Operation not permitted\n")
@@ -865,6 +895,8 @@ class LaunchdDomainTest(unittest.TestCase):
             target = cmd[2]
             if target == mod.gui_domain():
                 code = 0 if self.gui else 112
+            elif target == mod.user_domain():
+                code = 0
             else:
                 code = 0 if target in self.loaded else 113
         elif cmd[1] == "bootout":
@@ -892,6 +924,28 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertEqual(mod.user_domain(), self.installed_domain())
         self.restart(Path("/tmp/job.plist"))
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def test_a_restart_into_a_missing_domain_unloads_nothing(self) -> None:
+        # A gui/ plist on a host with no console login: the running user/ job must stay up.
+        self.gui = False
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        with self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"), mod.gui_domain())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] in ("bootout", "bootstrap")])
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def test_stop_unloads_both_domains_even_when_print_fails(self) -> None:
+        def failing_print(cmd, check=True, capture=False):
+            cmd = [str(part) for part in cmd]
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if cmd[1] == "print" else 0, stdout="", stderr="")
+
+        with mock.patch.object(mod, "run", side_effect=failing_print):
+            mod.cmd_stop(mod.build_parser().parse_args(["--root", "/tmp", "stop"]))
+        self.assertEqual(
+            [["launchctl", "bootout", "%s/%s" % (domain, mod.LABEL)] for domain in (mod.gui_domain(), mod.user_domain())],
+            [cmd for cmd in self.calls if cmd[1] == "bootout"],
+        )
 
     def installed_domain(self) -> str:
         with mock.patch.object(mod, "run", side_effect=self.fake_run):
@@ -1285,6 +1339,28 @@ class InstallFlowTest(unittest.TestCase):
         joined = " ".join(" ".join(cmd) for cmd in launchctl)
         for domain in (mod.gui_domain(), mod.user_domain()):
             self.assertNotIn("bootout %s/%s " % (domain, mod.DAEMON_LABEL), joined + " ")
+        self.assertEqual([["launchctl", "kickstart", "-k", "%s/%s" % (mod.gui_domain(), mod.LABEL)]],
+                         [cmd for cmd in launchctl if cmd[1] == "kickstart"])
+
+    def _plist(self) -> dict:
+        with (self.home / "Library" / "LaunchAgents" / ("%s.plist" % mod.LABEL)).open("rb") as handle:
+            return plistlib.load(handle)
+
+    def test_install_with_no_console_login_writes_a_background_job_in_user(self) -> None:
+        self.runner.gui = False
+        self.assertEqual(0, self._install())
+        self.assertEqual("Background", self._plist()["LimitLoadToSessionType"])
+        launchctl = [cmd for cmd in self.runner.calls if cmd[0] == "launchctl"]
+        self.assertIn(["launchctl", "bootstrap", mod.user_domain(), str(mod.plist_path())], launchctl)
+        self.assertIn(["launchctl", "kickstart", "-k", "%s/%s" % (mod.user_domain(), mod.LABEL)], launchctl)
+
+    def test_install_without_launchctl_keeps_the_plist_s_domain(self) -> None:
+        self.runner.gui = False
+        self.assertEqual(0, self._install())
+        self.runner.gui = True  # someone logged in at the console since
+        args = mod.build_parser().parse_args(["--root", str(self.root), "install", "--no-launchctl"])
+        self.assertEqual(0, mod.cmd_install(args))
+        self.assertEqual("Background", self._plist()["LimitLoadToSessionType"])
 
     def test_install_fails_when_job_never_reaches_running(self) -> None:
         # No credentials are provisioned in this tmp home, so the failure must

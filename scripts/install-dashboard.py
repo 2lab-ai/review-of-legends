@@ -719,10 +719,9 @@ def launchctl_state(label: str) -> Optional[str]:
 
 #: ``launchctl print`` wording when the job simply is not loaded. Anything else
 #: that makes launchctl fail is an *unknown* state, never a stopped one.
-NOT_LOADED_MARKERS = ("could not find service", "no such process", "no such file or directory")
-#: ``launchctl print gui/<uid>/<label>`` on a host with no console login: no
-#: ``gui/`` domain, so nothing can be loaded there.
-NO_DOMAIN_MARKER = "could not find domain"
+#: "could not find domain": ``launchctl print gui/<uid>/<label>`` on a host with
+#: no console login, which has no ``gui/`` domain, so nothing is loaded there.
+NOT_LOADED_MARKERS = ("could not find service", "no such process", "no such file or directory", "could not find domain")
 
 DAEMON_RUNNING = "running"
 DAEMON_STOPPED = "stopped"
@@ -738,26 +737,33 @@ def daemon_status() -> str:
     missing state line, or any other state is ``unknown`` -- deploy decisions
     must never read "I could not tell" as "no executor is running".
     """
-    for candidate in (gui_domain(), user_domain()):
-        completed = run(["launchctl", "print", "%s/%s" % (candidate, DAEMON_LABEL)], check=False, capture=True)
-        output = ((completed.stdout or "") + (completed.stderr or "")).lower()
-        if completed.returncode != 0:
-            if any(marker in output for marker in NOT_LOADED_MARKERS + (NO_DOMAIN_MARKER,)):
-                continue
-            return DAEMON_UNKNOWN
-        for line in (completed.stdout or "").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("state = "):
-                state = stripped[len("state = "):].strip()
-                return DAEMON_RUNNING if state == "running" else DAEMON_UNKNOWN
-        return DAEMON_UNKNOWN
-    return DAEMON_STOPPED
+    results = [_daemon_status_in(candidate) for candidate in (gui_domain(), user_domain())]
+    if DAEMON_RUNNING in results:
+        return DAEMON_RUNNING
+    if all(result == DAEMON_STOPPED for result in results):
+        return DAEMON_STOPPED
+    return DAEMON_UNKNOWN
+
+
+def _daemon_status_in(candidate: str) -> str:
+    """The daemon's status in one launchd domain (daemon_status)."""
+    completed = run(["launchctl", "print", "%s/%s" % (candidate, DAEMON_LABEL)], check=False, capture=True)
+    if completed.returncode != 0:
+        output = (completed.stdout or "").lower()
+        return DAEMON_STOPPED if any(marker in output for marker in NOT_LOADED_MARKERS) else DAEMON_UNKNOWN
+    for line in (completed.stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("state = "):
+            state = stripped[len("state = "):].strip()
+            return DAEMON_RUNNING if state == "running" else DAEMON_UNKNOWN
+    return DAEMON_UNKNOWN
 
 
 def boot_out(label: str) -> None:
-    """Unload ``label`` from every domain it is loaded in."""
-    for loaded in loaded_domains(label):
-        run(["launchctl", "bootout", "%s/%s" % (loaded, label)], check=False, capture=True)
+    """Unload ``label`` from both domains. Not only from the ones ``launchctl
+    print`` names: a failed print must not leave a running job loaded."""
+    for candidate in (gui_domain(), user_domain()):
+        run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
 
 
 def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> None:
@@ -765,6 +771,9 @@ def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> Non
     unloading it from wherever it runs now. The plist must carry that domain's
     session type (build_plist)."""
     target = target_domain or install_domain()
+    if run(["launchctl", "print", target], check=False, capture=True).returncode != 0:
+        # Checked before anything is unloaded: a running job stays up.
+        fail("launchd domain %s does not exist here; run install to write the plist for this host" % target)
     boot_out(LABEL)
     run(["launchctl", "bootstrap", target, str(destination)])
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target, LABEL)])
