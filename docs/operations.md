@@ -1792,18 +1792,22 @@ in) cannot bootstrap into `gui/<uid>` even while a console login exists
 (`Bootstrap failed: 5: Input/output error`); the install then puts the job in `user/<uid>`. A
 `user/` plist carries `LimitLoadToSessionType` `Background`, which launchd requires there; `start`
 reads that key with a plist parser, so a binary plist or the list `[Aqua, Background]` counts too,
-and a plist it cannot parse stops `start` before anything is unloaded. Every install, stop and
-uninstall first unloads the job from both domains, so it is loaded once, and waits until launchd no
-longer lists it: `launchctl bootout` returns while the job is still exiting, and a `bootstrap` of
-the same label before then fails with error 5. The wait is 60 seconds on a monotonic clock (read
-with `python3`; a wall-clock step does not move it), and no single `launchctl print` may take more
-than 10 of them. Only launchctl's own "not found" ends the wait; a `launchctl print` that fails or
-hangs keeps it waiting, and at the deadline the install fails without bootstrapping. When launchd
-lists the label under a pid it did not run under before the bootout, another process (a host's own
-recovery job, say) has loaded it again from the plist just written: install then restarts that job
-where it is, while stop and uninstall fail. A restart checks that its target domain exists before
-it unloads anything. The drain below counts the daemon as running when it runs in either domain,
-and a deployment's verify step should look for it in both.
+and a plist it cannot parse stops `start` before anything is unloaded. Before install unloads a
+working job, launchctl must answer for it in both domains (loaded, or not found); otherwise nothing
+is written or unloaded. Every install, stop and uninstall first unloads the job from both domains,
+so it is loaded once, and waits until launchd no longer lists it: `launchctl bootout` returns while
+the job is still exiting, and a `bootstrap` of the same label before then fails with error 5. The
+wait is 60 seconds on a monotonic clock (read with `python3`; a wall-clock step does not move it),
+and no single `launchctl print` may take more than 10 of them (`python3`'s `subprocess` kills it
+with SIGKILL at the limit). Only launchctl's own "not found" ends the wait; a `launchctl print` that
+fails or hangs keeps it waiting, and at the deadline the install fails without bootstrapping. If
+another process (a host's own recovery job, say) loads the label between the wait and the
+bootstrap, install unloads that registration again and bootstraps its own plist once more, so the
+job never runs a plist this install did not write. A job loaded again during the wait cannot be
+told apart from the one draining: the install then fails after the 60 seconds, so a host that runs
+such a recovery job should keep it off the labels while a deploy runs. A restart checks that its
+target domain exists before it unloads anything. The drain below counts the daemon as running when
+it runs in either domain, and a deployment's verify step should look for it in both.
 
 A deployment repository can automate the steps: pin a released commit of this repository, copy its
 own `config/reviewer.json` and `config/deploy.env` over the tree, run the test suite with the

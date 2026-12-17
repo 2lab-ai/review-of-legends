@@ -170,8 +170,12 @@ case "$1" in
         if [ -f "$state/print-error-until" ] && [ "$(cat "$state/clock")" -lt "$(cat "$state/print-error-until")" ]; then
           echo "Could not print domain: 1: Operation not permitted"; exit 1
         fi
+        # "print-error-after-bootout" holding UNTIL (empty: for ever): prints fail after a bootout.
         if [ -f "$state/print-error-after-bootout" ] && [ -f "$state/booted-out" ]; then
-          echo "Could not print domain: 1: Operation not permitted"; exit 1
+          until=$(cat "$state/print-error-after-bootout")
+          if [ -z "$until" ] || [ "$(cat "$state/clock")" -lt "$until" ]; then
+            echo "Could not print domain: 1: Operation not permitted"; exit 1
+          fi
         fi
         # "stall-gui" holding FROM UNTIL: from FROM on, a gui/ label print hangs until UNTIL, then is cut off.
         case "$2" in gui/*)
@@ -188,12 +192,12 @@ case "$1" in
         if [ -f "$state/$key.exit-at" ] && [ "$(cat "$state/clock")" -ge "$(cat "$state/$key.exit-at")" ]; then
           rm -f "$state/$key.exit-at"
           # "cron-reload": the host's recovery job loads the label again as soon as it has left.
-          if [ -f "$state/cron-reload" ]; then rm -f "$state/cron-reload"; echo 77 > "$state/$key.pid"; else rm -f "$state/$key"; fi
+          if [ -f "$state/cron-reload" ]; then rm -f "$state/cron-reload"; else rm -f "$state/$key"; fi
         fi
         if [ -f "$state/$key" ]; then
           # ".idle": loaded, not running (until a kickstart).
           if [ -f "$state/$key.idle" ]; then printf '\tstate = waiting\n'; exit 0; fi
-          printf '\tstate = running\n\tpid = %s\n' "$(cat "$state/$key.pid" 2>/dev/null || echo 42)"; exit 0
+          printf '\tstate = running\n\tpid = 42\n'; exit 0
         fi
         echo "Could not find service"; exit 113 ;;
       gui/*) [ -f "$state/gui" ] && exit 0; echo "Could not find domain"; exit 112 ;;
@@ -451,27 +455,29 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertNotIn("still loaded", result.stdout + result.stderr)
         self.assertEqual(60, self.clock())
 
-    def test_a_job_the_host_loads_again_during_the_wait_is_restarted_where_it_is(self) -> None:
-        # The host's recovery job loads the label again (from the plist just written) once the old
-        # daemon has left: a new pid. The install restarts it in place instead of waiting 60 s.
+    def test_a_job_the_host_loads_again_during_the_wait_fails_the_install(self) -> None:
+        # The host's recovery job loads the label again once the old daemon has left. Nothing tells
+        # that registration from the draining one, so the wait runs out and the install fails
+        # loudly instead of adopting a job it cannot verify.
         self.loaded("user")
         (self.state / "slow-exit").write_text("8\n", encoding="utf-8")
         (self.state / "cron-reload").touch()
         result = self.service("install")
-        output = result.stdout + result.stderr
-        self.assertIn("loaded again by another process (pid 77)", output)
-        self.assertIn("Service installed and started", result.stdout, output)
-        self.assertIn("kickstart -k user/%d/%s" % (self.uid, self.LABEL), self.log())
-        self.assertLess(self.clock(), 20, "no wait for a job that will not leave")
-
-    def test_stop_fails_when_the_host_loads_the_job_again(self) -> None:
-        self.loaded("user")
-        (self.state / "slow-exit").write_text("3\n", encoding="utf-8")
-        (self.state / "cron-reload").touch()
-        result = self.service("stop")
         self.assertNotEqual(0, result.returncode)
-        self.assertIn("loaded again by another process (pid 77)", result.stdout + result.stderr)
-        self.assertNotIn("Service stopped", result.stdout)
+        self.assertIn("still loaded 60s after launchctl bootout", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootstrap ")])
+
+    def test_install_leaves_a_working_job_when_a_domain_cannot_be_read(self) -> None:
+        # launchctl print fails for an unrelated reason before anything happens: the wait could not
+        # confirm the job gone either, so nothing is written or unloaded.
+        self.loaded("user")
+        (self.state / "print-error-until").write_text("100000\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("left as it is", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith(("bootout ", "bootstrap "))])
+        self.assertTrue(self.is_loaded("user"))
+        self.assertFalse(self.plist_file().exists(), "no plist written")
 
     def test_a_clock_that_cannot_be_read_unloads_nothing(self) -> None:
         self.loaded("user")
@@ -482,13 +488,41 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertFalse([line for line in self.log() if line.startswith("bootout ")])
         self.assertTrue(self.is_loaded("user"))
 
-    def test_a_label_another_process_loaded_meanwhile_is_restarted_where_it_is(self) -> None:
+    def test_a_label_another_process_loads_before_the_bootstrap_is_replaced_by_this_plist(self) -> None:
+        # A host's recovery job loads the label (maybe from another plist) between the wait and
+        # the bootstrap: it is unloaded again and this plist bootstrapped, never adopted.
         self.loaded("user")
         (self.state / "other-loader").touch()
         result = self.service("install")
-        self.assertIn("loaded into user/%d by another process" % self.uid, result.stdout + result.stderr)
+        self.assertIn("loaded by another process during the install; unloading it again", result.stdout + result.stderr)
         self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        bootstraps = [line for line in self.log() if line.startswith("bootstrap ")]
+        self.assertEqual(2, len(bootstraps))
+        self.assertTrue(all(line.startswith("bootstrap user/%d " % self.uid) for line in bootstraps))
         self.assertIn("kickstart -k user/%d/%s" % (self.uid, self.LABEL), self.log())
+
+    def test_a_competing_load_in_another_domain_still_ends_in_the_target_domain(self) -> None:
+        # The install targets gui/ (a console login, nothing loaded); the recovery job loads user/.
+        (self.state / "gui").touch()
+        (self.state / "other-loader").touch()
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        log = self.log()
+        self.assertEqual(["gui", "gui"], [line.split()[1].split("/")[0] for line in log if line.startswith("bootstrap ")])
+        self.assertIn("bootout user/%d/%s" % (self.uid, self.LABEL), log)
+        self.assertIn("kickstart -k gui/%d/%s" % (self.uid, self.LABEL), log)
+        self.assertTrue(self.is_loaded("gui"))
+        self.assertFalse(self.is_loaded("user"), "the competing registration is gone")
+
+    def test_stop_goes_on_to_the_bootout_when_its_first_probe_is_inconclusive(self) -> None:
+        # The first print fails for an unrelated reason: that is not "not loaded". Stop sends the
+        # bootout and reports success only once launchctl says the job is gone.
+        self.loaded("user")
+        (self.state / "print-error-until").write_text("3\n", encoding="utf-8")
+        result = self.service("stop")
+        self.assertIn("Service stopped", result.stdout, result.stdout + result.stderr)
+        self.assertIn("bootout user/%d/%s" % (self.uid, self.LABEL), self.log())
+        self.assertGreaterEqual(self.clock(), 3, "stopped only after a print could confirm it")
 
     def test_stop_fails_when_it_cannot_confirm_the_unload(self) -> None:
         # The job is seen loaded, then every print after the bootout fails for an unrelated reason:
@@ -502,12 +536,13 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertIn("bootout user/%d/%s" % (self.uid, self.LABEL), self.log())
 
     def test_the_probe_watchdog_ends_a_launchctl_that_does_not_answer(self) -> None:
-        # launchctl_within from service.sh, run alone against a launchctl that never answers.
+        # launchctl_within from service.sh, run alone against a launchctl that never answers and
+        # ignores SIGTERM.
         function = re.search(r"(?ms)^launchctl_within\(\) \{.*?^\}$", (self.root / "service.sh").read_text(encoding="utf-8"))
         self.assertIsNotNone(function)
         hang = Path(self.tmp.name) / "hang"
         hang.mkdir()
-        (hang / "launchctl").write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+        (hang / "launchctl").write_text("#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", encoding="utf-8")
         (hang / "launchctl").chmod(0o755)
         env = dict(os.environ, PATH="%s:%s" % (hang, os.environ.get("PATH", "")))
         started = time.monotonic()
@@ -517,26 +552,28 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
 
     def test_each_probe_gets_at_most_probe_seconds_of_what_is_left(self) -> None:
-        # label_presence from service.sh, with a launchctl_within stand-in that records its limit.
+        # label_presence from service.sh, with a launchctl_within stand-in that records its limit and
+        # stalls for all of it (the simulated clock moves on by the limit).
         text = (self.root / "service.sh").read_text(encoding="utf-8")
         functions = [re.search(r"(?ms)^%s\(\) \{.*?^\}$" % name, text).group(0)
-                     for name in ("monotonic_now", "not_loaded_answer", "print_pid", "label_presence")]
+                     for name in ("monotonic_now", "not_loaded_answer", "label_presence")]
         probe_seconds = re.search(r"(?m)^PROBE_SECONDS=\d+$", text).group(0)
         script = "\n".join(functions + [
             probe_seconds, "GUI_DOMAIN=gui/1 USER_DOMAIN=user/1",
-            'launchctl_within() { echo "$1" >> "$FAKE_LAUNCHD/limits"; echo "cut off"; return 142; }',
-            "label_presence x 60; label_presence x 5",
+            'launchctl_within() { echo "$1" >> "$FAKE_LAUNCHD/limits"; '
+            'echo $(( $(cat "$FAKE_LAUNCHD/clock") + $1 )) > "$FAKE_LAUNCHD/clock"; echo "cut off"; return 142; }',
+            "label_presence x 15; label_presence x 20",
         ])
         result = subprocess.run(["bash", "-c", script], env=self.env, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(["unknown", "unknown"], result.stdout.split(), result.stderr)
-        self.assertEqual(["10", "10", "5", "5"], (self.state / "limits").read_text(encoding="utf-8").split(),
-                         "10 s each with 60 s left, then the 5 s that are left")
+        self.assertEqual(["10", "5", "5"], (self.state / "limits").read_text(encoding="utf-8").split(),
+                         "gui/ 10 s of 15, user/ the 5 s left; then gui/ 5 s and no time for user/")
 
     def test_install_keeps_waiting_through_a_failed_print(self) -> None:
         # launchctl print fails for another reason while the daemon drains: that is not "unloaded".
         self.loaded("user")
         (self.state / "slow-exit").write_text("2\n", encoding="utf-8")
-        (self.state / "print-error-until").write_text("6\n", encoding="utf-8")
+        (self.state / "print-error-after-bootout").write_text("6\n", encoding="utf-8")
         result = self.service("install")
         self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
         self.assertGreaterEqual(self.clock(), 6)
@@ -1195,7 +1232,6 @@ class LaunchdDomainTest(unittest.TestCase):
         self.reload_after_exit = False  # the host's recovery job loads the label again once it has left
         self.stall_gui_from = None  # from this time on, a gui/ label print hangs until its limit
         self.user_refused = False  # bootstrap user/ fails too
-        self.pids = {}  # "domain/label" -> pid launchctl print lists (default 42)
 
     def fake_run(self, cmd, check=True, capture=False, timeout=None):
         cmd = [str(part) for part in cmd]
@@ -1223,13 +1259,12 @@ class LaunchdDomainTest(unittest.TestCase):
                 if target in self.exits_at and self.now >= self.exits_at[target]:
                     del self.exits_at[target]
                     if self.reload_after_exit:
-                        self.reload_after_exit = False
-                        self.pids[target] = "77"
+                        self.reload_after_exit = False  # loaded again at once: it stays listed
                     else:
                         self.loaded.discard(target)
                 code = 0 if target in self.loaded else 113
                 if code == 0:
-                    stdout = "\tstate = running\n\tpid = %s\n" % self.pids.get(target, "42")
+                    stdout = "\tstate = running\n\tpid = 42\n"
                 else:
                     stdout = 'Could not find service "%s"\n' % mod.LABEL
         elif cmd[1] == "bootout":
@@ -1334,39 +1369,63 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertIn("could not be confirmed unloaded 60s", stderr.getvalue())
         self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
 
-    def test_a_label_another_process_loaded_meanwhile_is_restarted_where_it_is(self) -> None:
-        # A host's recovery job loads the label (from the plist just written) between the wait
-        # and our bootstrap: no error, no fallback, the job is restarted in its domain.
+    def test_a_label_another_process_loads_before_the_bootstrap_is_replaced_by_this_plist(self) -> None:
+        # A host's recovery job loads the label (maybe from another plist) between the wait and
+        # the bootstrap: it is unloaded again and this plist bootstrapped, never adopted.
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.other_loader = True
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             self.restart(Path("/tmp/job.plist"), mod.user_domain())
-        self.assertIn("loaded into %s by another process" % mod.user_domain(), output.getvalue())
+        self.assertIn("loaded by another process during the install; unloading it again", output.getvalue())
+        self.assertEqual([["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"]] * 2,
+                         [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
         self.assertEqual(["launchctl", "kickstart", "-k", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls[-1])
 
-    def test_a_job_the_host_loads_again_during_the_wait_is_restarted_where_it_is(self) -> None:
-        # The host's recovery job loads the label again (from the plist just written) once the old
-        # job has left: a new pid. The restart goes on in place instead of waiting 60 s.
+    def test_a_competing_load_in_another_domain_still_ends_in_the_target_domain(self) -> None:
+        # The restart targets gui/; the recovery job loads user/ just before the bootstrap.
+        self.other_loader = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.restart(Path("/tmp/job.plist"), mod.gui_domain())
+        self.assertEqual([["launchctl", "bootstrap", mod.gui_domain(), "/tmp/job.plist"]] * 2,
+                         [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+        self.assertEqual(["launchctl", "kickstart", "-k", "%s/%s" % (mod.gui_domain(), mod.LABEL)], self.calls[-1])
+        self.assertEqual({"%s/%s" % (mod.gui_domain(), mod.LABEL)}, self.loaded)
+
+    def test_a_job_the_host_loads_again_during_the_wait_fails_the_restart(self) -> None:
+        # The host's recovery job loads the label again once the old job has left. Nothing tells
+        # that registration from the draining one: the wait runs out and the restart fails loudly.
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.exit_seconds = 8
         self.reload_after_exit = True
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            self.restart(Path("/tmp/job.plist"), mod.user_domain())
-        self.assertIn("loaded again by another process (pid 77)", output.getvalue())
-        self.assertLess(self.now, 15, "no wait for a job that will not leave")
-        self.assertEqual(["launchctl", "kickstart", "-k", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls[-1])
-
-    def test_stop_fails_when_the_host_loads_the_job_again(self) -> None:
-        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
-        self.exit_seconds = 3
-        self.reload_after_exit = True
         stderr = io.StringIO()
-        with self.clocked(), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
-                self.assertRaises(SystemExit):
-            mod.cmd_stop(mod.build_parser().parse_args(["--root", "/tmp", "stop"]))
-        self.assertIn("loaded again by another process; it is not stopped", stderr.getvalue())
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertIn("still loaded 60s after launchctl bootout", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+
+    def test_a_restart_leaves_a_working_job_when_a_domain_cannot_be_read(self) -> None:
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.print_error_until = 10 ** 6
+        self.print_errors_everywhere = True
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertIn("left as it is", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] in ("bootout", "bootstrap")])
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def test_uninstall_keeps_the_plist_when_the_job_does_not_leave(self) -> None:
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.exit_seconds = 75
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "job.plist"
+            destination.write_bytes(plistlib.dumps({"Label": mod.LABEL}))
+            with mock.patch.object(mod, "plist_path", return_value=destination), self.clocked(), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                mod.cmd_uninstall(mod.build_parser().parse_args(["--root", "/tmp", "uninstall"]))
+            self.assertTrue(destination.exists(), "the plist stays while the job is loaded")
 
     def test_an_inconclusive_probe_at_the_deadline_is_not_reported_as_loaded(self) -> None:
         # The job was seen loaded; from 55 s on the gui/ print hangs to the deadline. That round

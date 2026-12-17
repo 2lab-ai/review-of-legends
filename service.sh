@@ -132,10 +132,11 @@ loaded_domain() {
 
 # Seconds on a clock that wall-clock adjustments do not move (the daemon's
 # interpreter is always there; time.monotonic is system-wide on macOS). Fails,
-# printing nothing, when it cannot be read.
+# printing nothing, when it cannot be read. -I: no module is imported from the
+# working directory.
 monotonic_now() {
     local now
-    now="$(python3 -c 'import time; print(int(time.monotonic()))' 2>/dev/null)" || return 1
+    now="$(python3 -I -c 'import time; print(int(time.monotonic()))' 2>/dev/null)" || return 1
     [[ "$now" =~ ^[0-9]+$ ]] || return 1
     echo "$now"
 }
@@ -148,36 +149,23 @@ deadline_passed() {
     (( now >= $1 ))
 }
 
-# Run launchctl for at most $1 seconds. macOS has no timeout(1): a watchdog
-# (/bin/sleep, then kill) ends a launchctl that has not answered by then, and
-# a probe cut off that way fails like any other.
+# Run launchctl for at most $1 seconds. macOS has no timeout(1): python3's
+# subprocess.run kills launchctl (SIGKILL, which it cannot ignore) at the
+# limit, and a probe cut off that way fails like any other.
 launchctl_within() {
-    local seconds="$1" pid watchdog rc=0
-    shift
-    launchctl "$@" &
-    pid=$!
-    # The watchdog's own sleep dies with it, so no timer outlives the probe.
-    (
-        trap 'kill "$timer" 2>/dev/null; exit 0' TERM
-        /bin/sleep "$seconds" &
-        timer=$!
-        wait "$timer" && kill "$pid" 2>/dev/null
-    ) >/dev/null 2>&1 &
-    watchdog=$!
-    wait "$pid" || rc=$?
-    kill "$watchdog" 2>/dev/null || true
-    wait "$watchdog" 2>/dev/null || true
-    return "$rc"
+    python3 -I -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    print("launchctl did not answer within %s s" % sys.argv[1], file=sys.stderr)
+    sys.exit(124)
+' "$1" launchctl "${@:2}"
 }
 
 # Longest a single launchctl probe may take, so one stalled probe cannot spend
 # the whole wait: the next round probes again, in both domains.
 PROBE_SECONDS=10
-
-# The pid in the `launchctl print` output on stdin; nothing when it lists none.
-print_pid() {
-    awk '/^[[:space:]]*pid = / {print $3; exit}'
-}
 
 # Whether launchctl's answer $1 positively says "not loaded here": no such
 # service, or no such domain (gui/ on a host without a console login).
@@ -185,12 +173,12 @@ not_loaded_answer() {
     [[ "$1" == *"Could not find service"* || "$1" == *"Could not find domain"* ]]
 }
 
-# Whether label $1 is listed by launchd: "loaded PID" in either domain (PID
-# empty when launchd lists none), "absent" when launchctl positively says it
-# is in neither, else "unknown": a probe that failed another way proves
-# nothing. $2 is the deadline (monotonic_now): every probe gets the time left
-# until then, at most PROBE_SECONDS. When it has passed before the first probe
-# the answer is "expired"; a round it cuts short is "unknown".
+# Whether label $1 is listed by launchd: "loaded" in either domain, "absent"
+# when launchctl positively says it is in neither, else "unknown": a probe
+# that failed another way proves nothing. $2 is the deadline (monotonic_now):
+# every probe gets the time left until then, at most PROBE_SECONDS. When it
+# has passed before the first probe the answer is "expired"; a round it cuts
+# short is "unknown".
 label_presence() {
     local candidate out answer=absent now limit probed=0
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
@@ -202,12 +190,26 @@ label_presence() {
         (( limit <= PROBE_SECONDS )) || limit=$PROBE_SECONDS
         probed=1
         if out="$(launchctl_within "$limit" print "$candidate/$1" 2>&1)"; then
-            echo "loaded $(printf '%s\n' "$out" | print_pid)"
+            echo loaded
             return 0
         fi
         not_loaded_answer "$out" || answer=unknown
     done
     echo "$answer"
+}
+
+# Fails, unloading nothing, unless launchctl answers for label $1 in both
+# domains (loaded, or not found). A domain it cannot read now is one the wait
+# after a bootout could not confirm either: the job would be taken down and
+# never started again. Install runs this before it unloads a working job.
+launchd_answers() {
+    local candidate out
+    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
+        if ! out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)" && ! not_loaded_answer "$out"; then
+            err "launchctl print $candidate/$1 failed: ${out//$'\n'/ }; $1 left as it is"
+            return 1
+        fi
+    done
 }
 
 # Unload label $1 from both domains, and wait until launchd no longer lists it.
@@ -217,28 +219,14 @@ label_presence() {
 # exited 20 seconds after SIGTERM (ExitTimeOut), so 60 seconds is generous.
 # The deadline is on a monotonic clock: slow launchctl probes count toward it,
 # and a wall-clock step does not move it.
-#
-# Returns 2 when another process (a host's recovery job) loads the label again
-# during the wait: launchd then lists a pid the label did not run under before
-# the bootout. That job will not leave, so the wait ends there.
 BOOTOUT_WAIT_SECONDS=60
 boot_out() {
-    local candidate deadline observed presence=unknown out pid before=" "
+    local candidate deadline observed presence=unknown
     # Checked before anything is unloaded: without a clock the wait has no deadline.
     if ! monotonic_now >/dev/null; then
         err "python3 cannot read the monotonic clock; $1 left loaded"
         return 1
     fi
-    # The pids the label runs under now. A probe that fails another way leaves
-    # no baseline: then no pid seen later can be told apart from the old job's.
-    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        if out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)"; then
-            before+="$(printf '%s\n' "$out" | print_pid || true) "
-        elif ! not_loaded_answer "$out"; then
-            before=""
-            break
-        fi
-    done
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
     done
@@ -246,12 +234,7 @@ boot_out() {
     deadline=$(( $(monotonic_now || echo 0) + BOOTOUT_WAIT_SECONDS ))
     # One deadline for every probe: each gets only what is left of the wait.
     while observed="$(label_presence "$1" "$deadline")"; [[ "$observed" != absent ]]; do
-        pid="${observed#loaded }"
-        if [[ "$observed" == "loaded "?* && -n "$before" && "$before" != *" $pid "* ]]; then
-            warn "$1 was loaded again by another process (pid $pid) after launchctl bootout"
-            return 2
-        fi
-        [[ "$observed" == expired ]] || presence="${observed%% *}"
+        [[ "$observed" == expired ]] || presence="$observed"
         if [[ "$observed" == expired ]] || deadline_passed "$deadline"; then
             if [[ "$presence" == loaded ]]; then
                 err "$1 is still loaded ${BOOTOUT_WAIT_SECONDS}s after launchctl bootout"
@@ -264,13 +247,27 @@ boot_out() {
     done
 }
 
+# Bootstrap $PLIST into domain $1. When launchd refuses because another
+# process loaded the label after the wait (a host's own recovery job, say),
+# that registration may come from another plist: it is unloaded again and this
+# plist bootstrapped once more, so the job always runs what this install
+# wrote. Returns 1 when launchd refuses the bootstrap, 2 when the other
+# registration did not leave (boot_out has said why).
+bootstrap_plist() {
+    launchctl bootstrap "$1" "$PLIST" && return 0
+    [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + PROBE_SECONDS ))")" == loaded ]] || return 1
+    warn "$LABEL was loaded by another process during the install; unloading it again"
+    boot_out "$LABEL" || return 2
+    launchctl bootstrap "$1" "$PLIST" || return 1
+}
+
 # The domain the installed plist was written for: user/ when it may load in
 # the Background session (generate_plist writes "Background"; a host may keep
 # [Aqua, Background]), else gui/. A plist parser reads it, so a binary plist
 # counts too; one that cannot be parsed fails.
 plist_domain() {
     local session
-    session="$(python3 -c '
+    session="$(python3 -I -c '
 import plistlib, sys
 with open(sys.argv[1], "rb") as handle:
     limit = plistlib.load(handle).get("LimitLoadToSessionType")
@@ -435,41 +432,31 @@ cmd_install() {
     info "Installing $LABEL as LaunchAgent..."
     ensure_dirs
     refuse_other_jobs_for_root
-    local domain
+    # Before anything is written or unloaded: the wait after the bootout must
+    # be able to see both domains, or the job would stay down.
+    launchd_answers "$LABEL" || return 1
+    local domain rc=0
     domain="$(loaded_domain "$LABEL")"
     [[ -n "$domain" ]] || domain="$(install_domain)"
     generate_plist "$domain" > "$PLIST"
     chmod 600 "$PLIST"
 
-    # 2: another process loaded the label again meanwhile, from the plist just
-    # written. The bootstrap below then fails, and the job restarts where it is.
-    boot_out "$LABEL" || [[ $? -eq 2 ]] || return 1
+    boot_out "$LABEL" || return 1
 
-    if ! launchctl bootstrap "$domain" "$PLIST"; then
-        local other
-        other="$(loaded_domain "$LABEL")"
-        if [[ -n "$other" ]]; then
-            # Another process loaded the label after the bootout (a host's own
-            # recovery job, say). It loaded the plist just written, so the job
-            # is restarted where it is.
-            warn "$LABEL was loaded into $other by another process during the install; restarting it there"
-            domain="$other"
-        elif [[ "$domain" == "$GUI_DOMAIN" ]]; then
-            # A process in the background session (a deploy runner started
-            # before anyone logged in) cannot reach gui/ even while a console
-            # login exists.
-            warn "launchctl bootstrap $GUI_DOMAIN failed; installing into $USER_DOMAIN"
-            domain="$USER_DOMAIN"
-            # The redirection keeps the file's 0600 mode.
-            generate_plist "$domain" > "$PLIST"
-            if ! launchctl bootstrap "$domain" "$PLIST"; then
-                err "launchctl bootstrap $domain failed"
-                return 1
-            fi
-        else
-            err "launchctl bootstrap $domain failed"
-            return 1
-        fi
+    bootstrap_plist "$domain" || rc=$?
+    if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then
+        # A process in the background session (a deploy runner started before
+        # anyone logged in) cannot reach gui/ even while a console login exists.
+        warn "launchctl bootstrap $GUI_DOMAIN failed; installing into $USER_DOMAIN"
+        domain="$USER_DOMAIN"
+        # The redirection keeps the file's 0600 mode.
+        generate_plist "$domain" > "$PLIST"
+        rc=0
+        bootstrap_plist "$domain" || rc=$?
+    fi
+    if (( rc != 0 )); then
+        (( rc == 2 )) || err "launchctl bootstrap $domain failed"
+        return 1
     fi
     launchctl kickstart -k "$domain/$LABEL"
     sleep 2
@@ -559,8 +546,7 @@ cmd_stop() {
         warn "Service is not loaded"
         return 0
     fi
-    # boot_out fails, saying why, when the job does not leave or another process
-    # loads it again.
+    # boot_out fails, saying why, when it cannot confirm the job gone.
     if boot_out "$LABEL"; then
         ok "Service stopped"
     else
