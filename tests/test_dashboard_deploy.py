@@ -71,6 +71,7 @@ class FakeRun:
         self.calls = []
         # "domain/label" targets whose print fails with an unrelated error.
         self.print_errors = set()
+        self.print_errors_once = set()  # the same, for the next print of each target only
         self.timeouts = []  # (command, its time limit)
         self.version_output = version_output
         # What ``launchctl print`` reports as the loaded job's program; None: no program line.
@@ -93,7 +94,8 @@ class FakeRun:
             stdout = self.version_output + "\n"
         elif cmd[:2] == ["launchctl", "print"] and not self.gui and cmd[2].startswith("gui/"):
             return subprocess.CompletedProcess(cmd, 112, stdout="Could not find domain for user gui\n", stderr="")
-        elif cmd[:2] == ["launchctl", "print"] and cmd[2] in self.print_errors:
+        elif cmd[:2] == ["launchctl", "print"] and (cmd[2] in self.print_errors or cmd[2] in self.print_errors_once):
+            self.print_errors_once.discard(cmd[2])
             return subprocess.CompletedProcess(cmd, 1, stdout="Could not print domain: 1: Operation not permitted\n", stderr="")
         elif cmd[:2] == ["launchctl", "bootout"]:
             self.unloaded.add(cmd[2])
@@ -2604,6 +2606,17 @@ class InstallFlowTest(unittest.TestCase):
             self._install()
         self.assertEqual(before, mod.plist_path().read_bytes(), "the plist is not replaced")
         self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
+
+    def test_an_unanswered_domain_lookup_moves_no_job(self) -> None:
+        # The dashboard runs in user/ (a console login exists). The install's own lookup of user/
+        # fails once: it must stop, not take user/ for empty and move the job to gui/.
+        self.runner.unloaded.add("%s/%s" % (mod.gui_domain(), mod.LABEL))
+        self.runner.print_errors_once.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        # (The venv lookup before it is lenient and not what this is about.)
+        with mock.patch.object(mod, "loaded_venv", return_value=None), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            self._install()
+        self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] == ["launchctl", "bootstrap"]])
 
     def test_every_launchctl_call_of_an_install_is_bounded(self) -> None:
         self.assertEqual(0, self._install())
