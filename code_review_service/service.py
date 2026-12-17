@@ -3793,10 +3793,11 @@ def render_prompt(
     if comments_excluded:
         file_list += (
             "\n\nThis repository's reviews leave comments out: do not report on comment text, its wording or "
-            "typos, or on comments that are missing or out of date. What a compiler, linter or build tool acts "
-            "on in a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
-            "//go:build, pragmas), security-scanner suppressions (nosec, trivy:ignore, NOSONAR, gitleaks:allow, "
-            "checkov:skip), doctests, magic comments, and a comment that changes what the code around it "
+            "typos, or on comments that are missing or out of date. What a program or tool acts on in a comment "
+            "(anything that changes what is built, run, checked, allowed or deployed) is code, and you review it "
+            "as code: directives (eslint-disable, @ts-ignore, NOLINT, //go:build, pragmas), security-scanner "
+            "suppressions (nosec, trivy:ignore, NOSONAR, gitleaks:allow, checkov:skip), CI, deploy and "
+            "infrastructure annotations, doctests, magic comments, and a comment that changes what the code around it "
             "is (a line splice, a Unicode escape, a commented-out or uncommented block). So is comment or "
             "docstring text the program reads at run time: a usage string a CLI parser reads (docopt), a "
             "docstring used as an LLM tool description or prompt, text a framework parses into routes, schemas or "

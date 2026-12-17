@@ -588,8 +588,8 @@ def _take_back_head(
 
 
 #: Waits before settlement starts again when the review scope at a moved base
-#: could not be read: a 5xx usually passes within seconds. Unknown after the
-#: last try, the scope is not the one the review used.
+#: could not be checked (the head's approval is already taken back by then): a
+#: 5xx usually passes within seconds, and a scope found the same approves again.
 SCOPE_RETRY_DELAYS = (2.0, 5.0)
 
 
@@ -600,7 +600,8 @@ def is_rate_limited(exc: Exception) -> bool:
 
 
 class _ScopeUnknown(Exception):
-    """The review scope at the pull request's base could not be checked on this try: settle starts over."""
+    """The review scope at the pull request's base could not be checked on this try, and the head's
+    approval was taken back: settle starts over."""
 
 
 def _head(pr: Dict[str, Any]) -> str:
@@ -654,25 +655,34 @@ def settle(
     ``scope_holds(new base)`` must say that scope still applies there.
     """
     prefix = f"{repo} pr #{number}"
-    pending = ""  # why the scope was unknown on the try before
-    try:
-        # A scope that could not be checked starts settlement over after a wait, from a
-        # fresh read of the pull request: every check runs again on what GitHub says then.
-        for delay in SCOPE_RETRY_DELAYS:
-            try:
-                return _settle(
-                    config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total,
-                    reviewed_diff, stored, current_pr, current_files, reviewer_login, approval_gate, version, log,
-                    stored_readable, runner, prefix, reviewed_base, scope_base, scope_holds, pending, last_try=False,
-                )
-            except _ScopeUnknown as unknown:
-                pending = str(unknown)
-                time.sleep(delay)
+
+    def attempt(last_try: bool) -> str:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
-            runner, prefix, reviewed_base, scope_base, scope_holds, pending, last_try=True,
+            runner, prefix, reviewed_base, scope_base, scope_holds, last_try=last_try,
         )
+
+    try:
+        try:
+            return attempt(last_try=False)
+        except _ScopeUnknown as unknown:
+            why = str(unknown)
+        # Fail closed first: the head's approval is already taken back. Settlement then starts
+        # over after a wait, from a fresh read of the pull request (every check runs again on
+        # what GitHub says then), and a scope found the same approves again. A try that fails
+        # in any other way is tried again too; nothing stands in the meantime.
+        for delay, last in zip(SCOPE_RETRY_DELAYS, (False,) * (len(SCOPE_RETRY_DELAYS) - 1) + (True,)):
+            time.sleep(delay)
+            try:
+                return attempt(last_try=last)
+            except _ScopeUnknown as unknown:
+                why = str(unknown)
+            except Exception as exc:  # noqa: BLE001 - nothing stands: try again, or report it
+                log(f"{prefix}: WARNING settling the approval again failed: {exc!r}")
+                if last or is_rate_limited(exc):
+                    return f"{why} Trying again failed ({str(exc)[:200]})."
+        return why
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
@@ -705,11 +715,10 @@ def _settle(
     reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
-    pending: str = "",
     last_try: bool = True,
 ) -> str:
-    """settle, one try. ``pending`` (not empty on a retry) says why the scope was unknown on
-    the try before; ``last_try`` False raises _ScopeUnknown where the last try takes back."""
+    """settle, one try. A scope that cannot be checked takes the head's approval back, then
+    raises _ScopeUnknown (to try again) unless ``last_try`` or a rate limit."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
         return ""
@@ -727,28 +736,15 @@ def _settle(
     login = approver_login(gh_bin, token, **kwargs)
 
     def scope_unknown(why: str, final: bool = False) -> str:
-        """Unknown is not the same scope: try again, and on the last try (or in a rate-limit
-        window) take back this head's approval, which nothing would check again."""
-        if last_try or final:
-            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                                   f"Not approved: {why}; retrigger the review to approve it.")
-        raise _ScopeUnknown(why)
+        """Unknown is not the same scope: take this head's approval back now (nothing would
+        check it again), then try again unless this is the last try or a rate limit's window."""
+        note = _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
+                               f"Not approved: {why}; retrigger the review to approve it.")
+        if last_try or final or "could not be dismissed" in note:
+            return note
+        raise _ScopeUnknown(note)
 
-    if pending:
-        # A retry: what GitHub cannot answer now leaves the scope unknown, not the head moved.
-        try:
-            current = current_pr()
-        except Exception as exc:  # noqa: BLE001 - unknown for this try
-            log(f"{prefix}: WARNING the pull request could not be read again: {exc}")
-            return scope_unknown(f"the pull request could not be read again ({str(exc)[:200]})", is_rate_limited(exc))
-        if not _head(current):
-            return scope_unknown("GitHub's answer named no head commit")
-        if _head(current) == head_sha and current.get("state") not in (None, "open"):
-            # Closed at the same head while its scope was unknown: reopened, the approval would stand.
-            return scope_unknown(f"the pull request was closed while its review scope was unknown ({pending})",
-                                 final=True)
-    else:
-        current = current_pr()
+    current = current_pr()
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
     if reasons:
         # A failing head takes back every approval the approver gave on the PR,

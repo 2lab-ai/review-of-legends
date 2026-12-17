@@ -366,11 +366,11 @@ a JSON object at `.github/rol.config`:
   back a secret path or a file the config leaves out. When the base moved between the review and
   its auto-approval, the service reads the file at the new base and approves only if the scope in
   effect there is the same (the config's overrides applied). When the scope cannot be checked (the
-  file read fails, or GitHub names no base), the approval is settled again from the start after 2
-  and then 5 seconds, from a fresh read of the pull request, so every check runs on what GitHub says
-  then. A rate limit is not waited out, and neither is a pull request closed at the same head
-  meanwhile. A scope still unknown after the last try counts as changed: no approval, and the
-  approver's earlier approval of that head is dismissed (retrigger the review to approve again).
+  file read fails, or GitHub names no base), the approver's approval of that head is dismissed at
+  once, so nothing unchecked stands whatever happens next. The approval is then settled again from
+  the start after 2 and then 5 seconds, from a fresh read of the pull request, so every check runs on
+  what GitHub says then, and a scope found the same approves again. A rate limit ends the retries. A
+  scope still unknown after the last try leaves the head unapproved (retrigger the review).
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 - The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is
@@ -382,8 +382,9 @@ diff is not changed — every line, comments included, still reaches the agents 
 `max_diff_chars` — because a comment can be code: directives (`eslint-disable`, `@ts-ignore`, `NOLINT`,
 `//go:build`, pragmas), security-scanner suppressions (`nosec`, `trivy:ignore`, `NOSONAR`,
 `gitleaks:allow`, `checkov:skip`), doctests, magic comments, cgo preambles, template text, a Java Unicode escape
-or a C line splice that ends a comment. The prompt tells the agents to review as code what a
-compiler, linter or build tool acts on in a comment, and to still report a security problem written
+or a C line splice that ends a comment, and CI, deploy and infrastructure annotations. The prompt tells
+the agents to review as code what a program or tool acts on in a comment (anything that changes what
+is built, run, checked, allowed or deployed), and to still report a security problem written
 in a comment (a credential, a secret, personal data). Comment or docstring text the program reads at
 run time is code too: a usage string a CLI parser reads (docopt), a docstring used as an LLM tool
 description or prompt, text a framework parses into routes, schemas or options. Documentation prose
