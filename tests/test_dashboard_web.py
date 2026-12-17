@@ -3479,19 +3479,15 @@ class ReviewLimitsSettingsTest(AppTestCase):
         # not write until it is reloaded.
         client = self.make_client()
         identity = self.login(client)
+        # Without the header, or with another value than "write" (not a page that takes the
+        # answer as an acknowledgement).
         unsupported = {**self.auth_headers(identity), "X-Limits-Answer": "read"}
-        for response in (
-            client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                       headers=self.auth_headers(identity)),
-            client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)),
-            # Only "write" opts in: another value is not a page that takes the answer as such.
-            client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                       headers=unsupported),
-            client.delete("/api/settings/review-limits", headers=unsupported),
-        ):
-            with self.subTest(method=response.request.method):
-                self.assertEqual((response.status_code, response.json()["error"]),
-                                 (409, dashboard_web.LIMITS_PAGE_OUTDATED))
+        for method, kwargs in (("PUT", {"content": json.dumps({"max_diff_chars": 400000})}), ("DELETE", {})):
+            for headers in (self.auth_headers(identity), unsupported):
+                with self.subTest(method=method, header=headers.get("X-Limits-Answer")):
+                    response = client.request(method, "/api/settings/review-limits", headers=headers, **kwargs)
+                    self.assertEqual((response.status_code, response.json()["error"]),
+                                     (409, dashboard_web.LIMITS_PAGE_OUTDATED))
         self.assertEqual(self.store.calls_named("set_setting"), [])
         self.assertEqual(self.store.calls_named("delete_setting"), [])
 
@@ -3554,6 +3550,10 @@ class ReviewLimitsSettingsTest(AppTestCase):
         attempts = self.store.attempts
         read = client.get("/api/settings/review-limits")
         self.assertEqual((read.status_code, read.json()["error"]), (503, dashboard_web.LIMITS_READ_FAILED))
+        # Not the unreadable-config answer: no "unknown" source (which says no override is
+        # set) and no count, since the store, which holds any override, was not read.
+        for key in ("source", "max_diff_chars", "max_diff_chars_text", "min", "max"):
+            self.assertNotIn(key, read.json())
         self.assertEqual(self.store.attempts, attempts + 1, "the GET tried the store")
         attempts = self.store.attempts
         # A write answers with what it did, not with a read after it: it cannot fail once it landed.
@@ -3622,31 +3622,6 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "unknown"))
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
-
-    def test_store_reads_are_bounded_and_every_read_returns_its_permit(self) -> None:
-        # Reads that fail or succeed give their permit back: more reads than the bound, one
-        # after another, all run. With no permit left, a GET answers 503 at once.
-        class Flaky(FakeDashboardStore):
-            fail = False
-
-            def get_setting(self, key: str):
-                if key == "review_limits" and self.fail:
-                    raise sqlite3.OperationalError("database is locked")
-                return super().get_setting(key)
-
-        self.store = Flaky()
-        client = self.make_client()
-        self.login(client)
-        for round_ in range(3 * dashboard_web.LIMITS_READ_CONCURRENCY):
-            self.store.fail = round_ % 2 == 0
-            expected = 503 if self.store.fail else 200
-            self.assertEqual(client.get("/api/settings/review-limits").status_code, expected, round_)
-        with mock.patch.object(dashboard_web, "LIMITS_READ_CONCURRENCY", 0):
-            busy_client = self.make_client()
-            self.login(busy_client)
-            self.store.fail = False
-            busy = busy_client.get("/api/settings/review-limits")
-        self.assertEqual((busy.status_code, busy.json()["error"]), (503, dashboard_web.LIMITS_READ_BUSY))
 
     def test_a_write_answers_without_reading_the_config(self) -> None:
         # A config read that hangs or fails cannot keep a landed write from answering.

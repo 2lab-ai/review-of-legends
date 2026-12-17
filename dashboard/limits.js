@@ -121,8 +121,6 @@ export const UNVERIFIED_NOTICE = {
 /** The same, for an answer that did not confirm the change (no value named before the read). */
 export const UNCONFIRMED_PENDING_NOTICE = 'The server did not confirm the change. Reading which limit the next review uses...';
 
-
-/** "another value is in effect now: …", for a change that landed and was replaced since. */
 /** The value in effect for a notice: no relative time, and said in words when the
  *  config cannot be read and no dashboard value is set (no count is known). */
 function inEffect(limits) {
