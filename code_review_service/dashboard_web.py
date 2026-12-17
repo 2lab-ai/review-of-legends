@@ -2028,29 +2028,6 @@ def create_app(
         except (svc.ServiceError, ValueError) as exc:
             return None, sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
 
-    def _limits_payload(stored: Optional[Dict[str, Any]], config: Optional[Dict[str, Any]],
-                        config_error: Optional[str]) -> Dict[str, Any]:
-        """The limits in effect given ``stored`` (the dashboard's row, None: no row) and
-        the config read before it. A config that cannot be read leaves its own value
-        unknown, and the value in effect too unless the dashboard's override decides:
-        then the source is "unknown", never the built-in default passed off as the config's.
-        """
-        payload = _limits_base()
-        if config_error:
-            payload["error"] = config_error
-        config_chars = None if config is None else review_limits.config_max_diff_chars(config)
-        payload["config_max_diff_chars"] = config_chars
-        payload["config_max_diff_chars_text"] = None if config_chars is None else str(config_chars)
-        chars: Optional[int]
-        chars, source = review_limits.effective(config or {}, _stored_value(stored))
-        if config is None and source != review_limits.SOURCE_DASHBOARD:
-            chars, source = None, SOURCE_UNKNOWN
-        payload["max_diff_chars"] = chars
-        payload["max_diff_chars_text"] = None if chars is None else str(chars)
-        payload["source"] = source
-        _attribution(payload, stored)
-        return payload
-
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
         # The config first, the store after: an override set while the config was read is seen.
@@ -2061,13 +2038,24 @@ def create_app(
                 stored = await run_in_threadpool(store.get_setting, review_limits.SETTING)
             except Exception:  # noqa: BLE001 - any store failure means the same here
                 raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
-        payload = _limits_payload(stored, config, config_error)
-        if payload["source"] == SOURCE_UNKNOWN:
-            # As for a store read: no value at all rather than one that is not in effect
-            # (an older page shows the error). The body still says "unknown" and the
-            # range, so this page can offer a blank form: a dashboard value decides
-            # without the config.
-            return _json({key: payload[key] for key in ("error", "source", "min", "max")}, status_code=503)
+        chars, source = review_limits.effective(config or {}, _stored_value(stored))
+        if config is None and source != review_limits.SOURCE_DASHBOARD:
+            # The config cannot be read and no dashboard value decides: no value at all
+            # rather than the built-in default passed off as the config's (an older page
+            # shows the error). The body says "unknown" and the range, so this page can
+            # offer a blank form: a dashboard value decides without the config.
+            return _json({"error": config_error, "source": SOURCE_UNKNOWN, "min": review_limits.MIN_MAX_DIFF_CHARS,
+                          "max": review_limits.MAX_MAX_DIFF_CHARS}, status_code=503)
+        payload = _limits_base()
+        if config_error:
+            payload["error"] = config_error
+        config_chars = None if config is None else review_limits.config_max_diff_chars(config)
+        payload.update(
+            config_max_diff_chars=config_chars,
+            config_max_diff_chars_text=None if config_chars is None else str(config_chars),
+            max_diff_chars=chars, max_diff_chars_text=str(chars), source=source,
+        )
+        _attribution(payload, stored)
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None

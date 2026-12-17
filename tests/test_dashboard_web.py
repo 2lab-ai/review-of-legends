@@ -3532,10 +3532,13 @@ class ReviewLimitsSettingsTest(AppTestCase):
     def test_a_store_that_cannot_be_read_never_reports_the_config_value_as_in_effect(self) -> None:
         class Unreadable(FakeDashboardStore):
             locked = False
+            attempts = 0
 
             def get_setting(self, key: str):
-                if key == "review_limits" and self.locked:
-                    raise sqlite3.OperationalError("database is locked")
+                if key == "review_limits":
+                    self.attempts += 1  # counted before a locked read raises
+                    if self.locked:
+                        raise sqlite3.OperationalError("database is locked")
                 return super().get_setting(key)
 
         self.write_limit_config(250000)
@@ -3543,21 +3546,27 @@ class ReviewLimitsSettingsTest(AppTestCase):
         client = self.make_client()
         identity = self.login(client)
         self.store.locked = True
+        attempts = self.store.attempts
         read = client.get("/api/settings/review-limits")
         self.assertEqual((read.status_code, read.json()["error"]), (503, dashboard_web.LIMITS_READ_FAILED))
+        self.assertEqual(self.store.attempts, attempts + 1, "the GET tried the store")
+        attempts = self.store.attempts
         # A write answers with what it did, not with a read after it: it cannot fail once it landed.
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                          headers=self.limits_headers(identity))
         self.assertEqual(put.status_code, 200, put.text)
         self.assertEqual((put.json()["max_diff_chars"], put.json()["source"], put.json()["updated_by"]),
                          (400000, "dashboard", ADMIN_EMAIL))
+        self.assertEqual(self.store.attempts, attempts, "the PUT did not read the store")
         self.store.locked = False
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (400000, "dashboard"), "the PUT landed")
         self.store.locked = True
+        attempts = self.store.attempts
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
+        self.assertEqual(self.store.attempts, attempts, "the DELETE did not read the store")
         self.store.locked = False
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"), "the DELETE landed")

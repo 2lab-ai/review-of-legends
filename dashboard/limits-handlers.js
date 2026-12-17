@@ -12,15 +12,24 @@ import { syncLimitForm } from './view-settings.js';
  *  stops waiting and asks for a reload (the write is not sent again). */
 export const VERIFY_SECONDS = 20;
 
-/** `draft: null` follows the server; `requested` includes failed reads. `saving` lasts
- *  through the read after a write's answer (at most VERIFY_SECONDS); `change` survives a
- *  failed read until a successful read or an edit. Only the newest read applies
- *  (`readGeneration`); a write's answer starts one, so no older read outlives it. */
+/** `draft: null` follows the server. `saving` lasts through the read after a write's
+ *  answer (at most VERIFY_SECONDS): `verifying` is that write's change, and only a read
+ *  started for it frees the form. `change` survives a failed read until a successful
+ *  read or an edit. Only the newest read applies (`readGeneration`, which also says a
+ *  read was ever asked for); a write's answer starts one, so no older read outlives it.
+ *  `errorFrom`: whether `error` came from a read or a write (a read clears only its own). */
 export function emptyLimitsModel() {
   return {
-    limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
-    requested: false, readGeneration: 0, verifyTimer: null,
+    limits: null, draft: null, loading: false, saving: null, error: null, errorFrom: null, notice: null, loaded: false,
+    change: null, verifying: null, readGeneration: 0, verifyTimer: null,
   };
+}
+
+/** A read's error replaces only a read's: a failed save's stays until the next change. */
+function setReadError(model, error) {
+  if (error === null && model.errorFrom !== 'read') return;
+  model.error = error;
+  model.errorFrom = error === null ? null : 'read';
 }
 
 const STALLED_READ = {
@@ -65,27 +74,29 @@ export function createLimitHandlers({
   function unconfirmed(model, error) {
     if (model.limits) model.limits = { ...model.limits, lastKnown: true };
     model.notice = model.change ? model.change.unverified : null;
-    model.error = error;
+    setReadError(model, error);
   }
 
   /** The wait after a write's answer is over (its read ended, or took too long). */
   function release(model) {
     if (model.verifyTimer !== null) timers.clearTimeout(model.verifyTimer);
     model.verifyTimer = null;
+    model.verifying = null;
     model.saving = null;
   }
 
   async function loadLimitSettings() {
     const model = getModel();
-    model.requested = true;
     // Every read starts at once (a setting event's, or the one after a write's answer,
     // is never held behind a stalled one), and only the newest applies.
     const generation = ++model.readGeneration;
     const current = () => getModel() === model && generation === model.readGeneration;
-    // The read that follows a save or reset's answer: it ends the wait, whatever it finds.
-    const settling = model.saving !== null && model.change !== null;
+    // A read started while a write's answer awaits verification ends that wait (whatever
+    // it finds), but only for that write: a later write, after the deadline freed the
+    // form, is not this read's to release.
+    const verifies = model.verifying;
     model.loading = true;
-    model.error = null;
+    setReadError(model, null);
     render();
     try {
       const payload = await api.reviewLimits();
@@ -93,7 +104,7 @@ export function createLimitHandlers({
         const limits = projectLimits(payload);
         if (limits.known) {
           showInEffect(model, limits);
-          model.error = null;
+          setReadError(model, null);
         } else {
           unconfirmed(model, {
             title: 'The review limit in effect could not be read',
@@ -112,14 +123,14 @@ export function createLimitHandlers({
           // shows a blank form (Use config off; a dashboard value decides without the
           // config); only the count in effect stays unknown. Its diagnostic is the error.
           showInEffect(model, { ...projectLimits(error.body), error: null });
-          model.error = described;
+          setReadError(model, described);
         } else {
           unconfirmed(model, described);
         }
       } : () => {});
     } finally {
       if (generation === model.readGeneration) model.loading = false;
-      if (settling && current()) release(model);
+      if (verifies !== null && current() && model.verifying === verifies) release(model);
       render();
     }
   }
@@ -140,6 +151,7 @@ export function createLimitHandlers({
     if (model.saving) return;
     model.saving = saving;
     model.error = null;
+    model.errorFrom = null;
     model.notice = null;
     model.change = null;
     render();
@@ -164,20 +176,22 @@ export function createLimitHandlers({
         blocksResend: saving === 'save',
       };
       model.change = change;
+      model.verifying = change;
       model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
       answered = true;
       model.verifyTimer = timers.setTimeout(() => {
         model.verifyTimer = null;
-        if (getModel() !== model || model.saving !== saving || model.change !== change) return;
+        if (getModel() !== model || model.verifying !== change) return;
         release(model);
         unconfirmed(model, STALLED_READ);
         render();
       }, VERIFY_SECONDS * 1000);
     } catch (error) {
-      // The draft stays for another try.
+      // The draft stays for another try; a read that succeeds meanwhile keeps this error.
       handleError(error, (described) => {
         model.error = described;
+        model.errorFrom = 'write';
       });
     } finally {
       // Answered: the read that follows frees the form. Failed: nothing changed.
@@ -212,7 +226,7 @@ export function createLimitHandlers({
   // The coalesced refresh a setting event or a stream resync asks for: once the section
   // was opened, also while its first read runs (the change the event announces may
   // postdate that read) or after it failed (the store may be back).
-  const refresher = createCoalescer(() => (getModel().requested ? loadLimitSettings() : null), coalescer);
+  const refresher = createCoalescer(() => (getModel().readGeneration > 0 ? loadLimitSettings() : null), coalescer);
 
   return { loadLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
 }

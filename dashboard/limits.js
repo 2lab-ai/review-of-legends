@@ -156,8 +156,9 @@ export function saveOutcome(limits, value, landed = false) {
 /** What a reset did (as saveOutcome). */
 export function resetOutcome(limits, landed = false) {
   if (limits.source === 'unknown') {
-    // No dashboard value is set (the reset holds), but the config's value is not known.
-    return { confirmed: true, notice: 'Dashboard limit removed. The config could not be read, so the limit the next review uses is not known.' };
+    // No dashboard value is set (the reset holds), but the config's value is not known:
+    // not "confirmed", so the field keeps what the admin typed instead of going blank.
+    return { confirmed: false, notice: 'Dashboard limit removed. The config could not be read, so the limit the next review uses is not known.' };
   }
   if (limits.source !== 'dashboard') {
     return { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' };
