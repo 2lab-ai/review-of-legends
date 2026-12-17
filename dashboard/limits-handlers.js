@@ -3,22 +3,24 @@
  *  session error handling; only HTTP is faked in the tests. */
 import { createAdminListSync } from './admins.js';
 import {
-  PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
+  PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, UNVERIFIED_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome,
+  saveOutcome, untouchedLastKnown,
 } from './limits.js';
 import { syncLimitForm } from './view-settings.js';
 
 /** A fresh model: `limits` is the last read of the limits in effect (limits.js
  *  projectLimits), `draft` what the admin typed (null: the field follows the value in
  *  effect), `saving` is 'save' or 'reset' while a change is in flight and until the
- *  read after its answer (`awaitingRead`) settles or fails, and `change` judges the
- *  last save or reset (limits.js saveOutcome/resetOutcome) against the reads after
- *  its answer, until one confirms it or the admin types again.
+ *  read after its answer settles or fails, and `change` is the last save or reset once
+ *  answered: `judge(limits)` (limits.js saveOutcome/resetOutcome) for the first read
+ *  that succeeds after it, and `unverified`, what to say while none has (a write that
+ *  landed), until that read or the admin typing again retires it.
  *  `requested`: a read was asked for (the section was opened), even one that failed.
  *  `sync` orders reads against save/reset answers the way the admin list does (admins.js). */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
-    awaitingRead: false, requested: false, sync: createAdminListSync(),
+    requested: false, sync: createAdminListSync(),
   };
 }
 
@@ -33,7 +35,7 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     model.limits = limits;
     model.loaded = true;
     if (model.change) {
-      const outcome = model.change(limits);
+      const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
       if (outcome.confirmed) model.draft = null;
       model.change = null;
@@ -55,15 +57,18 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     model.error = null;
     render();
     let again = false;
+    // The read that follows a save or reset's answer: it ends the wait, whatever it finds.
+    const settling = model.saving !== null && model.change !== null;
     // Not when a save/reset answer was applied meanwhile: this read is older (and
     // its failure says nothing about that answer); another read follows.
     const current = () => getModel() === model && model.sync.canApplyRead();
     // Keep what is on screen and the draft, marked last known (so it never disables
-    // Save as "Saved"); a notice about the value in effect no longer holds. The error
-    // says what went wrong, with Reload.
+    // Save as "Saved"). A notice about the value in effect no longer holds; a write
+    // that landed is still said, naming no value. The error says what went wrong,
+    // with Reload.
     const unconfirmed = (error) => {
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
-      model.notice = null;
+      model.notice = model.change ? model.change.unverified : null;
       model.error = error;
     };
     try {
@@ -82,17 +87,11 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
         }
       }
     } catch (error) {
-      const applies = current();
-      handleError(error, (described) => {
-        if (applies) unconfirmed(described);
-      });
+      // A stale read's failure still reaches session handling (401), not the model.
+      handleError(error, current() ? unconfirmed : () => {});
     } finally {
       model.loading = false;
-      // The read after a save or reset ends it, whatever it found: the form is free again.
-      if (current() && model.awaitingRead) {
-        model.awaitingRead = false;
-        model.saving = null;
-      }
+      if (settling) model.saving = null;
       again = model.sync.finishRead();
       render();
     }
@@ -133,10 +132,12 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       // does, the form stays busy, the value on screen (from before this write) is
       // last known, and the notice names no value.
       const ack = outcome(projectLimits(await request()), false);
-      model.change = (limits) => outcome(limits, ack.confirmed);
+      model.change = {
+        judge: (limits) => outcome(limits, ack.confirmed),
+        unverified: ack.confirmed ? UNVERIFIED_NOTICE[saving] : null,
+      };
       model.notice = ack.confirmed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
-      model.awaitingRead = true;
       readNow = model.sync.applyMutation();
     } catch (error) {
       // The draft stays for another try.
@@ -144,7 +145,8 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
         model.error = described;
       });
     } finally {
-      if (!model.awaitingRead) model.saving = null;
+      // Answered: the read that follows frees the form. Failed: nothing changed.
+      if (!model.change) model.saving = null;
       render();
     }
     if (readNow && getModel() === model) loadLimitSettings();
@@ -152,7 +154,9 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
 
   function saveLimits() {
     const model = getModel();
-    if (!model.limits || model.saving) return;
+    // A last-known value the field shows by itself is not the admin's: saving it could
+    // overwrite a newer one. Typed (even the same number), it is.
+    if (!model.limits || model.saving || untouchedLastKnown(model)) return;
     // Judged now, not at render: typing changes the draft without a render, and
     // syncLimitForm already shows a bad draft's error and disables Save.
     const parsed = parseLimitDraft(limitDraft(model), model.limits);

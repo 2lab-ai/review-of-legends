@@ -420,8 +420,8 @@ change over several parts, so GitHub sends the file's whole diff in each. A part
 squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
 next part's own commits onto the updated base (`git rebase --onto <base> <commit the next part was
 built on> <next part>`), push that branch alone with a lease on the tip it was rebased from
-(`git push --force-with-lease=<next part>:<that tip> <remote> <next part>`), retarget its pull
-request to that base, and restack the parts after it:
+(`git push --no-follow-tags --force-with-lease=<next part>:<that tip> <remote> <next part>`),
+retarget its pull request to that base, and restack the parts after it:
 otherwise its diff holds both parts again, and a plain rebase replays the merged part's commits.
 The recipe is for a branch without merge commits: `git rebase` drops merges, so a change made only
 in a merge must be checked by hand.

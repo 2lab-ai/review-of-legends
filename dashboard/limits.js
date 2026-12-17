@@ -8,7 +8,6 @@ import { relativeTime } from './format.js';
 export const LIMITS_NOTE = 'Counted in characters, not lines: a pull request past it is reviewed in part, and the review tells its author to split it into stacked pull requests. Saving applies to the next review attempt.';
 
 const SOURCES = ['dashboard', 'config', 'default'];
-const DEFAULT_MAX_DIFF_CHARS = '180000';
 
 function wholeNumber(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
@@ -40,7 +39,8 @@ export function projectLimits(payload) {
     lastKnown: false,
     maxDiffCharsText: inEffect,
     source: raw.source,
-    configMaxDiffCharsText: count(raw.config_max_diff_chars, raw.config_max_diff_chars_text) || DEFAULT_MAX_DIFF_CHARS,
+    // Null when the server could not read the config.
+    configMaxDiffCharsText: count(raw.config_max_diff_chars, raw.config_max_diff_chars_text),
     min: wholeNumber(raw.min, 10000),
     max: wholeNumber(raw.max, 2000000),
     updatedAt: text(raw.updated_at),
@@ -70,6 +70,11 @@ export function limitDraft(model) {
   return model.draft ?? (model.limits ? model.limits.maxDiffCharsText : '');
 }
 
+/** Whether the field shows a last-known value the admin did not type: Save stays off. */
+export function untouchedLastKnown(model) {
+  return model.draft === null && !!model.limits && model.limits.lastKnown;
+}
+
 /** The typed draft, checked as the server will: a whole number in range.
  *  Commas, spaces and underscores are accepted as digit separators.
  *  `unchanged`: it names the value already saved on the dashboard. */
@@ -93,6 +98,13 @@ export function parseLimitDraft(draft, limits) {
 export const PENDING_NOTICE = {
   save: 'Limit saved. Reading which limit the next review uses...',
   reset: 'Dashboard limit removed. Reading which limit the next review uses...',
+};
+
+/** What a save or reset that landed says when the read after it failed: still no value
+ *  named, and a warning not to repeat the write blind. */
+export const UNVERIFIED_NOTICE = {
+  save: 'Limit saved, but the limit in effect could not be read. Reload to check it before saving again.',
+  reset: 'Dashboard limit removed, but the limit in effect could not be read. Reload to check it before changing it again.',
 };
 
 /** The same, for an answer that did not confirm the change (no value named before the read). */

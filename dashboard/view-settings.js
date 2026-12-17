@@ -42,7 +42,7 @@ import {
 } from './authors.js';
 import { cell, el, field, headerCell, replace, statusChip } from './dom.js';
 import { formatTimestamp, relativeTime } from './format.js';
-import { LIMITS_NOTE, describeLimitSource, formatChars, limitDraft, parseLimitDraft } from './limits.js';
+import { LIMITS_NOTE, describeLimitSource, formatChars, limitDraft, parseLimitDraft, untouchedLastKnown } from './limits.js';
 import {
   CLAUDE_NOTE,
   MAX_FALLBACKS,
@@ -392,7 +392,7 @@ export function renderLimitSettings({
       field('Diff the agents read, at most', `${formatChars(limits.maxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`, { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
-        ? field('Config default', formatChars(limits.configMaxDiffCharsText), { mono: true })
+        ? field('Config default', limits.configMaxDiffCharsText ? formatChars(limits.configMaxDiffCharsText) : 'could not be read', { mono: true })
         : null,
     ].filter(Boolean)));
   }
@@ -424,7 +424,8 @@ export function renderLimitSettings({
           class: 'button button--primary',
           type: 'submit',
           id: 'limits-save',
-          disabled: saving || !form.ok || form.unchanged,
+          // A last-known value the field filled in by itself is not saved blind.
+          disabled: saving || !form.ok || form.unchanged || untouchedLastKnown(model),
           'aria-busy': model.saving === 'save' ? 'true' : null,
           text: model.saving === 'save' ? 'Saving...' : form.unchanged ? 'Saved' : 'Save limit',
         }),

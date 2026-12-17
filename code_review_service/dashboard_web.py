@@ -190,6 +190,8 @@ UNREADABLE_REPOSITORIES = (
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
 #: The review limits could not be read (nothing was written: a write answers from itself).
 LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
+#: The limits' source when the config cannot be read and no dashboard override decides.
+SOURCE_UNKNOWN = "unknown"
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
     "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
     "(a failing review still dismisses earlier approvals)."
@@ -1996,25 +1998,35 @@ def create_app(
     # ``*_text`` fields carry the exact digits of a value JavaScript numbers
     # cannot hold (past 2**53).
     async def _limits_payload(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """The limits in effect given ``stored``, the dashboard's row (None: no row)."""
+        """The limits in effect given ``stored``, the dashboard's row (None: no row).
+
+        A config that cannot be read leaves its own value unknown (None), and the
+        value in effect too unless the dashboard's override decides it: then the
+        source is "unknown", never the built-in default passed off as the config's.
+        """
         payload: Dict[str, Any] = {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
             "max": review_limits.MAX_MAX_DIFF_CHARS,
+            "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
             "updated_at": None,
             "updated_by": None,
         }
+        config: Optional[Dict[str, Any]]
         try:
             config = await current_config()
         except (svc.ServiceError, ValueError) as exc:
-            config = {}
+            config = None
             payload["error"] = sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
-        config_chars = review_limits.config_max_diff_chars(config)
+        config_chars = None if config is None else review_limits.config_max_diff_chars(config)
         payload["config_max_diff_chars"] = config_chars
-        payload["config_max_diff_chars_text"] = str(config_chars)
+        payload["config_max_diff_chars_text"] = None if config_chars is None else str(config_chars)
         value = stored.get("value") if isinstance(stored, dict) else None
-        chars, source = review_limits.effective(config, value if isinstance(value, dict) else None)
+        chars: Optional[int]
+        chars, source = review_limits.effective(config or {}, value if isinstance(value, dict) else None)
+        if config is None and source != review_limits.SOURCE_DASHBOARD:
+            chars, source = None, SOURCE_UNKNOWN
         payload["max_diff_chars"] = chars
-        payload["max_diff_chars_text"] = str(chars)
+        payload["max_diff_chars_text"] = None if chars is None else str(chars)
         payload["source"] = source
         if source == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
             payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
@@ -2030,6 +2042,9 @@ def create_app(
             except Exception:  # noqa: BLE001 - any store failure means the same here
                 raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         payload = await _limits_payload(stored)
+        if payload["source"] == SOURCE_UNKNOWN:
+            # As for a store read: no value at all rather than one that is not in effect.
+            raise HTTPException(status_code=503, detail=payload["error"])
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None

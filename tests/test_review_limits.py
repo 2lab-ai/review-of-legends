@@ -26,6 +26,12 @@ def _file(name: str, patch: str | None = "@@ -1,1 +1,2 @@\n context\n+added\n", 
     return item
 
 
+def whole_diff_chars(files: list) -> int:
+    """The length of the agents' diff of ``files`` with no limit, as the builder writes it:
+    an expected size independent of diff_chars_needed, which the review body reports."""
+    return len(svc.diff_and_shown_files(files, max_chars=10 ** 9)[0])
+
+
 class ValidateTest(unittest.TestCase):
     def test_a_stored_value_is_a_whole_number_in_range(self) -> None:
         self.assertEqual(limits.validate_stored({"max_diff_chars": 400000}), {"max_diff_chars": 400000})
@@ -77,12 +83,13 @@ class AdviceTest(unittest.TestCase):
         self.assertNotIn("Spread a large file", text)
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
-        self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base "
-                      "(`git rebase --onto <base> <commit the next part was built on> <next part>`, for a branch "
-                      "without merge commits; with merges, check that changes made in a merge survive), push that "
-                      "branch alone with a lease on the tip you rebased from (`git push --force-with-lease=<next "
-                      "part>:<that tip> <remote> <next part>`), retarget its pull request to that base, and "
-                      "restack the parts after it the same way", text)
+        # The restack recipe, piece by piece: the cutoff, the merge caveat, one branch pushed with a
+        # pinned lease and no tags, then retarget and restack.
+        self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base", text)
+        self.assertIn("`git rebase --onto <base> <commit the next part was built on> <next part>`", text)
+        self.assertIn("with merges, check that changes made in a merge survive", text)
+        self.assertRegex(text, r"`git push --no-follow-tags --force-with-lease=<next part>:<that tip> <remote> "
+                               r"<next part>`.*retarget.*restack")
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
@@ -179,7 +186,7 @@ class ReviewPrLimitTest(unittest.TestCase):
         client, _ = self.run_review(files, max_diff_chars=400)
         body = client.reviews[0][0]
         self.assertIn("**Partial review:**", body)
-        needed = svc.diff_chars_needed(files)
+        needed = whole_diff_chars(files)
         self.assertIn(f"the diff of the files it reviews is {needed:,} characters and this review reads up to 400 "
                       "(`max_diff_chars`, config/reviewer.json)", body)
         self.assertIn("**stacked pull requests**", body)
@@ -198,7 +205,7 @@ class ReviewPrLimitTest(unittest.TestCase):
         self.assertNotIn("x" * 20000, seen[0])
         self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
         # Every patch is whole: the size is exact, not a floor.
-        self.assertIn(f"the diff of the files it reviews is {svc.diff_chars_needed(files):,} characters", client.reviews[0][0])
+        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars(files):,} characters", client.reviews[0][0])
         self.assertNotIn("at least", client.reviews[0][0])
 
     def test_files_left_out_by_the_scope_alone_bring_no_stacking_advice(self) -> None:
@@ -213,7 +220,7 @@ class ReviewPrLimitTest(unittest.TestCase):
                  _file("gen.py", additions=5000)]
         client, _ = self.run_review(files, max_diff_chars=10000)
         body = client.reviews[0][0]
-        self.assertIn(f"the diff of the files it reviews is at least {svc.diff_chars_needed(files):,} characters", body)
+        self.assertIn(f"the diff of the files it reviews is at least {whole_diff_chars(files):,} characters", body)
         self.assertIn("past the diff budget", body)
 
     def test_a_file_github_sent_no_patch_for_asks_for_a_part_of_its_own(self) -> None:

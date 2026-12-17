@@ -3427,10 +3427,13 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.oauth.token = {"access_token": "at", "userinfo": dict(VIEWER_USERINFO)}
         return self.login(client)
 
-    def test_get_reports_the_config_value_until_the_dashboard_sets_one(self) -> None:
-        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
+    def write_limit_config(self, max_diff_chars: Any) -> None:
+        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": max_diff_chars,
                                                 "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
                                     encoding="utf-8")
+
+    def test_get_reports_the_config_value_until_the_dashboard_sets_one(self) -> None:
+        self.write_limit_config(250000)
         client = self.make_client()
         self.viewer_login(client)
         payload = client.get("/api/settings/review-limits").json()
@@ -3438,8 +3441,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertNotIn("error", payload)
         self.assertEqual(payload["source"], "config")
         self.assertEqual(payload["config_max_diff_chars"], 250000)
-        self.assertEqual((payload["min"], payload["max"]), (10000, 2000000))
-        self.assertNotIn("default", payload)
+        self.assertEqual((payload["min"], payload["max"], payload["default"]), (10000, 2000000, 180000))
         self.assertEqual((payload["max_diff_chars_text"], payload["config_max_diff_chars_text"]), ("250000", "250000"))
         self.assertIsNone(payload["updated_by"])
 
@@ -3493,9 +3495,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(self.store.calls_named("delete_setting"), [])
 
     def test_delete_hands_the_value_back_to_the_config_on_a_fresh_read(self) -> None:
-        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
-                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
-                                    encoding="utf-8")
+        self.write_limit_config(250000)
         client = self.make_client()
         identity = self.login(client)
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
@@ -3516,9 +3516,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
                     raise sqlite3.OperationalError("database is locked")
                 return super().get_setting(key)
 
-        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
-                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
-                                    encoding="utf-8")
+        self.write_limit_config(250000)
         self.store = Unreadable()
         client = self.make_client()
         identity = self.login(client)
@@ -3556,9 +3554,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
                 super().set_setting(key, {"max_diff_chars": 700000}, "other@company.example")
                 return existed
 
-        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
-                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
-                                    encoding="utf-8")
+        self.write_limit_config(250000)
         self.store = Busy()
         client = self.make_client()
         identity = self.login(client)
@@ -3572,11 +3568,27 @@ class ReviewLimitsSettingsTest(AppTestCase):
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (700000, "dashboard"))
 
+    def test_a_config_that_cannot_be_read_is_never_passed_off_as_the_default(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        self.config_path.write_text("{ not json", encoding="utf-8")
+        read = client.get("/api/settings/review-limits")
+        self.assertEqual(read.status_code, 503, read.text)
+        self.assertIn("config max_diff_chars unavailable", read.json()["error"])
+        # A reset lands; its answer says the value in effect is not known, not "180,000, default".
+        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).json()
+        self.assertEqual((deleted["max_diff_chars"], deleted["source"], deleted["config_max_diff_chars"]),
+                         (None, "unknown", None))
+        # A dashboard override still decides, even without the config.
+        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                         headers=self.auth_headers(identity)).json()
+        self.assertEqual((put["max_diff_chars"], put["source"], put["config_max_diff_chars"]), (400000, "dashboard", None))
+        read = client.get("/api/settings/review-limits").json()
+        self.assertEqual((read["max_diff_chars"], read["source"]), (400000, "dashboard"))
+
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:
         big = 9223372036854775807
-        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": big,
-                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
-                                    encoding="utf-8")
+        self.write_limit_config(big)
         client = self.make_client()
         self.login(client)
         payload = client.get("/api/settings/review-limits").json()
