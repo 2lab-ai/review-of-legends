@@ -444,23 +444,22 @@ def ensure_venv(root: Path, version: str, base_dir: Path, python: Path) -> Path:
 def plist_venv(destination: Path) -> Optional[Path]:
     """The venv the installed job runs (``<venv>/bin/python`` in its plist), if readable."""
     try:
-        with destination.open("rb") as handle:
-            spec = plistlib.load(handle)
-        python = Path(str(spec["ProgramArguments"][0]))
+        python = Path(str(plistlib.loads(destination.read_bytes())["ProgramArguments"][0]))
     except Exception:  # noqa: BLE001 - no job yet, or a plist this installer did not write
         return None
     return python.parent.parent if python.parent.name == "bin" else None
 
 
 def plist_domain(destination: Path) -> str:
-    """The domain an installed plist was written for: ``user/`` when it is limited
-    to the ``Background`` session (session_type), else ``gui/``."""
+    """The domain an installed plist was written for: ``user/`` when it may load
+    in the ``Background`` session (session_type writes "Background"; a host may
+    keep ``[Aqua, Background]``), else ``gui/``."""
     try:
-        with destination.open("rb") as handle:
-            limit = plistlib.load(handle).get("LimitLoadToSessionType")
-    except Exception:  # noqa: BLE001 - unreadable plist: the default domain, as before
+        limit = plistlib.loads(destination.read_bytes()).get("LimitLoadToSessionType")
+    except Exception:  # noqa: BLE001 - no plist yet: the default domain (cmd_start checks it first)
         return gui_domain()
-    return user_domain() if limit == "Background" else gui_domain()
+    background = limit == "Background" or (isinstance(limit, list) and "Background" in limit)
+    return user_domain() if background else gui_domain()
 
 
 def loaded_venv(label: str) -> Optional[Path]:
@@ -769,36 +768,55 @@ def _daemon_status_in(candidate: str) -> str:
 #: How long boot_out waits for a job to finish exiting. launchd kills a job
 #: that has not exited 20 seconds after SIGTERM (ExitTimeOut).
 BOOTOUT_WAIT_SECONDS = 60
+#: Longest a single launchctl probe may take, so one stalled probe cannot spend
+#: the whole wait: the next round probes again, in both domains.
+PROBE_SECONDS = 10
 
 
-def label_presence(label: str, deadline: Optional[float] = None) -> str:
-    """Whether launchd lists ``label``: "loaded" in either domain, "absent" when
-    launchctl positively says it is in neither (NOT_LOADED_MARKERS), else
-    "unknown": a probe that failed another way proves nothing. With
-    ``deadline`` (a time.monotonic() value), every probe gets only the time left
-    until then; once it has passed the answer is "expired", unprobed."""
+def print_pid(output: str) -> Optional[str]:
+    """The pid in ``launchctl print`` output, or None when it lists none."""
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("pid = "):
+            return stripped[len("pid = "):].strip()
+    return None
+
+
+def probe(label: str, candidate: str, timeout: float) -> Tuple[str, Optional[str]]:
+    """One ``launchctl print`` of ``label`` in ``candidate``, cut off after
+    ``timeout``: ("loaded", pid), ("absent", None) when launchctl positively
+    says it is not loaded there (NOT_LOADED_MARKERS), else ("unknown", None)."""
+    try:
+        completed = run(["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "unknown", None
+    output = completed.stdout or ""
+    if completed.returncode == 0:
+        return "loaded", print_pid(output)
+    return ("absent" if any(marker in output.lower() for marker in NOT_LOADED_MARKERS) else "unknown"), None
+
+
+def label_presence(label: str, deadline: float) -> Tuple[str, Optional[str]]:
+    """Whether launchd lists ``label``: ("loaded", pid) in either domain, "absent"
+    when launchctl positively says it is in neither, else "unknown": a probe
+    that failed another way proves nothing. Every probe gets the time left
+    until ``deadline`` (a time.monotonic() value), at most PROBE_SECONDS. When it
+    has passed before the first probe the answer is "expired"; a round it cuts
+    short is "unknown"."""
     answer = "absent"
-    for candidate in (gui_domain(), user_domain()):
-        timeout = None
-        if deadline is not None:
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                return "expired"
-        try:
-            completed = run(
-                ["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=timeout
-            )
-        except subprocess.TimeoutExpired:
+    for index, candidate in enumerate((gui_domain(), user_domain())):
+        timeout = min(deadline - time.monotonic(), PROBE_SECONDS)
+        if timeout <= 0:
+            return ("unknown" if index else "expired"), None
+        state, pid = probe(label, candidate, timeout)
+        if state == "loaded":
+            return state, pid
+        if state == "unknown":
             answer = "unknown"
-            continue
-        if completed.returncode == 0:
-            return "loaded"
-        if not any(marker in (completed.stdout or "").lower() for marker in NOT_LOADED_MARKERS):
-            answer = "unknown"
-    return answer
+    return answer, None
 
 
-def boot_out(label: str) -> None:
+def boot_out(label: str) -> bool:
     """Unload ``label`` from both domains, and wait until launchd no longer lists it.
 
     Both domains, not only the ones ``launchctl print`` names: a failed print
@@ -806,15 +824,32 @@ def boot_out(label: str) -> None:
     the job is still exiting; bootstrapping the label before it is gone fails
     with "Bootstrap failed: 5: Input/output error". Only a positive "not
     loaded" ends the wait, and every probe is bounded by what is left of it.
+
+    False when another process (a host's recovery job) loads the label again
+    during the wait: launchd then lists a pid the label did not run under
+    before the bootout. That job will not leave, so the wait ends there.
     """
+    # The pids the label runs under now. A probe that fails another way leaves
+    # no baseline: then no pid seen later can be told apart from the old job's.
+    before: Optional[set] = set()
+    for candidate in (gui_domain(), user_domain()):
+        state, pid = probe(label, candidate, PROBE_SECONDS)
+        if state == "unknown":
+            before = None
+            break
+        if before is not None and pid:
+            before.add(pid)
     for candidate in (gui_domain(), user_domain()):
         run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
     deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
     presence = "unknown"  # what the last probe that answered said
     while True:
-        observed = label_presence(label, deadline)
+        observed, pid = label_presence(label, deadline)
         if observed == "absent":
-            return
+            return True
+        if observed == "loaded" and pid and before is not None and pid not in before:
+            warn("%s was loaded again by another process (pid %s) after launchctl bootout" % (label, pid))
+            return False
         if observed != "expired":
             presence = observed
         if observed == "expired" or time.monotonic() >= deadline:
@@ -825,34 +860,44 @@ def boot_out(label: str) -> None:
         time.sleep(1)
 
 
-def bootstrap_job(destination: Path, target_domain: Optional[str] = None) -> str:
-    """(Re)start the job in ``target_domain`` (default: domain), after unloading
-    it from wherever it runs now, and return the domain it runs in. The plist
-    must carry that domain's session type (build_plist).
+def bootstrap_job(destination: Path, target_domain: str) -> None:
+    """(Re)start the job in ``target_domain``, after unloading it from wherever
+    it runs now. The plist must carry that domain's session type (build_plist).
 
     A process in the background session (a deploy runner started before anyone
     logged in) cannot bootstrap into ``gui/`` even while a console login exists
     (launchctl error 5): the job then goes to ``user/``, its plist rewritten for
     the Background session.
     """
-    target = target_domain or domain(LABEL)
+    target = target_domain
     if run(["launchctl", "print", target], check=False, capture=True).returncode != 0:
         # Checked before anything is unloaded: a running job stays up.
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target)
+    # False: another process loaded the label again meanwhile, from the plist
+    # just written. The bootstrap below then fails, and the job restarts where it is.
     boot_out(LABEL)
     completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
     if completed.returncode != 0:
-        if target != gui_domain():
-            fail("launchctl bootstrap %s failed: %s" % (target, (completed.stdout or "").strip()))
-        warn("launchctl bootstrap %s failed (%s); installing into %s" % (target, (completed.stdout or "").strip(), user_domain()))
-        target = user_domain()
-        with destination.open("rb") as handle:
-            spec = plistlib.load(handle)
-        spec["LimitLoadToSessionType"] = session_type(target)
-        write_plist(spec, destination)
-        run(["launchctl", "bootstrap", target, str(destination)])
+        reason = (completed.stdout or "").strip()
+        others = loaded_domains(LABEL)
+        if others:
+            # Another process loaded the label after the bootout (a host's own
+            # recovery job, say). It loaded the plist just written, so the job is
+            # restarted where it is.
+            warn("%s was loaded into %s by another process during the install; restarting it there" % (LABEL, others[0]))
+            target = others[0]
+        elif target == gui_domain():
+            warn("launchctl bootstrap %s failed (%s); installing into %s" % (target, reason, user_domain()))
+            target = user_domain()
+            spec = plistlib.loads(destination.read_bytes())
+            spec["LimitLoadToSessionType"] = session_type(target)
+            write_plist(spec, destination)
+            completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
+            if completed.returncode != 0:
+                fail("launchctl bootstrap %s failed: %s" % (target, (completed.stdout or "").strip()))
+        else:
+            fail("launchctl bootstrap %s failed: %s" % (target, reason))
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target, LABEL)])
-    return target
 
 
 # ------------------------------------------------------------------ preflight
@@ -1338,20 +1383,27 @@ def cmd_start(args: argparse.Namespace) -> int:
     destination = plist_path()
     if not destination.is_file():
         fail("%s not found; run install first" % destination)
+    try:
+        # Read before anything is unloaded: a running job stays up.
+        plistlib.loads(destination.read_bytes())
+    except Exception as exc:  # noqa: BLE001 - any parse error means the same thing here
+        fail("%s cannot be read (%s); run install to rewrite it" % (destination, exc.__class__.__name__))
     bootstrap_job(destination, plist_domain(destination))
     info("%s started" % LABEL)
     return 0
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    boot_out(LABEL)
+    if not boot_out(LABEL):
+        fail("%s was loaded again by another process; it is not stopped" % LABEL)
     info("%s stopped" % LABEL)
     return 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
     destination = plist_path()
-    boot_out(LABEL)
+    if not boot_out(LABEL):
+        fail("%s was loaded again by another process; nothing uninstalled" % LABEL)
     if destination.exists():
         destination.unlink()
     info("%s uninstalled" % LABEL)
