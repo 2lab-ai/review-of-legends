@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import fcntl
 import json
 import os
@@ -51,6 +52,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -782,7 +784,7 @@ def probe(label: str, candidate: str, timeout: float) -> str:
     loaded there (NOT_LOADED_MARKERS), else "unknown"."""
     try:
         completed = run(["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):  # cut off, or launchctl could not start (EAGAIN)
         return "unknown"
     if completed.returncode == 0:
         return "loaded"
@@ -837,43 +839,59 @@ def boot_out(label: str) -> None:
         time.sleep(1)
 
 
-#: How long a second install, start, stop or uninstall of the same label waits
-#: for the first (hold_label_lock).
-LOCK_WAIT_SECONDS = 300
-#: Lock files this process holds (path -> open file). flock belongs to an open
-#: file, so a second command in the same process must not open it again.
-_LABEL_LOCKS: Dict[str, Any] = {}
+#: Lock file descriptors this process holds (path -> fd). flock belongs to an
+#: open file, so a second command in the same process must not open it again.
+_LABEL_LOCKS: Dict[str, int] = {}
+
+
+def lock_dir() -> Path:
+    """Where the label locks live: a directory of this user's own, closed to
+    others, straight under HOME, so nobody else can swap a lock file."""
+    return home() / ".review-of-legends-locks"
 
 
 def hold_label_lock(label: str) -> None:
     """One install, start, stop or uninstall of ``label`` at a time on this host:
     a second one would unload the first one's job between its bootout and its
-    bootstrap. The lock is the kernel's (flock) on a file per label, held until
-    this process exits, however it exits; service.sh takes the same kind for
-    the daemon's label. A second run waits up to LOCK_WAIT_SECONDS."""
-    path = home() / "review-of-legends" / "locks" / ("%s.lock" % label)
+    bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
+    file per label, held until this process exits, however it exits; the fd is
+    not inherited by the commands this process runs. service.sh takes the same
+    lock for the daemon's label."""
+    directory = lock_dir()
+    path = directory / ("%s.lock" % label)
     if str(path) in _LABEL_LOCKS:
         return
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = path.open("a")
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    while True:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.monotonic() >= deadline:
-                handle.close()
-                fail("another install, start or stop of %s is still running (lock %s)" % (label, path))
-            time.sleep(1)
-    _LABEL_LOCKS[str(path)] = handle
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        meta = os.lstat(str(directory))
+    except OSError as exc:
+        fail("cannot use the lock directory %s: %s" % (directory, exc))
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        fail("%s must be a directory of this user, closed to others (mode 0700)" % directory)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        fail("cannot open the lock file %s: %s" % (path, exc))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            fail("%s is not a regular file" % path)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            fail("another install, start or stop of %s is running (lock %s)" % (label, path))
+        fail("cannot lock %s: %s" % (path, exc))
+    except SystemExit:
+        os.close(fd)
+        raise
+    _LABEL_LOCKS[str(path)] = fd
 
 
 def require_launchd_answers(label: str) -> None:
     """Fail, changing nothing, unless launchctl answers for ``label`` in both
     domains (loaded, or not found). A domain it cannot read now is one the wait
     after a bootout could not confirm either: the job would be taken down and
-    never started again. Runs before an install writes its plist."""
+    never started again. Runs before an install or start unloads anything."""
     for candidate in (gui_domain(), user_domain()):
         if probe(label, candidate, PROBE_SECONDS) == "unknown":
             fail("launchctl print %s/%s failed; %s left as it is" % (candidate, label, label))
@@ -886,17 +904,22 @@ def bootstrap_into(target: str, destination: Path) -> subprocess.CompletedProces
     is unloaded again and ``destination`` bootstrapped once more, so the job
     always runs what this install wrote."""
     completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
-    # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
+    # Did another process load the label meanwhile? Time for one probe per
+    # domain: a stalled gui/ print must not leave user/ unasked.
     if completed.returncode != 0 and label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS) == "loaded":
+        # It is unloaded only where the wait can confirm it gone: both domains must answer.
+        require_launchd_answers(LABEL)
         warn("%s was loaded by another process during the install; unloading it again" % LABEL)
         boot_out(LABEL)
         completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
     return completed
 
 
-def bootstrap_job(destination: Path, target_domain: str) -> None:
+def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str, Any]] = None) -> None:
     """(Re)start the job in ``target_domain``, after unloading it from wherever
     it runs now. The plist must carry that domain's session type (build_plist).
+    ``spec`` (an install) is written to ``destination`` only once the old job
+    is gone, so a failed unload leaves the installed plist as it was.
 
     A process in the background session (a deploy runner started before anyone
     logged in) cannot bootstrap into ``gui/`` even while a console login exists
@@ -908,19 +931,20 @@ def bootstrap_job(destination: Path, target_domain: str) -> None:
     if run(["launchctl", "print", target_domain], check=False, capture=True).returncode != 0:
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
     boot_out(LABEL)
+    if spec is not None:
+        write_plist(spec, destination)
+        info("launchd job written: %s" % destination)
     completed = bootstrap_into(target_domain, destination)
-    if completed.returncode != 0:
-        reason = (completed.stdout or "").strip()
-        if target_domain != gui_domain():
-            fail("launchctl bootstrap %s failed: %s" % (target_domain, reason))
-        warn("launchctl bootstrap %s failed (%s); installing into %s" % (target_domain, reason, user_domain()))
+    if completed.returncode != 0 and target_domain == gui_domain():
+        warn("launchctl bootstrap %s failed (%s); installing into %s"
+             % (target_domain, (completed.stdout or "").strip(), user_domain()))
         target_domain = user_domain()
         spec = plistlib.loads(destination.read_bytes())
         spec["LimitLoadToSessionType"] = session_type(target_domain)
         write_plist(spec, destination)
         completed = bootstrap_into(target_domain, destination)
-        if completed.returncode != 0:
-            fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))
+    if completed.returncode != 0:
+        fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)])
 
 
@@ -1220,9 +1244,6 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not (root / "code_review_service").is_dir():
         fail("%s does not look like a deployed service tree" % root)
     hold_label_lock(LABEL)
-    if not args.no_launchctl:
-        # Before the plist is replaced: a failed check leaves the job and its plist as they are.
-        require_launchd_answers(LABEL)
 
     version = read_version(root)
     python = select_python(args.python)
@@ -1243,13 +1264,17 @@ def cmd_install(args: argparse.Namespace) -> int:
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
     # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
     target = plist_domain(destination) if args.no_launchctl else domain(LABEL)
-    write_plist(build_plist(root, venv_dir, settings_file, target), destination)
-    info("launchd job written: %s" % destination)
+    spec = build_plist(root, venv_dir, settings_file, target)
 
     if args.no_launchctl:
+        write_plist(spec, destination)
+        info("launchd job written: %s" % destination)
         info("--no-launchctl: plist written, job not (re)started")
     else:
-        bootstrap_job(destination, target)
+        # Checked here, after the slow preparation and right before anything
+        # is replaced: a failed check leaves the job and its plist as they are.
+        require_launchd_answers(LABEL)
+        bootstrap_job(destination, target, spec)
         deadline = time.time() + args.timeout
         state = None
         while time.time() < deadline:
@@ -1408,10 +1433,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    hold_label_lock(LABEL)  # first: an uninstall that held it may have removed the plist
     destination = plist_path()
     if not destination.is_file():
         fail("%s not found; run install first" % destination)
-    hold_label_lock(LABEL)
     # plist_domain fails on a plist it cannot parse, before anything is unloaded.
     target = plist_domain(destination)
     require_launchd_answers(LABEL)

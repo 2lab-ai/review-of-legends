@@ -130,6 +130,12 @@ loaded_domain() {
     done
 }
 
+# launchctl with fd 9 (the label lock, take_label_lock) closed: one left
+# behind by a killed install must not keep the lock.
+launchctl() {
+    command launchctl "$@" 9>&-
+}
+
 # Seconds on a clock that wall-clock adjustments do not move, the same in
 # every process: CLOCK_MONOTONIC. (time.monotonic() will not do: the macOS
 # /usr/bin/python3 counts it from the interpreter's own start.) Fails,
@@ -205,23 +211,51 @@ label_presence() {
 
 # One install, start, stop or uninstall of label $1 at a time on this host:
 # a second one would unload the first one's job between its bootout and its
-# bootstrap. The lock is the kernel's (flock) on a file per label, held
-# through this shell's fd 9, so it goes when the shell exits, however it
-# exits. A second run waits up to LOCK_WAIT_SECONDS for it.
-LOCK_WAIT_SECONDS=300
+# bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
+# file per label, held through this shell's fd 9 and dropped when the shell
+# exits, however it exits. launchctl and the dashboard installer run with fd 9
+# closed, so a child left behind by a killed install does not keep it. The
+# directory is this user's own and closed to others (LOCK_DIR), so nobody else
+# can swap the file.
+LOCK_DIR="$HOME/.review-of-legends-locks"
 take_label_lock() {
-    local dir="$HOME/review-of-legends/locks" deadline
-    mkdir -p "$dir"
-    chmod 700 "$dir"
-    exec 9>>"$dir/$1.lock"
-    deadline=$(( $(monotonic_now || echo 0) + LOCK_WAIT_SECONDS ))
-    until python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; do
-        if deadline_passed "$deadline"; then
-            err "another install, start or stop of $1 is still running (lock $dir/$1.lock)"
-            return 1
-        fi
-        sleep 1
-    done
+    local file="$LOCK_DIR/$1.lock" rc=0
+    if ! python3 -I -c '
+import os, stat, sys
+path = sys.argv[1]
+try:
+    os.mkdir(path, 0o700)
+except FileExistsError:
+    pass
+meta = os.lstat(path)
+if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+    sys.exit("%s must be a directory of this user, closed to others (mode 0700)" % path)
+' "$LOCK_DIR"; then
+        err "cannot use the lock directory $LOCK_DIR"
+        return 1
+    fi
+    if [[ -L "$file" ]] || { [[ -e "$file" ]] && [[ ! -f "$file" ]]; }; then
+        err "$file is not a regular file"
+        return 1
+    fi
+    if ! exec 9>>"$file"; then
+        err "cannot open the lock file $file"
+        return 1
+    fi
+    python3 -I -c '
+import errno, fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as exc:
+    if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+        sys.exit(75)
+    sys.exit(str(exc))
+' || rc=$?
+    case $rc in
+        0) ;;
+        75) err "another install, start or stop of $1 is running (lock $file)"; return 1 ;;
+        *) err "cannot lock $file"; return 1 ;;
+    esac
 }
 
 # Fails, unloading nothing, unless launchctl answers for label $1 in both
@@ -281,8 +315,11 @@ boot_out() {
 # registration did not leave (boot_out has said why).
 bootstrap_plist() {
     launchctl bootstrap "$1" "$PLIST" && return 0
-    # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
+    # Did another process load the label meanwhile? Time for one probe per
+    # domain: a stalled gui/ print must not leave user/ unasked.
     [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == loaded ]] || return 1
+    # It is unloaded only where the wait can confirm it gone: both domains must answer.
+    launchd_answers "$LABEL" || return 2
     warn "$LABEL was loaded by another process during the install; unloading it again"
     boot_out "$LABEL" || return 2
     launchctl bootstrap "$1" "$PLIST" || return 1
@@ -330,7 +367,8 @@ dashboard_cmd() {
         err "dashboard installer missing: $DASHBOARD_SCRIPT"
         return 1
     fi
-    /usr/bin/python3 "$DASHBOARD_SCRIPT" --root "$ROOT" "$@"
+    # fd 9 closed: the dashboard installer takes its own label's lock.
+    /usr/bin/python3 "$DASHBOARD_SCRIPT" --root "$ROOT" "$@" 9>&-
 }
 
 generate_plist() {
@@ -459,10 +497,14 @@ cmd_install() {
     local domain rc=0
     domain="$(loaded_domain "$LABEL")"
     [[ -n "$domain" ]] || domain="$(install_domain)"
-    generate_plist "$domain" > "$PLIST"
-    chmod 600 "$PLIST"
-
-    boot_out "$LABEL" || return 1
+    # Staged, and published only once the old job is gone: a failed install
+    # leaves the installed plist as it was.
+    (umask 077 && generate_plist "$domain" > "$PLIST.staged")
+    if ! boot_out "$LABEL"; then
+        rm -f "$PLIST.staged"
+        return 1
+    fi
+    mv -f "$PLIST.staged" "$PLIST"
 
     bootstrap_plist "$domain" || rc=$?
     if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then
