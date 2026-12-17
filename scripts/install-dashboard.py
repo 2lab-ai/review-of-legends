@@ -728,6 +728,30 @@ def write_plist(spec: Dict[str, Any], destination: Path) -> None:
     os.replace(str(stage_plist(spec, destination)), str(destination))
 
 
+def replace_bytes(data: bytes, destination: Path) -> None:
+    """Replace ``destination`` with ``data`` in one step (a private temporary file, then os.replace)."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(destination))
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def replaceable(destination: Path) -> bool:
+    """Whether ``destination`` can be replaced: a file marked immutable or
+    append-only (chflags) cannot, and that would only show after the unload."""
+    try:
+        flags = getattr(os.stat(str(destination)), "st_flags", 0)
+    except FileNotFoundError:
+        return True
+    return not flags & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND)
+
+
 def launchctl_state(label: str) -> Optional[str]:
     completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True)
     if completed.returncode != 0:
@@ -832,8 +856,12 @@ def boot_out(label: str) -> None:
     with "Bootstrap failed: 5: Input/output error". Only a positive "not
     loaded" ends the wait, and every probe is bounded by what is left of it.
     """
+    # Bounded, so the deadline below always starts; only the wait decides.
     for candidate in (gui_domain(), user_domain()):
-        run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
+        try:
+            run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=PROBE_SECONDS)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
     presence = "unknown"  # what the last probe that answered said
     while True:
@@ -908,12 +936,14 @@ def require_launchd_answers(label: str) -> None:
             fail("launchctl print %s/%s failed; %s left as it is" % (candidate, label, label))
 
 
-def bootstrap_into(target: str, destination: Path) -> subprocess.CompletedProcess:
+def bootstrap_into(target: str, destination: Path, intended: bytes) -> subprocess.CompletedProcess:
     """``launchctl bootstrap`` of ``destination`` into ``target``. When launchd
     refuses because another process loaded the label after the wait (a host's
     own recovery job, say), that registration may come from another plist: it
     is unloaded again and ``destination`` bootstrapped once more, so the job
-    always runs what this install wrote. A bootstrap that does not answer
+    always runs what this install wrote: ``intended`` (the plist's bytes) is
+    written again before the retry, and a plist that differs from it after a
+    bootstrap fails the install. A bootstrap that does not answer
     within BOOTSTRAP_SECONDS fails the install: it may still land, so there is
     no unload and no fallback after it."""
     completed = bootstrap_once(target, destination)
@@ -924,7 +954,12 @@ def bootstrap_into(target: str, destination: Path) -> subprocess.CompletedProces
         require_launchd_answers(LABEL)
         warn("%s was loaded by another process during the install; unloading it again" % LABEL)
         boot_out(LABEL)
+        # That process may have left its own plist at destination: write ours again.
+        if destination.read_bytes() != intended:
+            replace_bytes(intended, destination)
         completed = bootstrap_once(target, destination)
+    if completed.returncode == 0 and destination.read_bytes() != intended:
+        fail("%s was replaced by another process during the install" % destination)
     return completed
 
 
@@ -959,6 +994,8 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
     staged = None
     if spec is not None:
+        if not replaceable(destination):
+            fail("%s is marked immutable or append-only (chflags); clear the flag before installing" % destination)
         try:
             staged = stage_plist(spec, destination)
         except OSError as exc:
@@ -970,9 +1007,17 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
             staged.unlink()
         raise
     if staged is not None:
-        os.replace(str(staged), str(destination))
+        try:
+            os.replace(str(staged), str(destination))
+        except OSError as exc:
+            # The old job is down and its plist unchanged: start it again from that.
+            staged.unlink()
+            warn("cannot replace %s (%s); starting the job again from the installed plist" % (destination, exc))
+            if bootstrap_once(target_domain, destination).returncode == 0:
+                run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], check=False, capture=True)
+            fail("cannot replace %s: %s" % (destination, exc))
         info("launchd job written: %s" % destination)
-    completed = bootstrap_into(target_domain, destination)
+    completed = bootstrap_into(target_domain, destination, destination.read_bytes())
     if completed.returncode != 0 and target_domain == gui_domain():
         warn("launchctl bootstrap %s failed (%s); installing into %s"
              % (target_domain, (completed.stdout or "").strip(), user_domain()))
@@ -980,7 +1025,7 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         spec = plistlib.loads(destination.read_bytes())
         spec["LimitLoadToSessionType"] = session_type(target_domain)
         write_plist(spec, destination)
-        completed = bootstrap_into(target_domain, destination)
+        completed = bootstrap_into(target_domain, destination, destination.read_bytes())
     if completed.returncode != 0:
         fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)])

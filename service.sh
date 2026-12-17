@@ -214,12 +214,15 @@ label_presence() {
 LOCK_DIR="$HOME/.review-of-legends-locks"
 LOCK_HOLDER=""
 take_label_lock() {
-    local status answer i
-    status="$(mktemp "${TMPDIR:-/tmp}/rol-lock.XXXXXX")" || { err "cannot create a temporary file for the lock"; return 1; }
+    local handoff answer i
+    # The holder reports through a private directory (mktemp -d, mode 0700).
+    handoff="$(mktemp -d "${TMPDIR:-/tmp}/rol-lock.XXXXXX")" || { err "cannot create a directory for the lock handoff"; return 1; }
     python3 -I -c '
 import errno, fcntl, os, stat, sys, time
-directory, label, status = sys.argv[1:4]
-parent = os.getppid()
+directory, label, handoff, installer = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+status = os.path.join(handoff, "status")
+if os.getppid() != installer:
+    sys.exit(1)  # the installer is gone already: take nothing
 def report(text):
     with open(status + ".new", "w") as handle:
         handle.write(text)
@@ -246,18 +249,19 @@ except OSError as exc:
         report("cannot lock %s: %s" % (path, exc))
     sys.exit(1)
 report("held")
-while os.getppid() == parent:
+while os.getppid() == installer:
     time.sleep(0.2)
-' "$LOCK_DIR" "$1" "$status" </dev/null >/dev/null 2>&1 &
+' "$LOCK_DIR" "$1" "$handoff" "$$" </dev/null >/dev/null 2>&1 &
     LOCK_HOLDER=$!
-    # The holder only opens a file: its answer comes at once (15 s at most).
-    for (( i = 0; i < 300; i++ )); do
-        [[ -s "$status" ]] && break
+    # The holder only opens a file: its answer comes at once (30 s at most).
+    for (( i = 0; i < 600; i++ )); do
+        [[ -s "$handoff/status" ]] && break
         kill -0 "$LOCK_HOLDER" 2>/dev/null || break
         /bin/sleep 0.05
     done
-    answer="$(cat "$status" 2>/dev/null || true)"
-    rm -f "$status" "$status.new"
+    answer="$(cat "$handoff/status" 2>/dev/null || true)"
+    rm -f "$handoff/status" "$handoff/status.new"
+    rmdir "$handoff" 2>/dev/null || true
     if [[ "$answer" != held ]]; then
         kill "$LOCK_HOLDER" 2>/dev/null || true
         wait "$LOCK_HOLDER" 2>/dev/null || true
@@ -305,8 +309,9 @@ boot_out() {
         err "python3 cannot read the monotonic clock; $1 left loaded"
         return 1
     fi
+    # Bounded, so the deadline below always starts; only the wait decides.
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
+        launchctl_within "$PROBE_SECONDS" bootout "$candidate/$1" >/dev/null 2>&1 || true
     done
     # A clock lost since the check above ends the wait at once (deadline_passed).
     deadline=$(( $(monotonic_now || echo 0) + BOOTOUT_WAIT_SECONDS ))
@@ -335,7 +340,10 @@ BOOTSTRAP_SECONDS=30
 bootstrap_plist() {
     local rc=0
     launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
-    (( rc == 0 )) && return 0
+    if (( rc == 0 )); then
+        plist_is_ours "$1" || return 2
+        return 0
+    fi
     # A bootstrap that does not answer may still land: no unload, no fallback.
     if (( rc == 124 )); then
         err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
@@ -348,6 +356,8 @@ bootstrap_plist() {
     launchd_answers "$LABEL" || return 2
     warn "$LABEL was loaded by another process during the install; unloading it again"
     boot_out "$LABEL" || return 2
+    # That process may have left its own plist at $PLIST: write ours again.
+    publish_plist "$1" || return 2
     rc=0
     launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
     if (( rc == 124 )); then
@@ -355,6 +365,39 @@ bootstrap_plist() {
         return 2
     fi
     (( rc == 0 )) || return 1
+    plist_is_ours "$1" || return 2
+}
+
+# Write this install's plist for domain $1 to $PLIST in one step (a private
+# mktemp file, then mv).
+publish_plist() {
+    local staged
+    staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 1; }
+    if ! generate_plist "$1" > "$staged" || ! mv -f "$staged" "$PLIST"; then
+        rm -f "$staged"
+        err "cannot write $PLIST"
+        return 1
+    fi
+}
+
+# Whether $PLIST is still the plist this install writes for domain $1: a
+# process that swapped it in while launchd read it must not pass for us.
+plist_is_ours() {
+    if ! cmp -s <(generate_plist "$1") "$PLIST"; then
+        err "$PLIST was replaced by another process during the install"
+        return 1
+    fi
+}
+
+# Whether $PLIST can be replaced: one marked immutable or append-only
+# (chflags) would make the move after the unload fail with the job down.
+plist_replaceable() {
+    [[ -e "$PLIST" ]] || return 0
+    python3 -I -c '
+import os, stat, sys
+flags = getattr(os.stat(sys.argv[1]), "st_flags", 0)
+sys.exit(1 if flags & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND) else 0)
+' "$PLIST"
 }
 
 # The domain the installed plist was written for: user/ when it may load in
@@ -532,12 +575,24 @@ cmd_install() {
     # and published only once the old job is gone: a failed install leaves
     # the installed plist as it was.
     local staged
+    if ! plist_replaceable; then
+        err "$PLIST is marked immutable or append-only (chflags); clear the flag before installing"
+        return 1
+    fi
     staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 1; }
     if ! generate_plist "$domain" > "$staged" || ! boot_out "$LABEL"; then
         rm -f "$staged"
         return 1
     fi
-    mv -f "$staged" "$PLIST"
+    if ! mv -f "$staged" "$PLIST"; then
+        # The old job is down and its plist unchanged: start it again from that.
+        rm -f "$staged"
+        err "cannot replace $PLIST; starting the job again from the installed plist"
+        if launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$domain" "$PLIST"; then
+            launchctl kickstart -k "$domain/$LABEL" || true
+        fi
+        return 1
+    fi
 
     bootstrap_plist "$domain" || rc=$?
     if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then
