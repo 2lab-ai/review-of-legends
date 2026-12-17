@@ -7292,12 +7292,16 @@ def review_pr(
             # The repository's own scope keys, at the base commit (never the head).
             repo_config, repo_config_note = read_repository_config(client, base_sha)
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
-            scope = review_scope.select_files(files, scope_settings)
-            # Only a file left out by a generator's notice alone needs the merge base.
-            if review_scope.has_header_only_exclusions(scope, files, scope_settings) and not patches_start_at_base(
-                client, base_sha, str(head_sha), number
-            ):
-                scope = review_scope.select_files(files, scope_settings, trust_header=False)
+            # The merge base is asked for only when a generator's notice alone would leave an
+            # existing file out, and at most once.
+            trusted: list[bool] = []
+
+            def trust_header() -> bool:
+                if not trusted:
+                    trusted.append(patches_start_at_base(client, base_sha, str(head_sha), number))
+                return trusted[0]
+
+            scope = review_scope.select_files(files, scope_settings, trust_header=trust_header)
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
             diff_anchors = anchors.DiffAnchors(list(scope.reviewed))
@@ -7999,7 +8003,6 @@ def review_pr(
                     readable = False
                 return stored, readable
 
-            approve_stored, approve_readable = approval_choices()
             approval_note = approver.settle(
                 config=config,
                 config_dir=config_path.parent,
@@ -8026,9 +8029,7 @@ def review_pr(
                 # approves only where that file still says the same.
                 scope_base=base_sha,
                 scope_holds=lambda base: same_repository_config(client, base, repo_config, config),
-                stored=approve_stored,
-                stored_readable=approve_readable,
-                # Read again before a retry: a switch turned off during the wait is honored.
+                # Read on every try: a switch turned off during a retry's wait is honored.
                 read_stored=approval_choices,
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),

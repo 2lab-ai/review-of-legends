@@ -29,7 +29,7 @@ import dataclasses
 import json
 import posixpath
 import re
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 # Why a file is not in the diff the agents read. The first five are review
 # scope decisions; the last three are what the diff itself could not carry.
@@ -265,6 +265,19 @@ def is_secret_path(path: str) -> bool:
     return _matches(path, _SECRET)
 
 
+def _lines(text: str) -> Iterator[str]:
+    """``text``'s lines, one at a time: an early stop leaves the rest unread. Only "\\n" ends a
+    line (not splitlines): a U+2028 inside a diff line must not shift the count."""
+    start = 0
+    while True:
+        end = text.find("\n", start)
+        if end < 0:
+            yield text[start:]
+            return
+        yield text[start:end]
+        start = end + 1
+
+
 def has_generated_header(
     patch: str,
     removed: bool = False,
@@ -294,8 +307,7 @@ def has_generated_header(
     before = not (removed or (base_only and not new_file))
     after = removed
     old_line = new_line = None  # set together by the first hunk header
-    # split, not splitlines: a U+2028 inside a diff line must not shift the count.
-    for raw in patch.split("\n"):
+    for raw in _lines(patch):
         hunk = _HUNK.match(raw)
         if hunk:
             old_line, new_line = int(hunk.group(1)), int(hunk.group(2))
@@ -336,13 +348,18 @@ class Scope:
     excluded: tuple  # (path, reason)
 
 
-def file_reason(file_info: dict[str, Any], settings: ScopeSettings, trust_header: bool = True) -> str | None:
+def file_reason(
+    file_info: dict[str, Any], settings: ScopeSettings, trust_header: "bool | Callable[[], bool]" = True
+) -> str | None:
     """Why the review leaves this file out, or None when the agents read it.
 
     Order: a secret path always; then the operator's ``exclude``; then
-    ``include``, which beats every category; then the categories. With
-    ``trust_header`` False a generator's notice in the patch does not make an
-    existing file generated (has_header_only_exclusions).
+    ``include``, which beats every category; then the categories. A
+    generator's notice in the patch makes an existing file generated only when
+    ``trust_header`` says so: GitHub's patch is three-dot, its old side the
+    merge base, not the base branch now. A callable is asked only then, when
+    the notice alone would leave an existing file out (service.review_pr asks
+    GitHub for the merge base, once).
     """
     path = str(file_info.get("filename") or "")
     previous = str(file_info.get("previous_filename") or "")
@@ -361,28 +378,16 @@ def file_reason(file_info: dict[str, Any], settings: ScopeSettings, trust_header
         if category == GENERATED and _matches(path, settings.generated):
             return GENERATED
         status = file_info.get("status")
-        if category == GENERATED and (trust_header or status == "added") and has_generated_header(
+        if category == GENERATED and has_generated_header(
             str(file_info.get("patch") or ""), removed=status == "removed", base_only=True, new_file=status == "added"
-        ):
+        ) and (status == "added" or (trust_header() if callable(trust_header) else trust_header)):
             return GENERATED
     return None
 
 
-def has_header_only_exclusions(scope: Scope, files: Iterable[dict[str, Any]], settings: ScopeSettings) -> bool:
-    """Whether ``scope`` (select_files) left an existing file out by a generator's notice alone.
-
-    GitHub's patch is three-dot: its old side is the merge base, not the base
-    branch now. Such a file is left out only when the two are the same commit
-    (service.patches_start_at_base); a notice the base branch removed since
-    must not hide a hand-written file. Only the files the scope already left
-    out as generated are read again.
-    """
-    generated = {path for path, reason in scope.excluded if reason == GENERATED}
-    return any(str(file_info.get("filename") or "<unknown>") in generated and file_info.get("status") != "added"
-               and file_reason(file_info, settings, trust_header=False) is None for file_info in files)
-
-
-def select_files(files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: bool = True) -> Scope:
+def select_files(
+    files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: "bool | Callable[[], bool]" = True
+) -> Scope:
     reviewed = []
     excluded = []
     for file_info in files:

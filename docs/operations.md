@@ -376,11 +376,12 @@ a JSON object at `.github/rol.config`:
     as approved, nor as proof that a new approval with an unknown outcome landed.
   - Every try lists the reviews again: whatever it finds (a scope still unknown, or a mismatch in
     scope, diff or base) takes back any approval of the head that still stands, one GitHub listed
-    late included, and skips the ones already taken back. The
-    auto-approve switch is read again before each retry; a try that fails after sending an approval
-    is not repeated; a rate limit (429, or a 403 naming a rate limit or abuse detection) ends the
-    retries. A scope still unknown after the last try leaves the head unapproved (retrigger the
-    review).
+    late included, and skips the ones already taken back. A try reads the base and its scope before
+    the list of changed files. The auto-approve switch is read on every try: a retry that finds it
+    turned off approves nothing, but still takes back an approval listed late. A try that fails
+    after sending an approval is not repeated, and a rate limit (429, or a 403 naming a rate limit
+    or abuse detection) ends the retries. A scope still unknown after the last try leaves the head
+    unapproved (retrigger the review).
   - The notes and the log name a failed call by its HTTP status only. One pull request is never
     settled twice at once: the scheduler runs one review per pull request.
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the

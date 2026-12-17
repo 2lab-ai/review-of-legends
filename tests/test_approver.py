@@ -382,6 +382,18 @@ class SettleTest(unittest.TestCase):
                                             "repos/o/r/pulls/7/reviews/2/dismissals"])
         self.assertIn("could not be read (HTTP 503)", note)
         self.assertIn("Dismissed 2 earlier approval(s) of this head while its review scope could not be checked", note)
+        # Stale listings on every try, and a new approval listed at each wait: each review is
+        # dismissed exactly once across the three tries (the ids add up from try to try).
+        fake = self.approved_at_head(listing_lags=True)
+        late = iter([2, 3])
+
+        def another(seconds):
+            fake.reviews.append({"id": next(late), "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+        with mock.patch.object(approver.time, "sleep", side_effect=another):
+            note = self.settle_scope(fake, moved, mock.Mock(side_effect=self.unavailable()))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/%d/dismissals" % i for i in (1, 2, 3)])
+        self.assertIn("Dismissed 3 earlier approval(s) of this head", note)
         # GitHub still lists review 1 as approved: the confirmed change does not dismiss it twice.
         fake = self.approved_at_head(listing_lags=True)
         with mock.patch.object(approver.time, "sleep"):
@@ -406,6 +418,22 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
         self.assertEqual(self.approvals(fake), [], "switched off: nothing approved again")
         self.assertIn("Dismissed 1 earlier approval(s) of this head", note)
+        # Switched off, but an approval GitHub lists only now had its scope go unchecked: taken back.
+        fake = self.approved_at_head()
+
+        def off_and_late(seconds):
+            on_wait(seconds)
+            fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+        choices["stored"] = None
+        with mock.patch.object(approver.time, "sleep", side_effect=off_and_late):
+            note = self.settle(fake, current_pr=lambda: moved, scope_base="d" * 40,
+                               scope_holds=mock.Mock(side_effect=[self.unavailable(), True]),
+                               read_stored=lambda: (choices["stored"], True))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
+        self.assertIn("auto-approve was turned off while the review scope could not be checked", note)
+        self.assertEqual(self.approvals(fake), [])
 
     def test_a_note_names_the_failure_not_the_response(self) -> None:
         self.key()
@@ -461,8 +489,8 @@ class SettleTest(unittest.TestCase):
         reads = [dict(self.pr, base={"ref": "main"}), dict(self.pr, base={"ref": "main", "sha": "e" * 40})]
         grown = self.listed + [{"filename": "extra.py", "status": "added", "sha": "s", "patch": "+y"}]
         with mock.patch.object(approver.time, "sleep"):
-            note = self.settle_scope(fake, reads, holds, listings=[self.listed, grown])
-        holds.assert_not_called()
+            note = self.settle_scope(fake, reads, holds, listings=[grown])
+        holds.assert_called_once_with("e" * 40)  # the base and its scope come before the file list
         self.assertIn("diff changed since this review", note)
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
         self.assertEqual(self.approvals(fake), [])
@@ -520,6 +548,15 @@ class SettleTest(unittest.TestCase):
         self.assertIn("not the one this review used", self.settle_scope(fake, moved, lambda base: False))
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
 
+    def test_a_try_whose_scope_is_unknown_lists_no_files(self) -> None:
+        # The base and its scope come before the file list: three tries, no listing of the files.
+        self.key()
+        files = mock.Mock(return_value=self.listed)
+        with mock.patch.object(approver.time, "sleep"):
+            self.settle(self.approved_at_head(), current_pr=lambda: dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                        current_files=files, scope_base="d" * 40, scope_holds=mock.Mock(side_effect=self.unavailable()))
+        files.assert_not_called()
+
     def test_a_rate_limited_scope_read_is_not_retried_inside_the_window(self) -> None:
         self.key()
         fake = self.approved_at_head()
@@ -567,13 +604,25 @@ class SettleTest(unittest.TestCase):
         # GitHub still lists the dismissed review as approved, and the replacement POST fails with
         # a 502: the old review is no evidence that the new one landed.
         self.key()
-        fake = self.approved_at_head(listing_lags=True, fail={"POST": "Bad Gateway (HTTP 502)"})
+        fake = self.approved_at_head(listing_lags=True, fail={"POST": "<i>x:secret@proxy</i> (HTTP 502)"})
         with mock.patch.object(approver.time, "sleep"):
             note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
                                      mock.Mock(side_effect=[self.unavailable(), True]))
-        self.assertIn("has an unknown outcome", note)
+        self.assertIn("has an unknown outcome (HTTP 502)", note)
         self.assertIn("not listed yet", note)
+        self.assertFalse([text for text in [note] + self.logs if "secret" in text or "<i>" in text], "status only")
         self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
+
+    def test_a_posted_approval_that_cannot_be_withdrawn_is_reported_by_status(self) -> None:
+        # The retry's POST lands, the read after it fails, and withdrawing review 99 fails too.
+        self.key()
+        fake = FakeGh(fail={"99/dismissals": "<i>x:secret@proxy</i> (HTTP 500)"})
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(fake, [moved, moved, self.unavailable("GitHub API GET failed: 503 <i>secret</i>"), moved],
+                                     mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertIn("the approval could not be withdrawn (HTTP 500): dismiss it by hand", note)
+        self.assertFalse([text for text in [note] + self.logs if "secret" in text or "<i>" in text])
 
     def test_a_failed_check_after_a_successful_post_withdraws_it_once(self) -> None:
         # The scope recovers and the POST lands; the read right after it fails. The new approval is
@@ -1211,7 +1260,7 @@ class ReviewPrWiringTest(unittest.TestCase):
         self.assertEqual(calls[0]["reviewer_login"](), "review-of-legends-bot")
         self.assertTrue(callable(calls[0]["approval_gate"]))
         # No dashboard here: the switch is the config's, readable.
-        self.assertIs(calls[0]["stored_readable"], True)
+        self.assertEqual(calls[0]["read_stored"](), (None, True))
         # The App's own review stays a COMMENT (approval.enabled is off).
         self.assertEqual(client.review_events, ["COMMENT"])
         self.assertIn("Approved by approver-bot", client.progress_bodies[-1])
@@ -1235,7 +1284,16 @@ class ReviewPrWiringTest(unittest.TestCase):
     def test_a_dashboard_store_that_did_not_open_makes_the_switch_unreadable(self) -> None:
         """Configured but not attached: the dashboard may have switched the repository off."""
         _, calls, _ = self._review([], dashboard=True)
-        self.assertIs(calls[0]["stored_readable"], False)
+        self.assertIs(calls[0]["read_stored"]()[1], False)
+
+    def test_the_switch_is_read_again_on_every_try(self) -> None:
+        # review_pr hands settlement a reader, not a snapshot: each call reads the dashboard again.
+        _, calls, _ = self._review([])
+        on, off = {"repositories": {"owner/repo": {"enabled": True}}}, {"repositories": {"owner/repo": {"enabled": False}}}
+        with mock.patch.object(svc.dashboard_execution.DashboardRecorder, "read_setting",
+                               side_effect=[(on, True), (off, True)]) as read_setting:
+            self.assertEqual([calls[0]["read_stored"]() for _ in range(2)], [(on, True), (off, True)])
+        self.assertEqual([call.args[-1] for call in read_setting.call_args_list], [approver.SETTING] * 2)
 
     def test_an_earlier_approval_left_standing_is_said_when_no_review_is_posted(self) -> None:
         note = "An approval by approver-bot of an earlier commit could not be dismissed (HTTP 403); dismiss it by hand."
