@@ -804,6 +804,11 @@ def _settle(
         it again), then try again (settle owns how often) unless GitHub rate-limits."""
         return take_back(f"Not approved: {why}; retrigger the review to approve it.", try_again=not rate_limited)
 
+    def refuse(note: str) -> str:
+        """``note`` for a head that is not approved. On a retry the scope went unchecked: an
+        approval of this head GitHub lists only now is taken back too."""
+        return note if dismissed is None else take_back(note)
+
     if dismissed is not None and (switched_off or settings["source"] == "unreadable"):
         # A retry whose switch is off, or cannot be read: nothing is approved, but an approval of
         # this head GitHub lists only now still had its scope go unchecked.
@@ -817,6 +822,9 @@ def _settle(
             raise
         log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
         return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
+    if dismissed is not None and not _head(current):
+        # A retry's answer without a head is unknown, not a moved head.
+        return scope_unknown("GitHub's answer named no head commit")
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
     if reasons:
         # A failing head takes back every approval the approver gave on the PR,
@@ -839,15 +847,18 @@ def _settle(
         return "Not approved: the dashboard's auto-approve choices could not be read."
     reviewer = str(reviewer_login() or "")
     if reviewer and reviewer.lower() == login.lower():
-        return f"Not approved: the approver key belongs to {login}, the account that posts the reviews."
+        return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     if pr_author and pr_author.lower() == login.lower():
-        return f"Not approved: {login} (the approver account) opened this pull request."
+        return refuse(f"Not approved: {login} (the approver account) opened this pull request.")
     if moved:
-        return "Not approved: the pull request moved on since this review (new head, closed or merged)."
+        return refuse("Not approved: the pull request moved on since this review (new head, closed or merged).")
+    if not _base(current):
+        # GitHub's answer names no base branch: unknown, not a retarget.
+        return scope_unknown("GitHub did not name the pull request's base branch")
     if _base(current) != base_ref:
         return take_back(f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
     if current.get("draft") is True:
-        return "Not approved: the pull request is a draft."
+        return refuse("Not approved: the pull request is a draft.")
     # The base and its scope come before the file list: a scope that cannot be read yet costs
     # no listing of every changed file on each try.
     current_base = str((current.get("base") or {}).get("sha") or "")
@@ -871,16 +882,24 @@ def _settle(
     # its count was not reviewed whole.
     changed = current.get("changed_files")
     if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
-        return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
+        return refuse(f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts.")
     # The same head can carry another diff (a stacked parent landed in the base).
-    if diff_identity(current_files()) != reviewed_diff:
+    try:
+        listed_now = current_files()
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        if dismissed is None:
+            raise
+        log(f"{prefix}: WARNING the changed files could not be read again ({_failure(exc)})")
+        return scope_unknown(f"the changed files could not be read again ({_failure(exc)})", is_rate_limited(exc))
+    if diff_identity(listed_now) != reviewed_diff:
         return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).
     problem = approval_gate()
     if problem:
-        return f"Not approved: {problem}."
+        return refuse(f"Not approved: {problem}.")
+
     def standing(review: Dict[str, Any]) -> bool:
         # A review this settlement dismissed is not standing, whatever GitHub still lists.
         return review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])

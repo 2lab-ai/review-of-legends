@@ -7995,10 +7995,9 @@ def review_pr(
             # back that account's earlier approval. Best effort, never raises. A
             # dashboard choice that cannot be read is unknown, not the config's "on".
             def approval_choices() -> tuple[Any, bool]:
+                # A dashboard configured but not attached may have switched the repository off.
                 stored, readable = recorder.read_setting(approver.SETTING)
-                if not recorder.has_store and dashboard_execution.dashboard_configured(config):
-                    readable = False
-                return stored, readable
+                return stored, readable and (recorder.has_store or not dashboard_execution.dashboard_configured(config))
 
             approval_note = approver.settle(
                 config=config,
