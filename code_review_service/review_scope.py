@@ -168,6 +168,7 @@ GENERATED_HEADER_LINES = 5
 GENERATED_HEADER_CHARS = 300
 _HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_LINE = re.compile(r"^[^\n]*", re.MULTILINE)
 
 # The repository's own scope file, read at the pull request's base commit.
 REPO_CONFIG_PATH = ".github/rol.config"
@@ -268,14 +269,8 @@ def is_secret_path(path: str) -> bool:
 def _lines(text: str) -> Iterator[str]:
     """``text``'s lines, one at a time: an early stop leaves the rest unread. Only "\\n" ends a
     line (not splitlines): a U+2028 inside a diff line must not shift the count."""
-    start = 0
-    while True:
-        end = text.find("\n", start)
-        if end < 0:
-            yield text[start:]
-            return
-        yield text[start:end]
-        start = end + 1
+    for match in _LINE.finditer(text):
+        yield match.group()
 
 
 def has_generated_header(
@@ -349,17 +344,17 @@ class Scope:
 
 
 def file_reason(
-    file_info: dict[str, Any], settings: ScopeSettings, trust_header: "bool | Callable[[], bool]" = True
+    file_info: dict[str, Any], settings: ScopeSettings, trust_header: Callable[[], bool] = lambda: True
 ) -> str | None:
     """Why the review leaves this file out, or None when the agents read it.
 
     Order: a secret path always; then the operator's ``exclude``; then
     ``include``, which beats every category; then the categories. A
     generator's notice in the patch makes an existing file generated only when
-    ``trust_header`` says so: GitHub's patch is three-dot, its old side the
-    merge base, not the base branch now. A callable is asked only then, when
-    the notice alone would leave an existing file out (service.review_pr asks
-    GitHub for the merge base, once).
+    ``trust_header()`` says so: GitHub's patch is three-dot, its old side the
+    merge base, not the base branch now. It is asked only then, when the notice
+    alone would leave an existing file out (service.review_pr asks GitHub for
+    the merge base, once).
     """
     path = str(file_info.get("filename") or "")
     previous = str(file_info.get("previous_filename") or "")
@@ -380,13 +375,13 @@ def file_reason(
         status = file_info.get("status")
         if category == GENERATED and has_generated_header(
             str(file_info.get("patch") or ""), removed=status == "removed", base_only=True, new_file=status == "added"
-        ) and (status == "added" or (trust_header() if callable(trust_header) else trust_header)):
+        ) and (status == "added" or trust_header()):
             return GENERATED
     return None
 
 
 def select_files(
-    files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: "bool | Callable[[], bool]" = True
+    files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: Callable[[], bool] = lambda: True
 ) -> Scope:
     reviewed = []
     excluded = []

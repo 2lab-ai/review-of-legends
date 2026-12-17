@@ -702,7 +702,7 @@ def settle(
             return attempt()
         except _ScopeUnknown as unknown:
             note, dismissed = str(unknown), list(unknown.dismissed)
-        for delay in SCOPE_RETRY_DELAYS:
+        for retry, delay in enumerate(SCOPE_RETRY_DELAYS, 1):
             time.sleep(delay)
             try:
                 return attempt(dismissed) + suffix()
@@ -721,9 +721,14 @@ def settle(
                     return (f"The review scope was confirmed on a retry, but the approval of {head_sha[:12]} could "
                             f"not be confirmed ({_failure(exc)}): check the pull request's reviews before "
                             "retriggering." + suffix())
+                late = (" An approval of this head GitHub listed late may still stand: check the pull request's "
+                        "reviews.")
                 if is_rate_limited(exc):
-                    return f"{note} Trying again failed ({_failure(exc)})." + suffix()
+                    return f"{note} Trying again failed ({_failure(exc)}).{late}" + suffix()
                 note = f"{note} Trying again failed ({_failure(exc)})."
+                if retry == len(SCOPE_RETRY_DELAYS):
+                    # The last try ended before it could list the reviews again.
+                    note += late
         return note + suffix()
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -822,6 +827,9 @@ def _settle(
             raise
         log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
         return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
+    if dismissed is not None and not all(isinstance(current.get(key) or {}, dict) for key in ("head", "base")):
+        # A retry's answer that is not the pull request's shape is unknown.
+        return scope_unknown("GitHub's answer for the pull request was malformed")
     if dismissed is not None and not _head(current):
         # A retry's answer without a head is unknown, not a moved head.
         return scope_unknown("GitHub's answer named no head commit")

@@ -295,9 +295,9 @@ class SettleTest(unittest.TestCase):
         return [post for post in fake.posts() if post.get("event") == "APPROVE"]
 
     @staticmethod
-    def unavailable(text: str = "GitHub API GET failed: 503") -> Exception:
+    def unavailable(text: str = "GitHub API GET failed: 503", status: int = 503) -> Exception:
         error = svc.ServiceError(text)
-        error.status_code = 503  # type: ignore[attr-defined]
+        error.status_code = status  # type: ignore[attr-defined]
         return error
 
     def test_an_unknown_base_is_read_again_before_anything_is_decided(self) -> None:
@@ -436,8 +436,7 @@ class SettleTest(unittest.TestCase):
         def appear(seconds):
             fake.reviews.append({"id": next(late), "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
-        down = svc.ServiceError("GitHub API GET failed: 502")
-        down.status_code = 502  # type: ignore[attr-defined]
+        down = self.unavailable("GitHub API GET failed: 502", 502)
         with mock.patch.object(approver.time, "sleep", side_effect=appear):
             note = self.settle_scope(fake, [dict(self.pr, base={"ref": "main", "sha": "e" * 40}), down],
                                      mock.Mock(side_effect=self.unavailable()))
@@ -489,12 +488,12 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(self.approvals(fake), [])
 
     def test_whatever_ends_the_retries_leaves_no_unchecked_approval(self) -> None:
-        # The approval was taken back before the wait: a head that moves, an answer without a head,
-        # a close at the same head, or a failed read on the retry cannot leave it standing.
+        # The approval was taken back before the wait, and whatever ends the retry (a head that moves,
+        # an answer without a head, a close at the same head, a failed read) takes back an approval
+        # of the reviewed head listed late, and none of a newer head's.
         self.key()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        limited = svc.ServiceError("GitHub API GET failed: 403 API rate limit exceeded")
-        limited.status_code = 403  # type: ignore[attr-defined]
+        limited = self.unavailable("GitHub API GET failed: 403 API rate limit exceeded", 403)
         for answer, why, sleeps in (
                 (dict(moved, head={"sha": "9" * 40}), "moved on since this review", 1),
                 (dict(moved, head={}), "GitHub's answer named no head commit", 2),
@@ -505,12 +504,52 @@ class SettleTest(unittest.TestCase):
             with self.subTest(why=why, answer=str(answer)[:40]):
                 fake = self.approved_at_head()
                 flaky = mock.Mock(side_effect=self.unavailable())
-                with mock.patch.object(approver.time, "sleep") as sleep:
+                late = iter([2, 3])
+
+                def appear(seconds):
+                    # An approval of the reviewed head listed late, and one of a newer head (99...).
+                    fake.reviews.append({"id": next(late), "state": "APPROVED", "commit_id": HEAD,
+                                         "login": "approver-bot"})
+                    fake.reviews.append({"id": 50 + len(fake.reviews), "state": "APPROVED", "commit_id": "9" * 40,
+                                         "login": "approver-bot"})
+
+                with mock.patch.object(approver.time, "sleep", side_effect=appear) as sleep:
                     note = self.settle_scope(fake, [moved, answer], flaky)
                 self.assertIn(why, note)
                 self.assertEqual(sleep.call_count, sleeps)
-                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+                ended = [review["id"] for review in fake.reviews if review["commit_id"] == HEAD]
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/%d/dismissals" % i for i in ended],
+                                 "every approval of the reviewed head, none of the newer head's")
                 self.assertEqual(self.approvals(fake), [])
+
+    def test_a_retry_that_ends_before_listing_reviews_says_an_approval_may_stand(self) -> None:
+        # The approver identity cannot be read on the retries (a rate limit, or failures to the
+        # last try): no listing ran, so the note says an approval listed late may still stand.
+        self.key()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        for failures, waits in (([approver.ApproverError("gh api user failed (HTTP 429)", status=429)], 1),
+                                ([approver.ApproverError("gh api user failed (HTTP 502)", status=502)] * 2, 2)):
+            with self.subTest(status=failures[0].status):
+                identity = mock.Mock(side_effect=["approver-bot", *failures])
+                with mock.patch.object(approver.time, "sleep") as sleep, \
+                        mock.patch.object(approver, "approver_login", identity):
+                    note = self.settle_scope(self.approved_at_head(), moved, mock.Mock(side_effect=self.unavailable()))
+                self.assertEqual(sleep.call_count, waits)
+                self.assertIn("An approval of this head GitHub listed late may still stand", note)
+
+    def test_a_malformed_answer_on_a_retry_is_unknown(self) -> None:
+        self.key()
+        fake = self.approved_at_head()
+
+        def late(seconds):
+            fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+        with mock.patch.object(approver.time, "sleep", side_effect=late):
+            note = self.settle_scope(fake, [dict(self.pr, base={"ref": "main", "sha": "e" * 40}), dict(self.pr, head="abc")],
+                                     mock.Mock(side_effect=self.unavailable()))
+        self.assertIn("GitHub's answer for the pull request was malformed", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
 
     def test_a_failed_pull_request_read_on_a_retry_is_tried_again(self) -> None:
         # The scope read at e fails, then the pull request read fails once: the last try reads both
@@ -553,8 +592,7 @@ class SettleTest(unittest.TestCase):
     def test_a_rate_limited_scope_read_is_not_retried_inside_the_window(self) -> None:
         self.key()
         fake = self.approved_at_head()
-        limited = svc.ServiceError("GitHub API GET failed: 429 slow down")
-        limited.status_code = 429  # type: ignore[attr-defined]
+        limited = self.unavailable("GitHub API GET failed: 429 slow down", 429)
         holds = mock.Mock(side_effect=limited)
         with mock.patch.object(approver.time, "sleep") as sleep:
             note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}), holds)
@@ -665,13 +703,19 @@ class SettleTest(unittest.TestCase):
         for status, waits, posts in ((502, 2, 1), (429, 1, 0)):
             with self.subTest(status=status):
                 fake = FakeGh()
-                failed = svc.ServiceError("GitHub API GET failed: %d" % status)
-                failed.status_code = status  # type: ignore[attr-defined]
+                failed = self.unavailable("GitHub API GET failed: %d" % status, status)
                 files = mock.Mock(side_effect=[failed, self.listed, self.listed, self.listed])
-                with mock.patch.object(approver.time, "sleep") as sleep:
+
+                def late(seconds, fake=fake):
+                    if not fake.reviews:  # an approval of the reviewed head, listed only now
+                        fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+                with mock.patch.object(approver.time, "sleep", side_effect=late) as sleep:
                     note = self.settle(fake, current_pr=lambda: moved, current_files=files, scope_base="d" * 40,
                                        scope_holds=mock.Mock(side_effect=[self.unavailable(), True, True]))
                 self.assertEqual(sleep.call_count, waits)
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/2/dismissals"],
+                                 "the failed file list took the late approval back")
                 self.assertEqual(len(self.approvals(fake)), posts)
                 if not posts:
                     self.assertIn("the changed files could not be read again (HTTP 429)", note)
@@ -720,18 +764,20 @@ class SettleTest(unittest.TestCase):
 
         def on_wait(seconds):
             self.gate = "the branch keeps approvals after a push"
+            fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
         with mock.patch.object(approver.time, "sleep", side_effect=on_wait):
             note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
                                      mock.Mock(side_effect=[self.unavailable(), True]))
         self.assertIn("Not approved: the branch keeps approvals after a push.", note)
         self.assertEqual(self.approvals(fake), [])
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"], "the late one too")
 
     def test_a_rate_limit_on_a_retried_scope_read_ends_the_retries(self) -> None:
         self.key()
         fake = FakeGh()
-        limited = svc.ServiceError("GitHub API GET failed: 429 slow down")
-        limited.status_code = 429  # type: ignore[attr-defined]
+        limited = self.unavailable("GitHub API GET failed: 429 slow down", 429)
         holds = mock.Mock(side_effect=[self.unavailable(), limited, True])
         with mock.patch.object(approver.time, "sleep") as sleep:
             note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}), holds)
