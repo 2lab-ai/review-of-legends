@@ -119,17 +119,19 @@ install_domain() {
     fi
 }
 
-# The domain label $1 is loaded in now; nothing when it is not loaded. Fails
-# when a domain does not answer (neither loaded nor "not found").
+# The domain label $1 is loaded in now; nothing when it is not loaded. A
+# domain that does not answer does not stop the search; the function fails
+# only when no domain has the label and one did not answer.
 loaded_domain() {
-    local candidate out
+    local candidate out unknown=0
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         if out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)"; then
             echo "$candidate"
             return 0
         fi
-        not_loaded_answer "$out" || return 1
+        not_loaded_answer "$out" || unknown=1
     done
+    (( ! unknown ))
 }
 
 # Seconds on a clock that wall-clock adjustments do not move, the same in
@@ -213,22 +215,19 @@ label_presence() {
 # EXIT trap ends it. If the shell is killed, the holder keeps the lock while
 # commands the shell started (its process group) still run, at most
 # LOCK_GRACE_SECONDS (every launchctl call is bounded below that), then lets
-# go. No other process has the lock's descriptor. The holder reports through
-# a marker file in LOCK_DIR, written only after it has checked the directory.
+# go. No other process has the lock's descriptor. The holder answers on a
+# pipe only this shell reads ("held", or why not).
 LOCK_DIR="$HOME/.review-of-legends-locks"
 LOCK_HOLDER=""
 LOCK_GRACE_SECONDS=35
 take_label_lock() {
-    local marker="$LOCK_DIR/.$1.$$.held" token rc=0 i
-    # A fresh token per run, handed over on stdin (not argv, which others can
-    # read): the holder writes it into the marker once it has the lock, so a
-    # marker left by an earlier run with the same PID never passes.
-    token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-    python3 -I -c '
+    local answer=""
+    # exec: the holder is this shell's own child (bash 3.2 would put a
+    # subshell in between), so it can tell when the shell is gone.
+    exec 8< <(exec python3 -I -c '
 import errno, fcntl, os, stat, sys, time
 directory, label, installer, grace = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
-token = sys.stdin.readline().strip()
-if os.getppid() != installer or not token:
+if os.getppid() != installer:
     sys.exit(1)  # the installer is gone already: take nothing
 group = os.getpgrp()  # the installer and the commands it starts
 os.setsid()  # out of that group, to watch it
@@ -240,16 +239,21 @@ try:
         pass
     meta = os.lstat(directory)
     if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-        sys.exit(3)
+        print("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)"
+              % directory, flush=True)
+        sys.exit(1)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
-        sys.exit(4)
+        print("%s is not a regular file" % path, flush=True)
+        sys.exit(1)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    marker = os.path.join(directory, ".%s.%d.held" % (label, installer))
-    with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as handle:
-        handle.write(token)
 except OSError as exc:
-    sys.exit(5 if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else 6)
+    if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+        print("another install, start or stop of %s is running (lock %s)" % (label, path), flush=True)
+    else:
+        print("cannot lock %s: %s" % (path, exc), flush=True)
+    sys.exit(1)
+print("held", flush=True)
 while os.getppid() == installer:
     time.sleep(0.2)
 deadline = time.monotonic() + grace
@@ -259,28 +263,17 @@ while time.monotonic() < deadline:
     except OSError:
         break  # nothing the installer started is left
     time.sleep(0.2)
-' "$LOCK_DIR" "$1" "$$" "$LOCK_GRACE_SECONDS" <<<"$token" >/dev/null 2>&1 &
+' "$LOCK_DIR" "$1" "$$" "$LOCK_GRACE_SECONDS" </dev/null 2>/dev/null)
     LOCK_HOLDER=$!
     # The holder only opens files: its answer comes at once (30 s at most).
-    for (( i = 0; i < 600; i++ )); do
-        [[ "$(cat "$marker" 2>/dev/null)" == "$token" ]] && break
-        kill -0 "$LOCK_HOLDER" 2>/dev/null || break
-        /bin/sleep 0.05
-    done
-    if [[ "$(cat "$marker" 2>/dev/null)" == "$token" ]]; then
-        rm -f "$marker"
+    read -r -t 30 answer <&8 || true
+    exec 8<&-
+    if [[ "$answer" == held ]]; then
         trap release_label_lock EXIT
         return 0
     fi
     kill "$LOCK_HOLDER" 2>/dev/null || true
-    wait "$LOCK_HOLDER" 2>/dev/null || rc=$?
-    LOCK_HOLDER=""
-    case $rc in
-        3) err "cannot use the lock directory $LOCK_DIR: it must be a directory of this user, closed to others (mode 0700)" ;;
-        4) err "$LOCK_DIR/$1.lock is not a regular file" ;;
-        5) err "another install, start or stop of $1 is running (lock $LOCK_DIR/$1.lock)" ;;
-        *) err "cannot lock $LOCK_DIR/$1.lock" ;;
-    esac
+    err "${answer:-the lock for $1 could not be taken}"
     return 1
 }
 
@@ -289,18 +282,23 @@ release_label_lock() {
     wait "$LOCK_HOLDER" 2>/dev/null || true
 }
 
-# Fails, unloading nothing, unless launchctl answers for label $1 in both
-# domains (loaded, or not found). A domain it cannot read now is one the wait
-# after a bootout could not confirm either: the job would be taken down and
-# never started again. Install runs this before it unloads a working job.
+# Prints the domain label $1 is loaded in (nothing when none), and fails,
+# unloading nothing, unless launchctl answers for it in both domains (loaded,
+# or not found). A domain it cannot read now is one the wait after a bootout
+# could not confirm either: the job would be taken down and never started
+# again. Install runs this before it writes or unloads anything.
 launchd_answers() {
-    local candidate out
+    local candidate out loaded=""
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        if ! out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)" && ! not_loaded_answer "$out"; then
-            err "launchctl print $candidate/$1 failed: ${out//$'\n'/ }; $1 left as it is"
+        if out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)"; then
+            [[ -n "$loaded" ]] || loaded="$candidate"
+        elif ! not_loaded_answer "$out"; then
+            # stderr: callers read the domain from stdout.
+            err "launchctl print $candidate/$1 failed: ${out//$'\n'/ }; $1 left as it is" >&2
             return 1
         fi
     done
+    echo "$loaded"
 }
 
 # Unload label $1 from both domains, and wait until launchd no longer lists it.
@@ -362,27 +360,12 @@ bootstrap_plist() {
     # domain: a stalled gui/ print must not leave user/ unasked.
     [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == loaded ]] || return 1
     # It is unloaded only where the wait can confirm it gone: both domains must answer.
-    launchd_answers "$LABEL" || return 2
-    # That process may have left its own plist at $PLIST: ours is staged now
-    # (a full disk stops here) and published once it is gone.
-    local staged
-    staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 2; }
-    if ! generate_plist "$1" > "$staged"; then
-        rm -f "$staged"
-        err "cannot stage the plist in $LAUNCH_AGENTS_DIR"
-        return 2
-    fi
+    launchd_answers "$LABEL" >/dev/null || return 2
+    # That process may have left its own plist at $PLIST: ours goes back first
+    # (a write that fails leaves that job running), then that job is unloaded.
+    publish_plist "$1" || return 2
     warn "$LABEL was loaded by another process during the install; unloading it again"
-    if ! boot_out "$LABEL"; then
-        rm -f "$staged"
-        return 2
-    fi
-    if ! replace_file "$staged" "$PLIST"; then
-        rm -f "$staged"
-        err "cannot replace $PLIST; starting the job again from it"
-        launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || true
-        return 2
-    fi
+    boot_out "$LABEL" || return 2
     rc=0
     launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
     if (( rc == 124 )); then
@@ -411,38 +394,6 @@ replace_file() {
     python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
 }
 
-# The SHA-256 of $PLIST when it is a plist for this label (a regular file
-# whose Label is $LABEL), else nothing: a rollback hands launchctl only the
-# very plist it saw before the unload.
-plist_digest() {
-    python3 -I -c '
-import hashlib, plistlib, sys
-try:
-    with open(sys.argv[1], "rb") as handle:
-        data = handle.read()
-    if plistlib.loads(data).get("Label") == sys.argv[2]:
-        print(hashlib.sha256(data).hexdigest())
-except Exception:
-    pass
-' "$PLIST" "$LABEL" 2>/dev/null || true
-}
-
-# Fail unless $PLIST can be replaced: it is moved aside and back, which needs
-# what the publish after the unload needs (no immutable flag, no ACL denying
-# its removal, a writable directory).
-check_replaceable() {
-    local aside="$LAUNCH_AGENTS_DIR/.$LABEL.probe.$$"
-    [[ -e "$PLIST" ]] || return 0
-    if ! replace_file "$PLIST" "$aside"; then
-        err "cannot replace $PLIST; fix that before installing"
-        return 1
-    fi
-    if ! replace_file "$aside" "$PLIST"; then
-        err "cannot move $aside back to $PLIST; move it back by hand"
-        return 1
-    fi
-}
-
 # Whether $PLIST is still the plist this install writes for domain $1: a
 # process that swapped it in while launchd read it must not pass for us.
 plist_is_ours() {
@@ -450,17 +401,6 @@ plist_is_ours() {
         err "$PLIST was replaced by another process during the install"
         return 1
     fi
-}
-
-# Whether $PLIST can be replaced: one marked immutable or append-only
-# (chflags) would make the move after the unload fail with the job down.
-plist_replaceable() {
-    [[ -e "$PLIST" ]] || return 0
-    python3 -I -c '
-import os, stat, sys
-flags = getattr(os.stat(sys.argv[1]), "st_flags", 0)
-sys.exit(1 if flags & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND) else 0)
-' "$PLIST"
 }
 
 # The domain the installed plist was written for: user/ when it may load in
@@ -629,46 +569,39 @@ cmd_install() {
     ensure_dirs
     refuse_other_jobs_for_root
     # Before anything is written or unloaded: the wait after the bootout must
-    # be able to see both domains, or the job would stay down.
-    launchd_answers "$LABEL" || return 1
-    local domain previous previous_digest rc=0
-    if ! domain="$(loaded_domain "$LABEL")"; then
-        err "launchctl did not answer for $LABEL; left as it is"
-        return 1
-    fi
-    # Where the job ran and the plist it ran from: all a rollback may restore.
-    previous="$domain"
-    previous_digest="$(plist_digest)"
+    # be able to see both domains, or the job would stay down. The answer also
+    # says where the job is.
+    local domain backup="" rc=0
+    domain="$(launchd_answers "$LABEL")" || return 1
     [[ -n "$domain" ]] || domain="$(install_domain)"
-    # Staged in a new private file (mktemp: created exclusively, mode 0600)
-    # and published only once the old job is gone: a failed install leaves
-    # the installed plist as it was.
-    local staged
     if [[ -d "$PLIST" ]]; then
         err "$PLIST is a directory; remove it before installing"
         return 1
     fi
-    if ! plist_replaceable; then
-        err "$PLIST is marked immutable or append-only (chflags); clear the flag before installing"
+    # The installed plist is kept aside, to go back if the old job does not leave.
+    if [[ -f "$PLIST" ]]; then
+        if ! backup="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || ! cp "$PLIST" "$backup"; then
+            [[ -z "$backup" ]] || rm -f "$backup"
+            err "cannot keep a copy of $PLIST"
+            return 1
+        fi
+    fi
+    # Published (in one step) before anything is unloaded: a write that fails
+    # (a full or read-only disk, an immutable plist) leaves the job running.
+    if ! publish_plist "$domain"; then
+        [[ -z "$backup" ]] || rm -f "$backup"
         return 1
     fi
-    check_replaceable || return 1
-    staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 1; }
-    if ! generate_plist "$domain" > "$staged" || ! boot_out "$LABEL"; then
-        rm -f "$staged"
-        return 1
-    fi
-    if ! replace_file "$staged" "$PLIST"; then
-        # The old job is down: start it again where it ran, from the plist it
-        # ran from. A job that was not loaded stays unloaded.
-        rm -f "$staged"
-        err "cannot replace $PLIST; starting the job again from the installed plist"
-        if [[ -n "$previous" && -n "$previous_digest" && "$(plist_digest)" == "$previous_digest" ]] \
-            && launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$previous" "$PLIST"; then
-            launchctl_within "$BOOTSTRAP_SECONDS" kickstart -k "$previous/$LABEL" || true
+    if ! boot_out "$LABEL"; then
+        # The old job is still listed: its plist goes back.
+        if [[ -n "$backup" ]]; then
+            replace_file "$backup" "$PLIST" || err "cannot put the old plist back; it is at $backup"
+        else
+            rm -f "$PLIST"
         fi
         return 1
     fi
+    [[ -z "$backup" ]] || rm -f "$backup"
 
     bootstrap_plist "$domain" || rc=$?
     if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then
@@ -764,29 +697,32 @@ cmd_start() {
 }
 
 cmd_stop() {
+    local rc=0
     info "Stopping $DASHBOARD_LABEL..."
     if [[ -f "$DASHBOARD_PLIST" ]]; then
-        local rc=0
         dashboard_cmd stop || rc=$?
         # 75: another install, start or stop of the dashboard is running.
         if (( rc == 75 )); then
             err "another install, start or stop of $DASHBOARD_LABEL is running; $LABEL left as it is"
             return 1
         fi
-        (( rc == 0 )) || warn "dashboard stop reported a problem; continuing"
+        (( rc == 0 )) || warn "dashboard stop failed; stopping $LABEL all the same"
     fi
     info "Stopping $LABEL..."
     # Only a positive "not found" counts as not loaded: a failed probe goes on
     # to the bootout, whose wait then reports what it could not confirm.
     if [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == absent ]]; then
         warn "Service is not loaded"
-        return 0
-    fi
     # boot_out fails, saying why, when it cannot confirm the job gone.
-    if boot_out "$LABEL"; then
+    elif boot_out "$LABEL"; then
         ok "Service stopped"
     else
         err "Failed to stop service"
+        return 1
+    fi
+    # The dashboard's failure fails the stop too, once the daemon is handled.
+    if (( rc != 0 )); then
+        err "$DASHBOARD_LABEL was not stopped"
         return 1
     fi
 }

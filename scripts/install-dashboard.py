@@ -764,16 +764,6 @@ def read_or_none(path: Path) -> Optional[bytes]:
         return None
 
 
-def replaceable(destination: Path) -> bool:
-    """Whether ``destination`` can be replaced: a file marked immutable or
-    append-only (chflags) cannot, and that would only show after the unload."""
-    try:
-        flags = getattr(os.stat(str(destination)), "st_flags", 0)
-    except FileNotFoundError:
-        return True
-    return not flags & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND)
-
-
 def launchctl_state(label: str) -> Optional[str]:
     try:
         completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True,
@@ -957,68 +947,32 @@ def hold_label_lock(label: str) -> None:
     _LABEL_LOCKS[str(path)] = fd
 
 
-def require_launchd_answers(label: str) -> List[str]:
-    """The domains ``label`` is loaded in; fail, changing nothing, unless
-    launchctl answers for it in both (loaded, or not found). A domain it cannot
-    read now is one the wait after a bootout could not confirm either: the job
-    would be taken down and never started again. Runs before an install or
-    start unloads anything."""
-    return loaded_domains(label, strict=True)
-
-
-def check_replaceable(destination: Path) -> None:
-    """Fail unless ``destination`` can be replaced: it is moved aside and back,
-    which needs what the publish after the unload needs (no immutable flag, no
-    ACL denying its removal, a writable directory). Fails before anything is
-    unloaded."""
-    if not destination.exists():
-        return
-    aside = destination.with_name(".%s.probe.%d" % (destination.name, os.getpid()))
-    try:
-        os.rename(str(destination), str(aside))
-    except OSError as exc:
-        fail("cannot replace %s (%s); fix that before installing" % (destination, exc))
-    try:
-        os.rename(str(aside), str(destination))
-    except OSError as exc:
-        fail("cannot move %s back to %s (%s); move it back by hand" % (aside, destination, exc))
-
-
 def bootstrap_into(target: str, destination: Path, intended: bytes) -> subprocess.CompletedProcess:
     """``launchctl bootstrap`` of ``destination`` into ``target``. When launchd
     refuses because another process loaded the label after the wait (a host's
-    own recovery job, say), that registration may come from another plist: it
-    is unloaded again and ``destination`` bootstrapped once more, so the job
-    always runs what this install wrote: ``intended`` (the plist's bytes) is
-    written again before the retry, and a plist that differs from it after a
-    bootstrap fails the install. A bootstrap that does not answer
-    within BOOTSTRAP_SECONDS fails the install: it may still land, so there is
-    no unload and no fallback after it."""
+    own recovery job, say), that registration may come from another plist:
+    ``intended`` (this install's bytes) is written back first, then that job
+    is unloaded and ``destination`` bootstrapped once more, so the job always
+    runs what this install wrote; a plist that differs from ``intended`` after
+    a bootstrap fails the install. A bootstrap that does not answer within
+    BOOTSTRAP_SECONDS fails the install: it may still land, so there is no
+    unload and no fallback after it."""
     completed = bootstrap_once(target, destination)
     # Did another process load the label meanwhile? Time for one probe per
     # domain: a stalled gui/ print must not leave user/ unasked.
     if completed.returncode != 0 and label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS) == "loaded":
         # It is unloaded only where the wait can confirm it gone: both domains must answer.
-        require_launchd_answers(LABEL)
+        loaded_domains(LABEL, strict=True)
         # That process may have left its own plist at destination, or moved it
-        # away: ours is staged now (a full disk stops here) and published after.
-        try:
-            staged = stage_plist(intended, destination)
-        except OSError as exc:
-            fail("cannot write the plist beside %s: %s" % (destination, exc))
+        # away: ours goes back first (a write that fails leaves that job
+        # running), then that job is unloaded.
+        if read_or_none(destination) != intended:
+            try:
+                write_bytes(intended, destination)
+            except OSError as exc:
+                fail("cannot write %s: %s" % (destination, exc))
         warn("%s was loaded by another process during the install; unloading it again" % LABEL)
-        try:
-            boot_out(LABEL)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                staged.unlink()
-            raise
-        try:
-            publish(staged, destination)
-        except OSError as exc:
-            warn("cannot replace %s (%s); starting the job again from it" % (destination, exc))
-            bootstrap_once(target, destination)
-            fail("cannot replace %s: %s" % (destination, exc))
+        boot_out(LABEL)
         completed = bootstrap_once(target, destination)
     if completed.returncode == 0 and read_or_none(destination) != intended:
         fail("%s was replaced by another process during the install" % destination)
@@ -1040,20 +994,19 @@ def bootstrap_once(target: str, destination: Path) -> subprocess.CompletedProces
 def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str, Any]] = None) -> None:
     """(Re)start the job in ``target_domain``, after unloading it from wherever
     it runs now. The plist must carry that domain's session type (build_plist).
-    ``spec`` (an install) is written to ``destination`` only once the old job
-    is gone, so a failed unload leaves the installed plist as it was.
+    ``spec`` (an install) is published before the unload, in one step, so a
+    write that fails leaves the running job as it is; if the old job then does
+    not leave, the plist that was there goes back.
 
     A process in the background session (a deploy runner started before anyone
     logged in) cannot bootstrap into ``gui/`` even while a console login exists
     (launchctl error 5): the job then goes to ``user/``, its plist rewritten for
     the Background session.
     """
-    # Checked before anything is unloaded, so a running job stays up:
-    # launchctl answers in both domains, the target domain exists, the plist
-    # path can take a file, and the new plist is staged (a full or read-only
-    # disk fails here). ``intended``: the bytes this run means launchd to
-    # load, taken before anything is published (never read back from the path).
-    previous_domains = require_launchd_answers(LABEL)
+    # Checked before anything is written or unloaded, so a running job stays
+    # up: launchctl answers for the label in both domains (the wait after the
+    # bootout must see both), and the target domain exists.
+    loaded_domains(LABEL, strict=True)
     try:
         domain_answer = run(["launchctl", "print", target_domain], check=False, capture=True,
                             timeout=PROBE_SECONDS).returncode
@@ -1063,46 +1016,29 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
     if destination.is_dir():
         fail("%s is a directory; remove it before installing" % destination)
-    # The installed plist, if it is one for this label: what a rollback may load.
+    # ``intended``: the bytes this run means launchd to load, taken before
+    # anything is published (never read back from the path).
     previous = read_or_none(destination)
-    try:
-        if previous is not None and plistlib.loads(previous).get("Label") != LABEL:
-            previous = None
-    except Exception:  # noqa: BLE001 - not a plist: nothing to roll back to
-        previous = None
-    staged = None
     if spec is not None:
-        if not replaceable(destination):
-            fail("%s is marked immutable or append-only (chflags); clear the flag before installing" % destination)
-        check_replaceable(destination)
         intended = plistlib.dumps(spec)
         try:
-            staged = stage_plist(intended, destination)
+            write_bytes(intended, destination)
         except OSError as exc:
-            fail("cannot write the plist beside %s: %s" % (destination, exc))
+            fail("cannot write %s: %s" % (destination, exc))
+        info("launchd job written: %s" % destination)
     else:
         intended = destination.read_bytes()
     try:
         boot_out(LABEL)
     except BaseException:
-        if staged is not None:
-            staged.unlink()
+        if spec is not None:
+            # The old job is still listed: the plist that was there goes back.
+            with contextlib.suppress(OSError):
+                if previous is None:
+                    destination.unlink()
+                else:
+                    write_bytes(previous, destination)
         raise
-    if staged is not None:
-        try:
-            publish(staged, destination)
-        except OSError as exc:
-            # The old job is down: start it again where it ran, from the
-            # installed plist, if it still is the one for this label that was
-            # there before. A job that was not loaded stays unloaded.
-            warn("cannot replace %s (%s); starting the job again from the installed plist" % (destination, exc))
-            if previous_domains and previous is not None and read_or_none(destination) == previous:
-                if bootstrap_once(previous_domains[0], destination).returncode == 0:
-                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                        run(["launchctl", "kickstart", "-k", "%s/%s" % (previous_domains[0], LABEL)], check=False,
-                            capture=True, timeout=BOOTSTRAP_SECONDS)
-            fail("cannot replace %s: %s" % (destination, exc))
-        info("launchd job written: %s" % destination)
     completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0 and target_domain == gui_domain():
         warn("launchctl bootstrap %s failed (%s); installing into %s"
