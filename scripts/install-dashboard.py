@@ -771,13 +771,19 @@ def _daemon_status_in(candidate: str) -> str:
 BOOTOUT_WAIT_SECONDS = 60
 
 
-def label_presence(label: str, timeout: Optional[float] = None) -> str:
+def label_presence(label: str, deadline: Optional[float] = None) -> str:
     """Whether launchd lists ``label``: "loaded" in either domain, "absent" when
     launchctl positively says it is in neither (NOT_LOADED_MARKERS), else
-    "unknown": a probe that failed another way, or ran past ``timeout``
-    seconds, proves nothing."""
+    "unknown": a probe that failed another way proves nothing. With
+    ``deadline`` (a time.monotonic() value), every probe gets only the time left
+    until then; once it has passed the answer is "expired", unprobed."""
     answer = "absent"
     for candidate in (gui_domain(), user_domain()):
+        timeout = None
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return "expired"
         try:
             completed = run(
                 ["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=timeout
@@ -804,11 +810,14 @@ def boot_out(label: str) -> None:
     for candidate in (gui_domain(), user_domain()):
         run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
     deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
+    presence = "unknown"  # what the last probe that answered said
     while True:
-        presence = label_presence(label, timeout=max(deadline - time.monotonic(), 1.0))
-        if presence == "absent":
+        observed = label_presence(label, deadline)
+        if observed == "absent":
             return
-        if time.monotonic() >= deadline:
+        if observed != "expired":
+            presence = observed
+        if observed == "expired" or time.monotonic() >= deadline:
             if presence == "loaded":
                 fail("%s is still loaded %ds after launchctl bootout" % (label, BOOTOUT_WAIT_SECONDS))
             fail("%s could not be confirmed unloaded %ds after launchctl bootout (launchctl print failed)"

@@ -170,9 +170,12 @@ case "$1" in
         if [ -f "$state/print-error-until" ] && [ "$(cat "$state/clock")" -lt "$(cat "$state/print-error-until")" ]; then
           echo "Could not print domain: 1: Operation not permitted"; exit 1
         fi
-        if [ -f "$state/$key.exit-at" ]; then
-          at=$(cat "$state/$key.exit-at")
-          if [ "$at" != never ] && [ "$(cat "$state/clock")" -ge "$at" ]; then rm -f "$state/$key.exit-at" "$state/$key"; fi
+        # "stall" holding N: after a bootout, a label print hangs for N simulated seconds, then is cut off.
+        if [ -f "$state/stall" ] && [ -f "$state/booted-out" ]; then
+          echo $(( $(cat "$state/clock") + $(cat "$state/stall") )) > "$state/clock"; echo "cut off"; exit 142
+        fi
+        if [ -f "$state/$key.exit-at" ] && [ "$(cat "$state/clock")" -ge "$(cat "$state/$key.exit-at")" ]; then
+          rm -f "$state/$key.exit-at" "$state/$key"
         fi
         if [ -f "$state/$key" ]; then printf '\tstate = running\n\tpid = 42\n'; exit 0; fi
         echo "Could not find service"; exit 113 ;;
@@ -181,10 +184,10 @@ case "$1" in
     esac ;;
   bootout)
     # With "slow-exit" holding N, the job keeps running its SIGTERM handler for N simulated
-    # seconds ("never": it never leaves). Only the stand-in sleep moves the clock.
+    # seconds. Only the stand-in sleep (and a stalled print) moves the clock.
+    touch "$state/booted-out"
     if [ -f "$state/$key" ] && [ -f "$state/slow-exit" ]; then
-      n=$(cat "$state/slow-exit")
-      if [ "$n" = never ]; then echo never > "$state/$key.exit-at"; else echo $(( $(cat "$state/clock") + n )) > "$state/$key.exit-at"; fi
+      echo $(( $(cat "$state/clock") + $(cat "$state/slow-exit") )) > "$state/$key.exit-at"
     else
       rm -f "$state/$key"
     fi
@@ -330,7 +333,7 @@ class ServiceShDomainTest(unittest.TestCase):
 
     def test_install_stops_without_bootstrap_when_the_old_daemon_never_leaves(self) -> None:
         self.loaded("user")
-        (self.state / "slow-exit").write_text("never\n", encoding="utf-8")
+        (self.state / "slow-exit").write_text("75\n", encoding="utf-8")
         result = self.service("install")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("still loaded 60s after launchctl bootout", result.stdout + result.stderr)
@@ -338,6 +341,17 @@ class ServiceShDomainTest(unittest.TestCase):
                          "no bootstrap: it would fail with 5 and hide the timeout")
         self.assertGreaterEqual(self.clock(), 60)
         self.assertLess(self.clock(), 63)
+
+    def test_a_stalled_print_leaves_no_time_for_another_probe(self) -> None:
+        # Every print hangs past the whole wait: after the gui/ probe the user/ probe is not given
+        # another 60 s, and the install fails at the deadline without bootstrapping.
+        self.loaded("user")
+        (self.state / "stall").write_text("70\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("could not be confirmed unloaded 60s", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootstrap ")])
+        self.assertEqual(70, self.clock(), "one stalled probe, no second one after the deadline")
 
     def test_install_keeps_waiting_through_a_failed_print(self) -> None:
         # launchctl print fails for another reason while the daemon drains: that is not "unloaded".
@@ -982,7 +996,8 @@ class LaunchdDomainTest(unittest.TestCase):
         # every label when print_errors_everywhere is set.
         self.print_error_until = 0.0
         self.print_errors_everywhere = False
-        self.bootstrapped_at = []
+        self.stall_prints = False  # every label print hangs until its time limit cuts it off
+        self.probe_limits = []  # (clock, timeout) of every label print
 
     def fake_run(self, cmd, check=True, capture=False, timeout=None):
         cmd = [str(part) for part in cmd]
@@ -993,6 +1008,11 @@ class LaunchdDomainTest(unittest.TestCase):
         stdout = ""
         if cmd[1] == "print":
             target = cmd[2]
+            if target.endswith("/" + mod.LABEL):
+                self.probe_limits.append((self.now, timeout))
+            if target.endswith("/" + mod.LABEL) and self.stall_prints:
+                self.now += timeout if timeout is not None else 3600
+                raise subprocess.TimeoutExpired(cmd, timeout)
             if target == mod.gui_domain():
                 code = 0 if self.gui else 112
             elif target == mod.user_domain():
@@ -1017,7 +1037,6 @@ class LaunchdDomainTest(unittest.TestCase):
                     or (cmd[2] == mod.gui_domain() and self.gui_refused)):
                 return subprocess.CompletedProcess(cmd, 5, stdout="Bootstrap failed: 5: Input/output error\n", stderr="")
             self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
-            self.bootstrapped_at.append(self.now)
         return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="")
 
     def sleep(self, seconds: float) -> None:
@@ -1044,7 +1063,7 @@ class LaunchdDomainTest(unittest.TestCase):
         bootstraps = [cmd for cmd in self.calls if cmd[1] == "bootstrap"]
         self.assertEqual([["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"]], bootstraps,
                          "one bootstrap, after the job left")
-        self.assertGreaterEqual(self.bootstrapped_at[0], 8)
+        self.assertGreaterEqual(self.now, 8, "the bootstrap came after the 8 s drain")
 
     def test_a_job_still_loaded_after_60_seconds_fails_the_restart_without_bootstrap(self) -> None:
         # The job outlasts the 60-second wait (but not by much: a missing deadline fails fast).
@@ -1065,7 +1084,7 @@ class LaunchdDomainTest(unittest.TestCase):
         self.restart(Path("/tmp/job.plist"), mod.user_domain())
         self.assertEqual([["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"]],
                          [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
-        self.assertGreaterEqual(self.bootstrapped_at[0], 8)
+        self.assertGreaterEqual(self.now, 8, "the bootstrap came after the gui/ job left")
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
 
     def test_a_failed_print_is_not_taken_for_an_unloaded_job(self) -> None:
@@ -1074,25 +1093,30 @@ class LaunchdDomainTest(unittest.TestCase):
         self.exit_seconds = 3
         self.print_error_until = 5
         self.restart(Path("/tmp/job.plist"))
-        self.assertGreaterEqual(self.bootstrapped_at[0], 5)
+        self.assertGreaterEqual(self.now, 5, "no bootstrap while print was failing")
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
 
-    def test_probes_are_bounded_by_what_is_left_of_the_wait(self) -> None:
-        timeouts = []
-
-        def recording(cmd, check=True, capture=False, timeout=None):
-            if cmd[1] == "print" and "/" + mod.LABEL in str(cmd[2]):
-                timeouts.append(timeout)
-            return self.fake_run(cmd, check, capture, timeout)
-
+    def test_every_probe_ends_by_the_one_deadline(self) -> None:
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.exit_seconds = 75
-        with self.clocked(), mock.patch.object(mod, "run", side_effect=recording), \
-                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            mod.bootstrap_job(Path("/tmp/job.plist"))
-        bounded = [value for value in timeouts if value is not None]
-        self.assertTrue(bounded and max(bounded) <= 60, timeouts)
-        self.assertLessEqual(bounded[-1], 1.0, "the last probes get only what is left (at least 1 s)")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"))
+        waits = [(started, limit) for started, limit in self.probe_limits if limit is not None]
+        self.assertGreater(len(waits), 2, "the wait probed with time limits")
+        for started, limit in waits:
+            self.assertLessEqual(started + limit, 60 + 1e-9, "a probe ran past the shared deadline")
+
+    def test_a_stalled_probe_leaves_no_time_for_another(self) -> None:
+        # Every print hangs until its limit: the gui/ probe spends the whole wait, the user/ probe
+        # is not given another 60 s, and the restart fails at the deadline without bootstrapping.
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.stall_prints = True
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertLessEqual(self.now, 60 + 1e-9)
+        self.assertIn("could not be confirmed unloaded 60s", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
 
     def test_a_job_loaded_in_user_stays_in_user_while_a_console_login_exists(self) -> None:
         # A host kept running headless: its jobs live in user/ and must outlive the console login.

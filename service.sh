@@ -145,11 +145,17 @@ launchctl_within() {
 # Whether label $1 is listed by launchd: "loaded" in either domain, "absent"
 # when launchctl positively says it is in neither (no such service, or no such
 # domain on a host without a console login), else "unknown": a probe that
-# failed another way, or ran past $2 seconds, proves nothing.
+# failed another way proves nothing. With $2 (an epoch second), every probe
+# gets only the time left until then; at $2 it answers "expired" unprobed.
 label_presence() {
-    local candidate out answer=absent
+    local candidate out answer=absent now
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        if out="$(launchctl_within "${2:-60}" print "$candidate/$1" 2>&1)"; then
+        now=$(date +%s)
+        if [[ -n "${2:-}" ]] && (( now >= $2 )); then
+            echo expired
+            return 0
+        fi
+        if out="$(launchctl_within "$(( ${2:-$((now + 60))} - now ))" print "$candidate/$1" 2>&1)"; then
             echo loaded
             return 0
         fi
@@ -169,14 +175,15 @@ label_presence() {
 # The deadline is wall-clock time: slow launchctl probes count toward it.
 BOOTOUT_WAIT_SECONDS=60
 boot_out() {
-    local candidate deadline presence
+    local candidate deadline observed presence=unknown
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
     done
     deadline=$(( $(date +%s) + BOOTOUT_WAIT_SECONDS ))
-    # Each probe gets what is left of the wait (at least a second).
-    while presence="$(label_presence "$1" $(( deadline - $(date +%s) > 1 ? deadline - $(date +%s) : 1 )))"; [[ "$presence" != absent ]]; do
-        if (( $(date +%s) >= deadline )); then
+    # One deadline for every probe: each gets only what is left of the wait.
+    while observed="$(label_presence "$1" "$deadline")"; [[ "$observed" != absent ]]; do
+        [[ "$observed" == expired ]] || presence="$observed"
+        if [[ "$observed" == expired ]] || (( $(date +%s) >= deadline )); then
             if [[ "$presence" == loaded ]]; then
                 err "$1 is still loaded ${BOOTOUT_WAIT_SECONDS}s after launchctl bootout"
             else
