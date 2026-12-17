@@ -95,7 +95,9 @@ export const PENDING_NOTICE = {
   reset: 'Dashboard limit removed. Reading which limit the next review uses...',
 };
 
-const NOT_UNDERSTOOD = 'The server\'s answer could not be read, so the change is not confirmed. Reload to check.';
+/** The same, for an answer that did not confirm the change (no value named before the read). */
+export const UNCONFIRMED_PENDING_NOTICE = 'The server did not confirm the change. Reading which limit the next review uses...';
+
 
 /** "another value is in effect now: …", for a change that landed and was replaced since. */
 function replacedSince(limits) {
@@ -107,7 +109,7 @@ function replacedSince(limits) {
  *  settles the save and hands the field back to the server value. `landed`: the server
  *  acknowledged this very write, so a different value means another admin wrote since. */
 export function saveOutcome(limits, value, landed = false) {
-  if (!limits.known) return { confirmed: false, notice: NOT_UNDERSTOOD };
+  if (!limits.known) return { confirmed: false, notice: UNCONFIRMED_PENDING_NOTICE };
   if (limits.source === 'dashboard' && limits.maxDiffCharsText === String(value)) {
     return { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' };
   }
@@ -121,7 +123,7 @@ export function saveOutcome(limits, value, landed = false) {
 
 /** What a reset did (as saveOutcome). */
 export function resetOutcome(limits, landed = false) {
-  if (!limits.known) return { confirmed: false, notice: NOT_UNDERSTOOD };
+  if (!limits.known) return { confirmed: false, notice: UNCONFIRMED_PENDING_NOTICE };
   if (limits.source !== 'dashboard') {
     return { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' };
   }

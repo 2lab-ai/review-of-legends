@@ -10,7 +10,7 @@ import { createDomShim, findById } from './dom-shim.js';
 import { ApiError, describeApiError } from './errors.js';
 import { createLimitHandlers, emptyLimitsModel } from './limits-handlers.js';
 import {
-  PENDING_NOTICE, describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
+  PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
 } from './limits.js';
 import { isSettingEvent } from './runs.js';
 import { renderLimitSettings, syncLimitForm } from './view-settings.js';
@@ -66,12 +66,10 @@ describe('review limits projection', () => {
       const limits = projectLimits(payload);
       assert.equal(limits.known, true, big.length);
       assert.equal(limits.maxDiffCharsText, big);
-      assert.doesNotMatch(render(payload).textContent, /180,000/);
+      // Expected digits written out, not formatted by the code under test.
+      const grouped = big.length === 19 ? '9,223,372,036,854,775,807' : `1${',000'.repeat(103)}`;
+      assert.match(render(payload).textContent, new RegExp(`at most\\s*${grouped} characters`));
     }
-    // Expected strings written out, not formatted by the code under test.
-    assert.match(render(JSON.parse(`{"max_diff_chars": 1${'0'.repeat(309)}, "max_diff_chars_text": "1${'0'.repeat(309)}",`
-      + ' "source": "config"}')).textContent, new RegExp(`at most\\s*1${',000'.repeat(103)} characters`));
-    assert.equal(formatChars('9223372036854775807'), '9,223,372,036,854,775,807 characters');
     // Beside a dashboard override, each row shows its own value exactly.
     const big = '9223372036854775807';
     const overridden = JSON.parse(`{"max_diff_chars": 400000, "source": "dashboard", "config_max_diff_chars": ${big},`
@@ -151,7 +149,7 @@ describe('review limits outcomes', () => {
     for (const outcome of [saveOutcome(projectLimits({}), 400000, true), resetOutcome(projectLimits({}), true)]) {
       assert.equal(outcome.confirmed, false);
       assert.doesNotMatch(outcome.notice, /saved|removed|in effect/);
-      assert.match(outcome.notice, /not confirmed/);
+      assert.equal(outcome.notice, UNCONFIRMED_PENDING_NOTICE);
     }
   });
 });
@@ -242,12 +240,18 @@ function harness(initial = null) {
   return { calls, named, model, handlers, tree: () => tree };
 }
 
-const typeAndSubmit = (section, value) => {
+const typeInto = (section, value) => {
   const input = findById(section, 'limits-input');
   input.value = value;
   input.dispatchEvent(new Event('input'));
+};
+const submit = (section) => {
   const form = section.childNodes.find((node) => node.tagName === 'FORM');
   form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault() {} }));
+};
+const typeAndSubmit = (section, value) => {
+  typeInto(section, value);
+  submit(section);
 };
 
 describe('review limits handlers', () => {
@@ -392,6 +396,7 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.saving, 'reset');
     assert.equal(model.notice, PENDING_NOTICE.reset);
+    assert.match(tree().textContent, /400,000 characters \(last known\)/, 'the value from before the reset is not current');
     assert.equal(findById(tree(), 'limits-reset').disabled, true, 'a second reset cannot hit an override not yet shown');
     assert.equal(findById(tree(), 'limits-save').disabled, true);
     handlers.resetLimits();
@@ -418,17 +423,79 @@ describe('review limits handlers', () => {
     assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
   });
 
-  it('an edit made before the read after a save is kept when that read confirms the save', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
+  it('an edit typed after a failed read is kept when a reload confirms the earlier save', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    handlers.editLimitDraft('550000');
+    named('reviewLimits')[0].reject(STORE_DOWN()); // the form is free again, the field editable
+    await settle();
+    let section = tree();
+    assert.equal(model.saving, null, 'the field is no longer read-only');
+    typeInto(section, '550000');
+    const reload = [...section.childNodes].flatMap((node) => node.childNodes || [])
+      .find((node) => node.tagName === 'BUTTON' && node.textContent === 'Reload');
+    reload.dispatchEvent(new Event('click'));
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    section = tree();
+    assert.equal(findById(section, 'limits-input').value, '550000');
+    assert.equal(model.notice, null, 'the old save notice does not come back over the new edit');
+  });
+
+  it('a reset whose read failed waits for a fresh read before Use config acts again; Save stays on', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve(CONFIG);
+    await settle();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    let section = tree();
+    assert.equal(model.saving, null);
+    assert.equal(findById(section, 'limits-reset').disabled, true, 'the override shown may be gone or replaced');
+    handlers.resetLimits();
+    assert.equal(named('deleteReviewLimits').length, 1);
+    typeInto(section, '400000');
+    const save = findById(section, 'limits-save');
+    assert.equal(save.textContent, 'Save limit');
+    assert.equal(save.disabled, false);
+    submit(section);
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
+    named('putReviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    handlers.loadLimitSettings(); // Reload
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 700000 });
+    await settle();
+    section = tree();
+    assert.equal(findById(section, 'limits-reset').disabled, false);
+  });
+
+  it('a reset settled by another admin\'s override is retired, so a later reset elsewhere keeps the draft', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.editLimitDraft('450000');
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve(CONFIG);
+    await settle();
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 700000 }); // replaced by another admin
+    await settle();
+    assert.equal(model.draft, '450000');
+    handlers.refreshLimitSettings(); // another admin resets later
+    named('reviewLimits')[1].resolve(CONFIG);
+    await settle();
+    assert.equal(model.draft, '450000', 'a reset this tab did not make does not clear its draft');
+  });
+
+  it('a mismatched write answer names no value until the read after it', async () => {
+    const { named, model, tree } = harness(CONFIG);
+    typeAndSubmit(tree(), '400000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.notice, UNCONFIRMED_PENDING_NOTICE);
+    assert.doesNotMatch(model.notice, /\d/);
+    assert.match(tree().textContent, /180,000 characters \(last known\)/);
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    assert.equal(model.draft, '550000');
-    typeAndSubmit(tree(), '550000');
-    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 550000 }]);
+    assert.match(model.notice, /^The server did not confirm the new limit: 500,000 characters is in effect/);
   });
 
   it('a refresh that fails marks the value shown as last known, keeps the draft and drops the notice', async () => {
@@ -444,12 +511,17 @@ describe('review limits handlers', () => {
     assert.equal(model.notice, null, 'no notice still names a value in effect');
     assert.match(model.error.detail, /store could not be read/);
     assert.equal(model.draft, '450000');
-    // The last-known value is not "Saved": typing it back sends the PUT.
-    typeAndSubmit(tree(), '400000');
+    // The last-known value is not "Saved": the button offers it, and submitting sends the PUT.
+    const section = tree();
+    typeInto(section, '400000');
+    const save = findById(section, 'limits-save');
+    assert.equal(save.textContent, 'Save limit');
+    assert.equal(save.disabled, false);
+    submit(section);
     assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 400000 }]);
   });
 
-  it('a refresh that fails after a save answered does not mark the newer state last known', async () => {
+  it('a stale read that fails after a save answered is ignored; the fresh read settles the save', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.loadLimitSettings(); // in flight when the save answers
     typeAndSubmit(tree(), '500000');
@@ -457,10 +529,15 @@ describe('review limits handlers', () => {
     await settle();
     named('reviewLimits')[0].reject(STORE_DOWN()); // the older read fails
     await settle();
-    assert.equal(model.limits.lastKnown, false);
     assert.equal(model.error, null);
-    assert.match(model.notice, /^Limit saved/);
+    assert.equal(model.notice, PENDING_NOTICE.save);
+    assert.equal(model.saving, 'save', 'still waiting for the read after the save');
     assert.equal(named('reviewLimits').length, 2, 'a fresh read follows');
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.limits.lastKnown, false);
+    assert.equal(model.saving, null);
+    assert.match(model.notice, /^Limit saved. The next review attempt/);
   });
 
   it('a read that answers while a save is in flight cannot settle the save', async () => {
@@ -506,7 +583,7 @@ describe('review limits handlers', () => {
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({});
     await settle();
-    assert.match(model.notice, /not confirmed/);
+    assert.equal(model.notice, UNCONFIRMED_PENDING_NOTICE);
     assert.equal(model.draft, '500000');
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();

@@ -433,7 +433,9 @@ export function renderLimitSettings({
             class: 'button',
             type: 'button',
             id: 'limits-reset',
-            disabled: saving,
+            // A last-known override may be replaced already: Reload first (Save stays on).
+            disabled: saving || limits.lastKnown,
+            title: limits.lastKnown ? 'Reload first: this value could not be confirmed.' : null,
             'aria-busy': model.saving === 'reset' ? 'true' : null,
             text: 'Use config',
             'aria-label': 'Use config/reviewer.json for max_diff_chars',

@@ -2,7 +2,9 @@
  *  (test-limits.mjs). The app supplies its current model, render scheduling and
  *  session error handling; only HTTP is faked in the tests. */
 import { createAdminListSync } from './admins.js';
-import { PENDING_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome } from './limits.js';
+import {
+  PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
+} from './limits.js';
 import { syncLimitForm } from './view-settings.js';
 
 /** A fresh model: `limits` is the last read of the limits in effect (limits.js
@@ -21,11 +23,11 @@ export function emptyLimitsModel() {
 }
 
 export function createLimitHandlers({ getModel, api, render, handleError }) {
-  /** Show a read as in effect. A save or reset not yet settled is judged against it
-   *  and says its outcome (also after a failed read cleared the notice), so notice and
-   *  field never contradict the value shown; once a read confirms it, it is settled,
-   *  and a later read with another value (another admin's) drops its notice instead
-   *  of calling the save unconfirmed. */
+  /** Show a read as in effect. The first one after a save or reset (failed or
+   *  unreadable reads do not count) settles it: it says its outcome, hands the field
+   *  back to the server value only when it confirms the change, and retires the
+   *  change, so a later read (another admin's write) can never settle it again. After
+   *  that, a read with another value drops the notice instead of re-judging it. */
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
@@ -33,10 +35,8 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     if (model.change) {
       const outcome = model.change(limits);
       model.notice = outcome.notice;
-      if (outcome.confirmed) {
-        model.draft = null;
-        model.change = null;
-      }
+      if (outcome.confirmed) model.draft = null;
+      model.change = null;
     } else if (model.notice && shown
         && (shown.maxDiffCharsText !== limits.maxDiffCharsText || shown.source !== limits.source)) {
       model.notice = null;
@@ -64,16 +64,9 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       model.notice = null;
       model.error = error;
     };
-    // The read after a save or reset ends it, whatever it found: the form is free again.
-    const releaseChange = () => {
-      if (!model.awaitingRead) return;
-      model.awaitingRead = false;
-      model.saving = null;
-    };
     try {
       const payload = await api.reviewLimits();
       if (current()) {
-        releaseChange();
         const limits = projectLimits(payload);
         if (limits.known) {
           showInEffect(model, limits);
@@ -88,12 +81,16 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       }
     } catch (error) {
       const applies = current();
-      if (applies) releaseChange();
       handleError(error, (described) => {
         if (applies) unconfirmed(described);
       });
     } finally {
       model.loading = false;
+      // The read after a save or reset ends it, whatever it found: the form is free again.
+      if (current() && model.awaitingRead) {
+        model.awaitingRead = false;
+        model.saving = null;
+      }
       again = model.sync.finishRead();
       render();
     }
@@ -131,11 +128,12 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       // The answer acknowledges this write, and only that: another admin may have
       // written since (and this tab may already have read it), so which value is in
       // effect comes from the read that follows, which settles the change. Until it
-      // does, the form stays busy: the value on screen predates this write, and
-      // neither Save nor Use config may act on it.
+      // does, the form stays busy, the value on screen (from before this write) is
+      // last known, and the notice names no value.
       const ack = outcome(projectLimits(await request()), false);
       model.change = (limits) => outcome(limits, ack.confirmed);
-      model.notice = ack.confirmed ? PENDING_NOTICE[saving] : ack.notice;
+      model.notice = ack.confirmed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
+      if (model.limits) model.limits = { ...model.limits, lastKnown: true };
       model.awaitingRead = true;
       readNow = model.sync.applyMutation();
     } catch (error) {
@@ -162,6 +160,10 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
   }
 
   function resetLimits() {
+    const model = getModel();
+    // A last-known override may be gone already, replaced by one this tab never saw:
+    // only a fresh read says what a reset would remove (Save stays available).
+    if (!model.limits || model.limits.lastKnown) return;
     changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
   }
 

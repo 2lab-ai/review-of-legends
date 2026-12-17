@@ -419,7 +419,8 @@ under that limit. For a file GitHub sends no whole patch for, it also asks to sp
 change over several parts, so GitHub sends the file's whole diff in each. A part that is
 squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
 next part's own commits onto the updated base (`git rebase --onto <base> <commit the next part was
-built on> <next part>`), retarget its pull request to that base, and restack the parts after it:
+built on> <next part>`), push it (`git push --force-with-lease`), retarget its pull request to that
+base, and restack the parts after it:
 otherwise its diff holds both parts again, and a plain rebase replays the merged part's commits.
 The recipe is for a branch without merge commits: `git rebase` drops merges, so a change made only
 in a merge must be checked by hand.
@@ -1619,8 +1620,10 @@ to `config/reviewer.json`. The daemon reads the value at the start of every revi
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
 `DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
 the `GET` (503) instead of showing the config's value; the page then marks the value it showed as
-*last known* and keeps what the admin typed. A `PUT` or `DELETE` answers with what that write did, not
-with a read after it, and the page reads once more after every change. A stored value out of range is
+*last known* and keeps what the admin typed; **Use config** waits for a successful read, since a
+last-known override may have been replaced already. A `PUT` or `DELETE` answers with what that write
+did, not with a read after it; the page takes that answer as an acknowledgement and keeps the form
+busy until the read that follows says which limit is in effect. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.
