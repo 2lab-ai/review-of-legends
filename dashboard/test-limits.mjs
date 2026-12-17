@@ -3,15 +3,16 @@
  *  app.js uses (limits-handlers.js), with only HTTP faked. */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
+import { createCoalescer } from './api.js';
 import { createDomShim, findById } from './dom-shim.js';
+import { ApiError, describeApiError } from './errors.js';
 import { createLimitHandlers, emptyLimitsModel } from './limits-handlers.js';
 import {
-  describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetLimitNotice, savedLimitNotice,
+  describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
 } from './limits.js';
+import { isSettingEvent } from './runs.js';
 import { renderLimitSettings, syncLimitForm } from './view-settings.js';
 
 const CONFIG = {
@@ -22,11 +23,11 @@ const DASHBOARD = {
   ...CONFIG, max_diff_chars: 400000, source: 'dashboard',
   updated_at: '2026-12-15T00:00:00+00:00', updated_by: 'admin@company.example',
 };
-/** A save or reset whose read-back failed (dashboard_web.py LIMITS_READ_BACK_FAILED). */
-const UNREAD = {
-  ...CONFIG, max_diff_chars: null, max_diff_chars_text: null, source: 'unknown',
-  error: 'The change was saved, but the store could not be read back; reload to see the current limit.',
-};
+/** A save or reset whose read-back failed: the write landed (dashboard_web.py _limits_after_write). */
+const WRITTEN_UNREAD = () => new ApiError(503, {
+  body: { error: 'The change was saved, but the store could not be read back; reload to see the current limit.', written: true },
+});
+const STORE_DOWN = () => new ApiError(503, { body: { error: 'The dashboard store could not be read; try again.' } });
 const NOW = Date.parse('2026-12-15T01:00:00Z');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -59,22 +60,27 @@ describe('review limits projection', () => {
   });
 
   it('marks an answer without a value in effect as not known', () => {
-    assert.equal(projectLimits(UNREAD).known, false);
+    assert.equal(projectLimits({ ...CONFIG, max_diff_chars: null }).known, false);
+    assert.equal(projectLimits({ ...CONFIG, source: 'unknown' }).known, false);
+    assert.equal(projectLimits({}).known, false);
   });
 
-  it('shows a config value past 2**53 with its exact digits, never the default', () => {
-    const big = '9223372036854775807';
-    const payload = JSON.parse(`{"max_diff_chars": ${big}, "max_diff_chars_text": "${big}", "source": "config",`
-      + ` "config_max_diff_chars": ${big}, "config_max_diff_chars_text": "${big}", "min": 10000, "max": 2000000}`);
-    const limits = projectLimits(payload);
-    assert.equal(limits.known, true);
-    assert.equal(formatChars(limits.maxDiffCharsText), '9,223,372,036,854,775,807 characters');
-    const shown = render(payload, { readOnly: true }).textContent;
-    assert.match(shown, /9,223,372,036,854,775,807 characters/);
-    assert.doesNotMatch(shown, /180,000/);
-    // Without the text field, the number is still shown (rounded), not replaced by 180,000.
-    const bare = projectLimits(JSON.parse(`{"max_diff_chars": ${big}, "source": "config", "config_max_diff_chars": ${big}}`));
-    assert.equal(bare.maxDiffChars, 9223372036854775807);
+  it('shows a config value past 2**53, and past the largest JSON number, with its exact digits', () => {
+    for (const big of ['9223372036854775807', `1${'0'.repeat(309)}`]) {
+      const payload = JSON.parse(`{"max_diff_chars": ${big}, "max_diff_chars_text": "${big}", "source": "config",`
+        + ` "config_max_diff_chars": ${big}, "config_max_diff_chars_text": "${big}", "min": 10000, "max": 2000000}`);
+      const limits = projectLimits(payload);
+      assert.equal(limits.known, true, big.length);
+      assert.equal(limits.maxDiffCharsText, big);
+      const shown = render(payload).textContent;
+      assert.ok(shown.includes(formatChars(big)), big.length);
+      assert.doesNotMatch(shown, /180,000/);
+    }
+    assert.equal(formatChars('9223372036854775807'), '9,223,372,036,854,775,807 characters');
+    // Without the text field, the number is still shown (to its double's digits), not 180,000.
+    const bare = projectLimits(JSON.parse('{"max_diff_chars": 9223372036854775807, "source": "config"}'));
+    assert.equal(bare.known, true);
+    assert.equal(bare.maxDiffCharsText, '9223372036854775808');
   });
 
   it('names where the value comes from', () => {
@@ -112,30 +118,44 @@ describe('review limits draft', () => {
     assert.equal(parseLimitDraft('500000', saved).unchanged, false);
     // A config value is never "saved" on the dashboard: saving it pins it there.
     assert.equal(parseLimitDraft('180000', limits).unchanged, false);
+    // Nor is a last-known value: a change since may have replaced it.
+    assert.equal(parseLimitDraft('400000', { ...saved, lastKnown: true }).unchanged, false);
   });
 });
 
-describe('review limits notices', () => {
+describe('review limits outcomes', () => {
   it('says saved only when the server reports that value from the dashboard', () => {
-    assert.match(savedLimitNotice(projectLimits(DASHBOARD), 400000), /^Limit saved/);
-    const fallback = savedLimitNotice(projectLimits({ ...CONFIG, error: 'The dashboard store could not be read.' }), 400000);
-    assert.match(fallback, /^The server did not confirm the new limit: 180,000 characters is in effect/);
-    assert.match(fallback, /store could not be read/);
-    assert.match(resetLimitNotice(projectLimits(CONFIG)), /^Dashboard limit removed/);
-    assert.match(resetLimitNotice(projectLimits(DASHBOARD)), /still reports the dashboard limit/);
+    assert.deepEqual(saveOutcome(projectLimits(DASHBOARD), 400000),
+      { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' });
+    const fallback = saveOutcome(projectLimits({ ...CONFIG, error: 'The dashboard store could not be read.' }), 400000);
+    assert.equal(fallback.confirmed, false);
+    assert.match(fallback.notice, /^The server did not confirm the new limit: 180,000 characters is in effect/);
+    assert.match(fallback.notice, /store could not be read/);
+    assert.deepEqual(resetOutcome(projectLimits(CONFIG)),
+      { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' });
+    assert.equal(resetOutcome(projectLimits(DASHBOARD)).confirmed, false);
+    assert.match(resetOutcome(projectLimits(DASHBOARD)).notice, /still reports the dashboard limit/);
   });
 
   it('needs both the dashboard source and the requested number to say saved', () => {
     // The config reporting the requested number, and another admin's value on the dashboard.
-    assert.doesNotMatch(savedLimitNotice(projectLimits({ ...CONFIG, max_diff_chars: 400000 }), 400000), /^Limit saved/);
-    assert.doesNotMatch(savedLimitNotice(projectLimits({ ...DASHBOARD, max_diff_chars: 500000 }), 400000), /^Limit saved/);
+    assert.equal(saveOutcome(projectLimits({ ...CONFIG, max_diff_chars: 400000 }), 400000).confirmed, false);
+    assert.equal(saveOutcome(projectLimits({ ...DASHBOARD, max_diff_chars: 500000 }), 400000).confirmed, false);
   });
 
   it('never names a value in effect when the server could not read it back', () => {
-    const limits = projectLimits(UNREAD);
-    for (const notice of [savedLimitNotice(limits, 400000), resetLimitNotice(limits)]) {
-      assert.doesNotMatch(notice, /in effect|back on its config/);
-      assert.match(notice, /Reload to check/);
+    for (const outcome of [saveOutcome(null, 400000), resetOutcome(null)]) {
+      assert.equal(outcome.confirmed, false);
+      assert.doesNotMatch(outcome.notice, /in effect|back on its config/);
+      assert.match(outcome.notice, /was (saved|removed), but the server could not read the limits back/);
+    }
+  });
+
+  it('does not call a reply it cannot read a save', () => {
+    for (const outcome of [saveOutcome(projectLimits({}), 400000), resetOutcome(projectLimits({}))]) {
+      assert.equal(outcome.confirmed, false);
+      assert.doesNotMatch(outcome.notice, /saved|removed|in effect/);
+      assert.match(outcome.notice, /not confirmed/);
     }
   });
 });
@@ -197,7 +217,8 @@ describe('review limits section', () => {
 });
 
 /** The real handlers on a model, an api whose every call waits for the test to answer it,
- *  and a render that rebuilds the section (as app.js does) unless `typing` holds it. */
+ *  the session error handling of app.js (errors.js), and a render that rebuilds the
+ *  section as app.js does. */
 function harness(initial = null) {
   const calls = [];
   const api = {};
@@ -212,7 +233,7 @@ function harness(initial = null) {
   let tree = null;
   const handlers = createLimitHandlers({
     getModel: () => model, api, render,
-    handleError: (error, assign) => assign({ title: error.message, retryable: true }),
+    handleError: (error, assign) => assign(describeApiError(error)),
   });
   function render() {
     tree = renderLimitSettings({
@@ -225,11 +246,24 @@ function harness(initial = null) {
   return { calls, named, model, handlers, tree: () => tree };
 }
 
+const typeAndSubmit = (section, value) => {
+  const input = findById(section, 'limits-input');
+  input.value = value;
+  input.dispatchEvent(new Event('input'));
+  const form = section.childNodes.find((node) => node.tagName === 'FORM');
+  form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault() {} }));
+};
+
 describe('review limits handlers', () => {
   it('a setting event during the first load reads once more, and the newer value wins', async () => {
     const { named, model, handlers } = harness();
+    // The refresh app.js coalesces for a setting event (setTimeout replaced by a direct call).
+    const refresh = createCoalescer(() => handlers.refreshLimitSettings(),
+      { setTimeoutImpl: (fn) => { fn(); return 1; }, clearTimeoutImpl: () => {} });
     handlers.loadLimitSettings();
-    handlers.loadLimitSettings(); // the coalescer, on a setting event while the first GET runs
+    const event = { kind: 'setting_updated', payload: { key: 'review_limits' } };
+    assert.ok(isSettingEvent(event));
+    refresh.schedule();
     assert.equal(named('reviewLimits').length, 1, 'one read in flight at a time');
     named('reviewLimits')[0].resolve(DASHBOARD);
     await settle();
@@ -237,6 +271,31 @@ describe('review limits handlers', () => {
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
     assert.equal(model.limits.maxDiffChars, 500000);
+  });
+
+  it('a setting event before the section was ever read reads nothing', () => {
+    const { named, handlers } = harness();
+    assert.equal(handlers.refreshLimitSettings(), null);
+    assert.equal(named('reviewLimits').length, 0);
+  });
+
+  it('a 503 on the first load shows a retryable error and no value or form, and Reload reads again', async () => {
+    const { named, handlers, tree } = harness();
+    handlers.loadLimitSettings();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    let section = tree();
+    assert.match(section.textContent, /store could not be read/);
+    assert.doesNotMatch(section.textContent, /\d characters/, 'no value, not even a fallback');
+    assert.equal(findById(section, 'limits-input'), null);
+    const reload = [...section.childNodes].flatMap((node) => node.childNodes || [])
+      .find((node) => node.tagName === 'BUTTON' && node.textContent === 'Reload');
+    reload.dispatchEvent(new Event('click'));
+    named('reviewLimits')[1].resolve(CONFIG);
+    await settle();
+    section = tree();
+    assert.match(section.textContent, /180,000 characters/);
+    assert.ok(findById(section, 'limits-input'));
   });
 
   it('drops a read that started before a save answered, and reads exactly once more', async () => {
@@ -271,9 +330,11 @@ describe('review limits handlers', () => {
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
     await settle();
     assert.equal(model.limits.maxDiffChars, 600000);
+    assert.match(model.notice, /did not confirm the new limit: 600,000 characters is in effect/,
+      'the notice follows the value shown');
   });
 
-  it('typing then submitting saves the typed value (no render in between)', async () => {
+  it('typing then submitting saves the typed value (no render in between)', () => {
     const { named, handlers, tree } = harness(DASHBOARD);
     const section = tree();
     const input = findById(section, 'limits-input');
@@ -291,57 +352,111 @@ describe('review limits handlers', () => {
     assert.equal(named('putReviewLimits').length, 1);
   });
 
-  it('an unconfirmed save keeps the typed draft and never offers the fallback value', async () => {
-    const { named, model, handlers, tree } = harness({ ...DASHBOARD, max_diff_chars: 300000 });
-    handlers.editLimitDraft('400000');
-    handlers.saveLimits();
-    named('putReviewLimits')[0].resolve(UNREAD);
+  it('a save whose read-back failed keeps the draft, shows the old value as last known, and still saves it', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(WRITTEN_UNREAD());
     await settle();
-    assert.equal(model.draft, '400000');
-    assert.equal(model.limits.maxDiffChars, 300000, 'what was on screen stays, not the 180,000 fallback');
-    assert.doesNotMatch(model.notice, /in effect/);
-    assert.equal(findById(tree(), 'limits-input').value, '400000');
-    // The save answer is followed by a read; Save sends what was typed, not 180,000.
-    named('reviewLimits')[0].reject(new Error('store locked'));
+    assert.equal(model.draft, '500000');
+    assert.equal(model.limits.maxDiffChars, 400000, 'what was on screen stays, not the 180,000 fallback');
+    assert.equal(model.error, null, 'the write landed: not an error');
+    assert.match(model.notice, /^The new limit was saved, but the server could not read the limits back/);
+    assert.match(tree().textContent, /400,000 characters \(last known\)/);
+    // The follow-up read fails too: typing the old value back to undo is not "Saved".
+    named('reviewLimits')[0].reject(STORE_DOWN());
     await settle();
-    handlers.saveLimits();
+    typeAndSubmit(tree(), '400000');
     assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 400000 }]);
   });
 
-  it('a save the server answers with another value keeps the draft for another try', async () => {
-    const { named, model, handlers } = harness(CONFIG);
-    handlers.editLimitDraft('400000');
-    handlers.saveLimits();
-    named('putReviewLimits')[0].resolve(CONFIG);
+  it('a follow-up read after an unread save settles the notice and the field', async () => {
+    const { named, model, tree } = harness(CONFIG);
+    typeAndSubmit(tree(), '400000');
+    named('putReviewLimits')[0].reject(WRITTEN_UNREAD());
     await settle();
-    assert.equal(model.limits.maxDiffChars, 180000);
-    assert.equal(model.draft, '400000');
+    named('reviewLimits')[0].resolve(DASHBOARD);
+    await settle();
+    assert.match(model.notice, /^Limit saved/);
+    assert.equal(model.draft, null, 'confirmed: the field follows the server');
+    assert.doesNotMatch(tree().textContent, /last known/);
+  });
+
+  it('a save the server answers with another dashboard value keeps the draft for another try', async () => {
+    const { named, model, tree } = harness(CONFIG);
+    typeAndSubmit(tree(), '400000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // another admin's write won
+    await settle();
+    assert.equal(model.limits.maxDiffChars, 500000);
+    assert.equal(findById(tree(), 'limits-input').value, '400000');
     assert.match(model.notice, /^The server did not confirm the new limit/);
   });
 
+  it('a save answered with a reply it cannot read is not called saved', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({});
+    await settle();
+    assert.match(model.notice, /not confirmed/);
+    assert.equal(model.draft, '500000');
+    assert.equal(model.limits.lastKnown, true);
+  });
+
   it('a confirmed save hands the field back to the server value', async () => {
-    const { named, model, handlers } = harness(CONFIG);
-    handlers.editLimitDraft('400000');
-    handlers.saveLimits();
+    const { named, model, tree } = harness(CONFIG);
+    typeAndSubmit(tree(), '400000');
     named('putReviewLimits')[0].resolve(DASHBOARD);
     await settle();
     assert.equal(model.draft, null);
     assert.equal(limitDraft(model), '400000');
   });
 
+  it('a reset whose read-back failed keeps the typed field and the old value, marked last known', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.editLimitDraft('450000');
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].reject(WRITTEN_UNREAD());
+    await settle();
+    assert.equal(model.draft, '450000');
+    assert.equal(model.limits.maxDiffChars, 400000);
+    assert.equal(model.limits.lastKnown, true);
+    assert.match(model.notice, /^The dashboard limit was removed, but the server could not read the limits back/);
+    // Both reads fail: the old override can still be saved again.
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    typeAndSubmit(tree(), '400000');
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
+  });
+
+  it('a confirmed reset makes the field follow the config value', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.editLimitDraft('450000');
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve({ ...CONFIG, max_diff_chars: 250000, config_max_diff_chars: 250000 });
+    await settle();
+    assert.equal(model.draft, null);
+    assert.equal(findById(tree(), 'limits-input').value, '250000');
+    assert.match(model.notice, /back on its config value/);
+  });
+
+  it('a reset notice follows a newer value another tab set before the follow-up read', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve(CONFIG);
+    await settle();
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 700000 });
+    await settle();
+    assert.equal(model.limits.maxDiffChars, 700000);
+    assert.doesNotMatch(model.notice, /back on its config value/);
+    assert.match(model.notice, /still reports the dashboard limit \(700,000 characters\)/);
+  });
+
   it('a read that does not say which value is in effect keeps the screen and asks for a reload', async () => {
     const { named, model, handlers } = harness(DASHBOARD);
     handlers.loadLimitSettings();
-    named('reviewLimits')[0].resolve(UNREAD);
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: null });
     await settle();
     assert.equal(model.limits.maxDiffChars, 400000);
     assert.equal(model.error.retryable, true);
     assert.match(model.error.recovery, /Reload/);
-  });
-
-  it('app.js re-reads on a setting event during the first load too, through these handlers', () => {
-    const app = readFileSync(fileURLToPath(new URL('./app.js', import.meta.url)), 'utf8');
-    assert.ok(app.includes('limits: createCoalescer(() => (state.limits.loaded || state.limits.loading ? loadLimitSettings() : null))'));
-    assert.ok(app.includes('const { loadLimitSettings, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({'));
   });
 });

@@ -403,8 +403,7 @@ const refreshers = {
   // Re-read the policy in effect (draft kept) once it is held at all.
   settings: createCoalescer(() => (state.settings.loaded ? loadSettings({ keepDraft: true }) : null)),
   agents: createCoalescer(() => (state.agents.loaded ? loadAgentSettings({ keepDrafts: true }) : null)),
-  // Also while the first load runs: the change it announces may postdate that read.
-  limits: createCoalescer(() => (state.limits.loaded || state.limits.loading ? loadLimitSettings() : null)),
+  limits: createCoalescer(() => refreshLimitSettings()),
   repositories: createCoalescer(() => (state.repositories.loaded ? loadRepositorySettings() : null)),
   // Also while the first load runs: the change it announces may postdate that read.
   admins: createCoalescer(() => (state.admins.loaded || state.admins.loading ? loadAdminSettings() : null)),
@@ -453,7 +452,7 @@ const {
   getModel: () => state.agents, api, render, handleError, editingPrompt, releasePromptFocus,
 });
 
-const { loadLimitSettings, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
+const { loadLimitSettings, refreshLimitSettings, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
   getModel: () => state.limits, api, render, handleError,
 });
 

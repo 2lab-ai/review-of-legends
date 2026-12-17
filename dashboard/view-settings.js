@@ -388,7 +388,8 @@ export function renderLimitSettings({
   if (limits) {
     if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));
     body.push(el('div', { class: 'fields' }, [
-      field('Diff the agents read, at most', formatChars(limits.maxDiffCharsText), { mono: true }),
+      // Last known: a change since could not be read back (limits-handlers.js).
+      field('Diff the agents read, at most', `${formatChars(limits.maxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`, { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
         ? field('Config default', formatChars(limits.configMaxDiffCharsText), { mono: true })

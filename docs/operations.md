@@ -1614,9 +1614,9 @@ admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use 
 to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
 `DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
-the `GET` (503) instead of showing the config's value; when only the read-back after a `PUT` or
-`DELETE` fails, the answer says the change was saved and gives no value (`source` `unknown`), and the
-page asks for a reload. A stored value out of range is
+the request (503) instead of showing the config's value. When only the read-back after a `PUT` or
+`DELETE` fails, the 503 answer also carries `"written": true`: the page keeps the change typed, marks
+the value it showed as *last known*, and reads again. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.

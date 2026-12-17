@@ -3528,11 +3528,11 @@ class ReviewLimitsSettingsTest(AppTestCase):
             client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)),
         ):
             with self.subTest(method=response.request.method):
-                self.assertEqual(response.status_code, 200, response.text)
-                payload = response.json()
-                self.assertEqual((payload["max_diff_chars"], payload["source"]), (None, "unknown"))
-                self.assertEqual(payload["error"], dashboard_web.LIMITS_READ_BACK_FAILED)
-                self.assertNotIn("nothing was changed", payload["error"])
+                # Still a failure for a client that cannot tell (no value to mistake for the one in
+                # effect), marked as written so the page keeps the change.
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertEqual(response.json(), {"error": dashboard_web.LIMITS_READ_BACK_FAILED, "written": True})
+                self.assertNotIn("nothing was changed", response.json()["error"])
         self.assertEqual(self.store.calls_named("set_setting")[-1][1][:2], ("review_limits", {"max_diff_chars": 400000}))
 
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:

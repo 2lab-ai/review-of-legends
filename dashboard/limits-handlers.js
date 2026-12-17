@@ -2,31 +2,44 @@
  *  (test-limits.mjs). The app supplies its current model, render scheduling and
  *  session error handling; only HTTP is faked in the tests. */
 import { createAdminListSync } from './admins.js';
-import { confirmsReset, confirmsSave, limitDraft, parseLimitDraft, projectLimits, resetLimitNotice, savedLimitNotice } from './limits.js';
+import { limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome } from './limits.js';
 import { syncLimitForm } from './view-settings.js';
 
 /** A fresh model: `limits` is the server's answer (limits.js projectLimits),
  *  `draft` what the admin typed (null: the field follows the value in effect),
- *  `saving` is 'save' or 'reset' while a change is in flight. `sync` orders reads
- *  against save/reset answers the way the admin list does (admins.js). */
+ *  `saving` is 'save' or 'reset' while a change is in flight, and `change` judges
+ *  the last save or reset (limits.js saveOutcome/resetOutcome) against every read
+ *  after it, until the admin types again. `sync` orders reads against save/reset
+ *  answers the way the admin list does (admins.js). */
 export function emptyLimitsModel() {
   return {
-    limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false,
+    limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
     sync: createAdminListSync(),
   };
 }
 
-/** The error a read shows when its answer does not say which value is in effect. */
-function unconfirmedRead(limits) {
-  return {
-    title: 'The review limit in effect could not be read',
-    detail: limits.error,
-    recovery: 'Reload to read it again.',
-    retryable: true,
-  };
+/** A 503 that says the write landed and only its read-back failed (dashboard_web.py). */
+function writtenButUnread(error) {
+  return !!error && error.status === 503 && !!error.body && error.body.written === true;
 }
 
 export function createLimitHandlers({ getModel, api, render, handleError }) {
+  /** Show `limits` as in effect; a save or reset still on screen is judged again
+   *  against it, so its notice and the field never contradict the value shown. */
+  function showInEffect(model, limits) {
+    model.limits = limits;
+    model.loaded = true;
+    if (!model.change) return;
+    const outcome = model.change(limits);
+    if (outcome.confirmed) model.draft = null;
+    if (model.notice) model.notice = outcome.notice;
+  }
+
+  /** The value on screen predates a change the server could not confirm. */
+  function markLastKnown(model) {
+    if (model.limits) model.limits = { ...model.limits, lastKnown: true };
+  }
+
   async function loadLimitSettings() {
     const model = getModel();
     // A read already in flight is marked stale instead, and reads once more
@@ -42,11 +55,15 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       if (getModel() === model && model.sync.canApplyRead()) {
         const limits = projectLimits(payload);
         if (limits.known) {
-          model.limits = limits;
-          model.loaded = true;
+          showInEffect(model, limits);
         } else {
           // Keep what is on screen (and the draft); say what went wrong, with Reload.
-          model.error = unconfirmedRead(limits);
+          model.error = {
+            title: 'The review limit in effect could not be read',
+            detail: limits.error,
+            recovery: 'Reload to read it again.',
+            retryable: true,
+          };
         }
       }
     } catch (error) {
@@ -61,39 +78,53 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     if (again && getModel() === model) loadLimitSettings();
   }
 
+  /** The coalesced refresh a setting event or a stream resync asks for: once the
+   *  section was read at all, and also while the first read runs (the change the
+   *  event announces may postdate that read). */
+  function refreshLimitSettings() {
+    const model = getModel();
+    return model.loaded || model.loading ? loadLimitSettings() : null;
+  }
+
   function editLimitDraft(value) {
     const model = getModel();
     model.draft = value;
     model.notice = null;
+    model.change = null;
     if (!model.limits) return;
     syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null });
   }
 
-  /** `confirmed(limits)`: the answer shows the change in effect; only then does
-   *  the field follow the server again (an unconfirmed change keeps the draft). */
-  async function changeLimits(saving, request, confirmed, noticeFor) {
+  /** `outcome(limits)` is saveOutcome/resetOutcome bound to this change. */
+  async function changeLimits(saving, request, outcome) {
     const model = getModel();
     if (model.saving) return;
     model.saving = saving;
     model.error = null;
     model.notice = null;
+    model.change = outcome;
     render();
     let readNow = false;
     try {
       const limits = projectLimits(await request());
-      if (limits.known) {
-        model.limits = limits;
-        model.loaded = true;
-        if (confirmed(limits)) model.draft = null;
-      }
-      model.notice = noticeFor(limits);
-      // This answer may be older than a value another admin tab wrote since (or,
-      // unconfirmed, say nothing): read once more, after the read in flight if any.
+      if (limits.known) showInEffect(model, limits);
+      else markLastKnown(model);
+      model.notice = outcome(limits).notice;
+      // This answer may be older than a value another admin tab wrote since:
+      // read once more, after the read in flight if there is one.
       readNow = model.sync.applyMutation();
     } catch (error) {
-      handleError(error, (described) => {
-        model.error = described;
-      });
+      if (writtenButUnread(error)) {
+        // The change landed; which value is in effect is unknown until a read succeeds.
+        markLastKnown(model);
+        model.notice = outcome(null).notice;
+        readNow = model.sync.applyMutation();
+      } else {
+        model.change = null;
+        handleError(error, (described) => {
+          model.error = described;
+        });
+      }
     } finally {
       model.saving = null;
       render();
@@ -109,12 +140,12 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     const parsed = parseLimitDraft(limitDraft(model), model.limits);
     if (!parsed.ok || parsed.unchanged) return;
     changeLimits('save', () => api.putReviewLimits({ max_diff_chars: parsed.value }),
-      (limits) => confirmsSave(limits, parsed.value), (limits) => savedLimitNotice(limits, parsed.value));
+      (limits) => saveOutcome(limits, parsed.value));
   }
 
   function resetLimits() {
-    changeLimits('reset', () => api.deleteReviewLimits(), confirmsReset, resetLimitNotice);
+    changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
   }
 
-  return { loadLimitSettings, editLimitDraft, saveLimits, resetLimits };
+  return { loadLimitSettings, refreshLimitSettings, editLimitDraft, saveLimits, resetLimits };
 }
