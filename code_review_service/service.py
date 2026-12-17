@@ -7294,12 +7294,9 @@ def review_pr(
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
             # The merge base is asked for only when a generator's notice alone would leave an
             # existing file out, and at most once.
-            trusted: list[bool] = []
-
+            @functools.cache
             def trust_header() -> bool:
-                if not trusted:
-                    trusted.append(patches_start_at_base(client, base_sha, str(head_sha), number))
-                return trusted[0]
+                return patches_start_at_base(client, base_sha, str(head_sha), number)
 
             scope = review_scope.select_files(files, scope_settings, trust_header=trust_header)
             allowed_lines = commentable_added_lines(list(scope.reviewed))

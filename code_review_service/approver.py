@@ -594,14 +594,6 @@ def _dismiss_head(
     return [int(review["id"]) for review in mine], ""  # list_reviews keeps int ids only
 
 
-def _dismissal_note(note: str, login: str, dismissed: List[int], failure: str) -> str:
-    """``note`` with what dismissing the approver's approvals of the head did."""
-    if failure:
-        return (f"{note} An earlier approval by {login} may still stand ({failure}): check the pull request's "
-                "reviews and dismiss it by hand.")
-    return f"{note} Dismissed {len(dismissed)} earlier approval(s) by {login} of this head." if dismissed else note
-
-
 #: Waits before settlement starts again when the review scope at a moved base
 #: could not be checked (the head's approval is already taken back by then): a
 #: 5xx usually passes within seconds, and a scope found the same approves again.
@@ -803,19 +795,23 @@ def _settle(
         dismissal failed."""
         ids, failure = _dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note,
                                      skip=dismissed or [])
-        if try_again and not failure:
+        if failure:
+            return (f"{note} An earlier approval by {login} may still stand ({failure}): check the pull request's "
+                    "reviews and dismiss it by hand.")
+        if try_again:
             raise _ScopeUnknown(note, ids)
-        return _dismissal_note(note, login, ids, failure)
+        return f"{note} Dismissed {len(ids)} earlier approval(s) by {login} of this head." if ids else note
 
     def scope_unknown(why: str, rate_limited: bool = False) -> str:
         """Unknown is not the same scope: take this head's approval back now (nothing would check
         it again), then try again (settle owns how often) unless GitHub rate-limits."""
         return take_back(f"Not approved: {why}; retrigger the review to approve it.", try_again=not rate_limited)
 
-    if switched_off:
-        # A retry after the switch was turned off: nothing is approved, but an approval of this
-        # head GitHub lists only now still had its scope go unchecked.
-        return take_back("Not approved: auto-approve was turned off while the review scope could not be checked.")
+    if dismissed is not None and (switched_off or settings["source"] == "unreadable"):
+        # A retry whose switch is off, or cannot be read: nothing is approved, but an approval of
+        # this head GitHub lists only now still had its scope go unchecked.
+        why = "auto-approve was turned off" if switched_off else "the dashboard's auto-approve choices could not be read"
+        return take_back(f"Not approved: {why} while the review scope could not be checked.")
 
     current = current_pr()
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
