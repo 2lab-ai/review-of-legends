@@ -285,10 +285,13 @@ def has_generated_header(
     version bump) stays generated, and one whose notice the change removes is
     reviewed.
 
-    One pass reads both sides. The pattern runs only on lines in the header,
-    and the scan stops once both sides are past it: hunks come in ascending
-    order, so no later line can be in it.
+    One pass reads the sides the answer needs. The pattern runs only on lines
+    in the header, and the scan stops as soon as the answer is known: every
+    side it needs has the notice or is past the header (hunks come in
+    ascending order, so no later line can be in it), or one has neither.
     """
+    need_before = removed or (base_only and not new_file)
+    need_after = not removed
     old_line = new_line = 0
     in_hunk = before = after = False
     # split, not splitlines: a U+2028 inside a diff line must not shift the count.
@@ -310,9 +313,11 @@ def has_generated_header(
                 new_line += 1
         else:
             continue
-        if old_line > first_lines and new_line > first_lines:
+        sides = ([(before, old_line > first_lines)] if need_before else []) + (
+            [(after, new_line > first_lines)] if need_after else [])
+        if all(found or past for found, past in sides) or any(past and not found for found, past in sides):
             break
-    return before if removed else after and (before or new_file or not base_only)
+    return (before or not need_before) and (after or not need_after)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -366,16 +371,19 @@ def file_reason(file_info: dict[str, Any], settings: ScopeSettings, trust_header
     return None
 
 
-def generated_by_header_only(file_info: dict[str, Any], settings: ScopeSettings) -> bool:
-    """Whether only a generator's notice in its patch leaves this existing file out.
+def generated_by_header_only(scope: Scope, files: Iterable[dict[str, Any]], settings: ScopeSettings) -> list:
+    """The existing files ``scope`` (select_files) left out by a generator's notice alone.
 
     GitHub's patch is three-dot: its old side is the merge base, not the base
     branch now. Such a file is left out only when the two are the same commit
-    (service.review_pr); a notice the base branch removed since must not hide
-    a hand-written file.
+    (service.patches_start_at_base); a notice the base branch removed since
+    must not hide a hand-written file. Only the files the scope already left
+    out as generated are read again.
     """
-    return (file_info.get("status") != "added" and file_reason(file_info, settings) == GENERATED
-            and file_reason(file_info, settings, trust_header=False) is None)
+    generated = {path for path, reason in scope.excluded if reason == GENERATED}
+    return [file_info for file_info in files
+            if str(file_info.get("filename") or "<unknown>") in generated and file_info.get("status") != "added"
+            and file_reason(file_info, settings, trust_header=False) is None]
 
 
 def select_files(files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: bool = True) -> Scope:
@@ -510,8 +518,11 @@ def json_text_deeper_than(text: str, limit: int) -> bool:
     rejects anything after it). This is not a syntax check: only brackets
     outside strings count, so malformed text that goes past the limit is
     reported as too deep before ``json.loads`` sees it. Text within the limit,
-    valid or not, is left to ``json.loads``.
+    valid or not, is left to ``json.loads``, and so is text whose root is not a
+    list or an object (``null [[[...``): nothing after a scalar is part of it.
     """
+    if not text.lstrip(" \t\r\n").startswith(("[", "{")):
+        return False
     depth = 0
     in_string = False
     escaped_at = -1  # the index a backslash in a string escapes

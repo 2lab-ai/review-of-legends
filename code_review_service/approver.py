@@ -28,6 +28,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -586,6 +587,12 @@ def _take_back_head(
     return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head."
 
 
+#: Waits between reads of the review scope at a moved base: a 5xx or a rate limit
+#: usually passes within seconds. Still unread after the last one, the scope is
+#: unknown, and unknown is not the scope the review used.
+SCOPE_RETRY_DELAYS = (2.0, 5.0)
+
+
 def _head(pr: Dict[str, Any]) -> str:
     return str(((pr.get("head") or {}).get("sha")) or "")
 
@@ -739,22 +746,27 @@ def _settle(
                                "Not approved: the pull request's base moved since this review read a file "
                                "from the diff of the old base.")
     if scope_base and scope_holds is not None and current_base != scope_base:
-        # Unknown is not the same scope: no approval. Only a scope read and found
-        # different takes back an earlier approval of this head; a base or file that
-        # cannot be read now (a 5xx, a rate limit) leaves it to the next review.
-        if not current_base:
-            log(f"{prefix}: WARNING the pull request's base commit could not be read; not approved")
-            return ("Not approved: the pull request's base commit could not be read, so the repository's "
-                    "review scope there is not known to be the one this review used.")
-        try:
-            holds = scope_holds(current_base)
-        except Exception as exc:  # noqa: BLE001 - unknown: withhold, but do not take back
-            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc}")
-            return "Not approved: the repository's review scope at the pull request's new base could not be read."
+        # Unknown is not the same scope. An approval of this head stands only where the
+        # scope is read and found the same: a base GitHub does not name, or a scope read
+        # that still fails after the retries, takes it back like a changed scope (nothing
+        # would check it again for this head; a retrigger approves again).
+        holds, unknown = False, "the pull request's base commit could not be read"
+        if current_base:
+            for delay in (*SCOPE_RETRY_DELAYS, None):
+                try:
+                    holds, unknown = scope_holds(current_base), ""
+                    break
+                except Exception as exc:  # noqa: BLE001 - unknown, retried, then taken as changed
+                    log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc}")
+                    unknown = (f"the repository's review scope at the new base {current_base[:12]} could not be "
+                               f"read ({str(exc)[:200]})")
+                    if delay is not None:
+                        time.sleep(delay)
         if not holds:
-            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                                   "Not approved: the pull request's base moved since this review, and the "
-                                   "repository's review scope there is not the one this review used.")
+            note = (f"Not approved: {unknown}; retrigger the review to approve it." if unknown else
+                    "Not approved: the pull request's base moved since this review, and the repository's review "
+                    "scope there is not the one this review used.")
+            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).

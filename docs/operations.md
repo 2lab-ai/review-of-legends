@@ -365,8 +365,10 @@ a JSON object at `.github/rol.config`:
   started from; the change applies to pull requests opened after it merges. Neither key can bring
   back a secret path or a file the config leaves out. When the base moved between the review and
   its auto-approval, the service reads the file at the new base and approves only if the scope in
-  effect there is the same (the config's overrides applied); a base or file it cannot read then
-  withholds the approval without taking back an earlier one.
+  effect there is the same (the config's overrides applied). A read that fails is retried twice
+  (after 2 and 5 seconds); a scope still unknown then, or a base GitHub does not name, counts as
+  changed: no approval, and the approver's earlier approval of that head is dismissed (retrigger the
+  review to approve again).
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 - The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is
@@ -379,9 +381,11 @@ diff is not changed — every line, comments included, still reaches the agents 
 `//go:build`, pragmas), doctests, magic comments, cgo preambles, template text, a Java Unicode escape
 or a C line splice that ends a comment. The prompt tells the agents to review as code what a
 compiler, linter or build tool acts on in a comment, and to still report a security problem written
-in a comment (a credential, a secret, personal data). Documentation prose (Javadoc, docstrings, XML
-doc comments) stays out even when a tool publishes it; only its tags with an effect (`@deprecated`,
-`@internal`) are code.
+in a comment (a credential, a secret, personal data). Comment or docstring text the program reads at
+run time is code too: a usage string a CLI parser reads (docopt), a docstring used as an LLM tool
+description or prompt, text a framework parses into routes, schemas or options. Documentation prose
+only people read (Javadoc, docstrings, XML doc comments) stays out even when a tool publishes it; only
+its tags with an effect (`@deprecated`, `@internal`) are code.
 
 **What the review says.** The header carries `Files read in full: <read>/<changed>`, and the section
 *Files this review did not read* lists each file with its reason (up to 50; the count covers all):

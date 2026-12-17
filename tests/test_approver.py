@@ -278,31 +278,55 @@ class SettleTest(unittest.TestCase):
         )
 
     def test_an_unknown_base_is_not_the_scope_the_review_used(self) -> None:
-        # GitHub's pull request lists no base sha: the scope check is not skipped, and the
-        # scope is not read at an empty ref.
+        # GitHub's pull request lists no base sha: the scope check is not skipped, the scope is
+        # not read at an empty ref, and an earlier approval of this head is taken back.
         self.key()
-        fake = FakeGh()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
         asked = []
         note = self.settle_scope(fake, dict(self.pr, base={"ref": "main"}), lambda base: asked.append(base) or True)
         self.assertEqual(asked, [])
         self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
-        self.assertIn("not known to be the one this review used", note)
+        self.assertIn("base commit could not be read", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
 
-    def test_a_scope_that_cannot_be_read_now_withholds_but_keeps_an_earlier_approval(self) -> None:
-        # A forced re-review of an approved head after the base moved, while the file read
-        # returns 503: no approval, and the earlier one is not dismissed for a passing failure.
+    def test_a_scope_read_that_fails_is_retried_before_anything_is_decided(self) -> None:
+        # One 503, then the file reads: the scope holds, and the head is approved.
+        self.key()
+        fake = FakeGh()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        answers = [svc.ServiceError("GitHub API GET failed: 503"), True]
+
+        def flaky(base):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, moved, flaky)
+        self.assertIn("Approved by approver-bot", note)
+        sleep.assert_called_once_with(approver.SCOPE_RETRY_DELAYS[0])
+
+    def test_a_scope_that_stays_unreadable_takes_back_an_earlier_approval(self) -> None:
+        # The base moved and every read of its scope fails: the scope is unknown, and an
+        # approval of this head would otherwise stand unchecked. It is taken back.
         self.key()
         fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        reads = []
 
         def unreadable(base):
+            reads.append(base)
             raise svc.ServiceError("GitHub API GET failed: 503")
 
-        note = self.settle_scope(fake, moved, unreadable)
-        self.assertEqual(fake.dismissed(), [])
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, moved, unreadable)
+        self.assertEqual(len(reads), len(approver.SCOPE_RETRY_DELAYS) + 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], list(approver.SCOPE_RETRY_DELAYS))
         self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
-        self.assertIn("could not be read", note)
-        # A scope read and found different does take it back.
+        self.assertIn("could not be read (GitHub API GET failed: 503); retrigger the review", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        # A scope read and found different takes it back too.
         fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
         self.assertIn("not the one this review used", self.settle_scope(fake, moved, lambda base: False))
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])

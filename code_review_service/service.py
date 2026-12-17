@@ -2234,8 +2234,9 @@ class GitHubClient:
     def merge_base(self, base_sha: str, head_sha: str) -> str:
         """The merge base of ``base_sha`` and ``head_sha``: the old side of a pull request's patches."""
         base, head = urllib.parse.quote(base_sha, safe=""), urllib.parse.quote(head_sha, safe="")
-        # One commit per page: only the merge base is read, not the commit list.
-        compared = self.request("GET", f"repos/{self.repo}/compare/{base}...{head}?per_page=1") or {}
+        # The second page of one commit each: GitHub sends the changed files (with
+        # their patches) on the first page only, and merge_base_commit on every page.
+        compared = self.request("GET", f"repos/{self.repo}/compare/{base}...{head}?per_page=1&page=2") or {}
         return str((compared.get("merge_base_commit") or {}).get("sha") or "")
 
     def repository_file(self, path: str, ref: str) -> str | None:
@@ -3629,18 +3630,18 @@ def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | No
 
 
 def patches_start_at_base(
-    client: Any, files: list[dict[str, Any]], settings: review_scope.ScopeSettings, base_sha: str, head_sha: str,
-    number: Any,
+    client: Any, scope: review_scope.Scope, files: list[dict[str, Any]], settings: review_scope.ScopeSettings,
+    base_sha: str, head_sha: str, number: Any,
 ) -> bool:
     """Whether a generator's notice in GitHub's patches can be trusted to leave an existing file out.
 
     The patches are three-dot: their old side is the merge base of the base and
     head, which is the base commit only when the branch is up to date with it.
-    Asked only when a file would be left out by its notice alone
+    Asked only when ``scope`` left a file out by its notice alone
     (review_scope.generated_by_header_only); an unknown merge base is not the
     base, so such files are then reviewed.
     """
-    if not any(review_scope.generated_by_header_only(file_info, settings) for file_info in files):
+    if not review_scope.generated_by_header_only(scope, files, settings):
         return True
     if not (base_sha and head_sha):
         return False
@@ -3795,10 +3796,12 @@ def render_prompt(
             "typos, or on comments that are missing or out of date. What a compiler, linter or build tool acts "
             "on in a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
             "//go:build, pragmas), doctests, magic comments, and a comment that changes what the code around it "
-            "is (a line splice, a Unicode escape, a commented-out or uncommented block). Documentation prose "
-            "(Javadoc, docstrings, XML doc comments) stays out even when a tool publishes it; only its tags with "
-            "an effect (@deprecated, @internal) are code. A security problem in a comment is still reported: a "
-            "credential, a secret or personal data written in one."
+            "is (a line splice, a Unicode escape, a commented-out or uncommented block). So is comment or "
+            "docstring text the program reads at run time: a usage string a CLI parser reads (docopt), a "
+            "docstring used as an LLM tool description or prompt, text a framework parses into routes, schemas or "
+            "options. Documentation prose only people read (Javadoc, docstrings, XML doc comments) stays out even "
+            "when a tool publishes it; only its tags with an effect (@deprecated, @internal) are code. A security "
+            "problem in a comment is still reported: a credential, a secret or personal data written in one."
         )
     title = pr.get("title", "")
     body = pr.get("body") or ""
@@ -7291,7 +7294,7 @@ def review_pr(
             repo_config, repo_config_note = read_repository_config(client, base_sha)
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
             scope = review_scope.select_files(files, scope_settings)
-            if not patches_start_at_base(client, files, scope_settings, base_sha, str(head_sha), number):
+            if not patches_start_at_base(client, scope, files, scope_settings, base_sha, str(head_sha), number):
                 scope = review_scope.select_files(files, scope_settings, trust_header=False)
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
