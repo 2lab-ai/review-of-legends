@@ -369,8 +369,10 @@ a JSON object at `.github/rol.config`:
   file read fails, or GitHub names no base), the approver's approval of that head is dismissed at
   once, so nothing unchecked stands whatever happens next. The approval is then settled again from
   the start after 2 and then 5 seconds, from a fresh read of the pull request, so every check runs on
-  what GitHub says then, and a scope found the same approves again. A rate limit ends the retries. A
-  scope still unknown after the last try leaves the head unapproved (retrigger the review).
+  what GitHub says then, and a scope found the same approves again. A retry dismisses nothing (an
+  approval of the head by then is another settlement's), a try that fails after sending an approval
+  is not repeated, and a rate limit ends the retries. A scope still unknown after the last try leaves
+  the head unapproved (retrigger the review). The notes name a failed call by its HTTP status only.
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 - The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is

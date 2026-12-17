@@ -569,22 +569,33 @@ def withdraw_stale(
         return ""
 
 
+def _dismiss_head(
+    gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
+    log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str,
+) -> Tuple[int, str]:
+    """Dismiss the approver's approvals of ``head_sha``: how many, and the first failure ("" for none)."""
+    mine = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
+            if review.get("commit_id") == head_sha]
+    if not mine:
+        return 0, ""
+    dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine,
+                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+    if failures:
+        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]}: {failures[0]}")
+        return dismissed, str(failures[0])
+    log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of {head_sha[:12]}: {note}")
+    return dismissed, ""
+
+
 def _take_back_head(
     gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
     log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str,
 ) -> str:
     """``note``, after dismissing the approver's approvals of ``head_sha``: they cover a diff that was not reviewed."""
-    mine = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
-            if review.get("commit_id") == head_sha]
-    if not mine:
-        return note
-    dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine,
-                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
-    if failures:
-        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]}: {failures[0]}")
-        return f"{note} An earlier approval by {login} could not be dismissed ({failures[0]}): dismiss it by hand."
-    log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of {head_sha[:12]}: {note}")
-    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head."
+    dismissed, failure = _dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
+    if failure:
+        return f"{note} An earlier approval by {login} could not be dismissed ({failure}): dismiss it by hand."
+    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head." if dismissed else note
 
 
 #: Waits before settlement starts again when the review scope at a moved base
@@ -593,15 +604,34 @@ def _take_back_head(
 SCOPE_RETRY_DELAYS = (2.0, 5.0)
 
 
+def _status(exc: Exception) -> Optional[int]:
+    """The HTTP status of a GitHub failure: ``status_code`` (the service's client) or ``status`` (gh)."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
 def is_rate_limited(exc: Exception) -> bool:
     """A GitHub rate limit (429, or a 403 that says so): its window is longer than a retry's wait."""
-    status = getattr(exc, "status_code", None)
+    status = _status(exc)
     return status == 429 or (status == 403 and "rate limit" in str(exc).lower())
 
 
+def _failure(exc: Exception) -> str:
+    """What a note may say about a failed GitHub call: its HTTP status, never the response text."""
+    status = _status(exc)
+    return f"HTTP {status}" if status is not None else exc.__class__.__name__
+
+
 class _ScopeUnknown(Exception):
-    """The review scope at the pull request's base could not be checked on this try, and the head's
-    approval was taken back: settle starts over."""
+    """The review scope at the pull request's base could not be checked on this try (the head's
+    approval already taken back on the first one): settle starts over."""
+
+    def __init__(self, note: str, dismissed: int) -> None:
+        super().__init__(note)
+        self.note = note
+        self.dismissed = dismissed
 
 
 def _head(pr: Dict[str, Any]) -> str:
@@ -655,34 +685,40 @@ def settle(
     ``scope_holds(new base)`` must say that scope still applies there.
     """
     prefix = f"{repo} pr #{number}"
+    wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
 
-    def attempt(last_try: bool) -> str:
+    def attempt(retry: bool) -> str:
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
-            runner, prefix, reviewed_base, scope_base, scope_holds, last_try=last_try,
+            runner, prefix, reviewed_base, scope_base, scope_holds, retry=retry, wrote=wrote,
         )
+
+    def dismissed_note(dismissed: int) -> str:
+        return (f" Dismissed {dismissed} earlier approval(s) of this head while its review scope could not be "
+                "checked.") if dismissed else ""
 
     try:
         try:
-            return attempt(last_try=False)
+            return attempt(retry=False)
         except _ScopeUnknown as unknown:
-            why = str(unknown)
+            note, dismissed = unknown.note, unknown.dismissed
         # Fail closed first: the head's approval is already taken back. Settlement then starts
         # over after a wait, from a fresh read of the pull request (every check runs again on
-        # what GitHub says then), and a scope found the same approves again. A try that fails
-        # in any other way is tried again too; nothing stands in the meantime.
-        for delay, last in zip(SCOPE_RETRY_DELAYS, (False,) * (len(SCOPE_RETRY_DELAYS) - 1) + (True,)):
+        # what GitHub says then), and a scope found the same approves again. A retry dismisses
+        # nothing: an approval of this head now is another settlement's, made after that one.
+        for delay in SCOPE_RETRY_DELAYS:
             time.sleep(delay)
             try:
-                return attempt(last_try=last)
+                return attempt(retry=True) + dismissed_note(dismissed)
             except _ScopeUnknown as unknown:
-                why = str(unknown)
-            except Exception as exc:  # noqa: BLE001 - nothing stands: try again, or report it
+                note = unknown.note
+            except Exception as exc:  # noqa: BLE001 - nothing stands: try again, unless a write may have landed
                 log(f"{prefix}: WARNING settling the approval again failed: {exc!r}")
-                if last or is_rate_limited(exc):
-                    return f"{why} Trying again failed ({str(exc)[:200]})."
-        return why
+                if wrote["approval"] or is_rate_limited(exc):
+                    return f"{note} Trying again failed ({_failure(exc)})." + dismissed_note(dismissed)
+                note = f"{note} Trying again failed ({_failure(exc)})."
+        return note + dismissed_note(dismissed)
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
@@ -715,10 +751,13 @@ def _settle(
     reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
-    last_try: bool = True,
+    retry: bool = False,
+    wrote: Optional[Dict[str, bool]] = None,
 ) -> str:
-    """settle, one try. A scope that cannot be checked takes the head's approval back, then
-    raises _ScopeUnknown (to try again) unless ``last_try`` or a rate limit."""
+    """settle, one try. A scope that cannot be checked takes the head's approval back (on the
+    first try only: ``retry`` dismisses nothing), then raises _ScopeUnknown to try again, unless
+    the dismissal failed or GitHub rate-limits. ``wrote["approval"]`` is set before an approval
+    POST, so a try that fails after it is not repeated."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
         return ""
@@ -735,14 +774,23 @@ def _settle(
     kwargs = {"runner": runner}
     login = approver_login(gh_bin, token, **kwargs)
 
-    def scope_unknown(why: str, final: bool = False) -> str:
-        """Unknown is not the same scope: take this head's approval back now (nothing would
-        check it again), then try again unless this is the last try or a rate limit's window."""
-        note = _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               f"Not approved: {why}; retrigger the review to approve it.")
-        if last_try or final or "could not be dismissed" in note:
+    def take_back(note: str) -> str:
+        if retry:
+            # The first try took back this review's approval: one now is another settlement's.
             return note
-        raise _ScopeUnknown(note)
+        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
+
+    def scope_unknown(why: str, rate_limited: bool = False) -> str:
+        """Unknown is not the same scope: take this head's approval back now (nothing would
+        check it again), then try again unless the dismissal failed or GitHub rate-limits."""
+        note = f"Not approved: {why}; retrigger the review to approve it."
+        dismissed, failure = (0, "") if retry else _dismiss_head(
+            gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
+        if failure:
+            return f"{note} An earlier approval by {login} could not be dismissed ({failure}): dismiss it by hand."
+        if rate_limited:
+            return note + (f" Dismissed {dismissed} earlier approval(s) by {login} of this head." if dismissed else "")
+        raise _ScopeUnknown(note, dismissed)
 
     current = current_pr()
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
@@ -773,8 +821,7 @@ def _settle(
     if moved:
         return "Not approved: the pull request moved on since this review (new head, closed or merged)."
     if _base(current) != base_ref:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
+        return take_back(f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
     if current.get("draft") is True:
         return "Not approved: the pull request is a draft."
     # GitHub lists at most 3000 files of a pull request: a list shorter than
@@ -784,26 +831,23 @@ def _settle(
         return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
     # The same head can carry another diff (a stacked parent landed in the base).
     if diff_identity(current_files()) != reviewed_diff:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               "Not approved: the pull request's diff changed since this review (its base moved).")
+        return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
     current_base = str((current.get("base") or {}).get("sha") or "")
     if reviewed_base and current_base != reviewed_base:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               "Not approved: the pull request's base moved since this review read a file "
-                               "from the diff of the old base.")
+        return take_back("Not approved: the pull request's base moved since this review read a file "
+                         "from the diff of the old base.")
     if scope_base and scope_holds is not None and current_base != scope_base:
         if not current_base:
             return scope_unknown("GitHub did not name the pull request's base commit")
         try:
             holds = scope_holds(current_base)
         except Exception as exc:  # noqa: BLE001 - unknown: tried again, then taken as changed
-            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc}")
+            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc!r}")
             return scope_unknown(f"the repository's review scope at the new base {current_base[:12]} could not be "
-                                 f"read ({str(exc)[:200]})", is_rate_limited(exc))
+                                 f"read ({_failure(exc)})", is_rate_limited(exc))
         if not holds:
-            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                                   "Not approved: the pull request's base moved since this review, and the "
-                                   "repository's review scope there is not the one this review used.")
+            return take_back("Not approved: the pull request's base moved since this review, and the "
+                             "repository's review scope there is not the one this review used.")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).
@@ -813,6 +857,8 @@ def _settle(
     if any(review.get("commit_id") == head_sha
            for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
+    if wrote is not None:
+        wrote["approval"] = True
     try:
         posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
     except ApproverError as exc:

@@ -368,6 +368,9 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         seen = self.run_review(up_to_date)
         self.assertEqual(seen[0]["not_read"], {"src/Foo.cs": scope.GENERATED, "src/New.g.cs": scope.GENERATED,
                                                "src/Old.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
+        # A compare answer without a merge base is not the base either.
+        unnamed = _Client(files, rol_config=rol, merge_base="")
+        self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
         # An unknown merge base is not the base either.
         unknown = _Client(files)
         unknown.merge_base.side_effect = svc.ServiceError("GitHub API GET failed: 502")
@@ -387,12 +390,12 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         new_base = "e" * 40
         client = _Client([_file("src/A.cs", patch=CS_PATCH, additions=9, deletions=1)])
         client.repository_file.side_effect = lambda path, ref: '{"exclude_comments": true}' if ref == new_base else None
-        settled: list[dict] = []
-        with mock.patch.object(svc.approver, "settle", lambda **kwargs: settled.append(kwargs) or ""):
+        with mock.patch.object(svc.approver, "settle", return_value="") as settle:
             self.run_review(client)
-        self.assertEqual(settled[0]["scope_base"], self.BASE)
-        self.assertEqual(settled[0]["reviewed_base"], "")
-        holds = settled[0]["scope_holds"]
+        settled = settle.call_args.kwargs
+        self.assertEqual(settled["scope_base"], self.BASE)
+        self.assertEqual(settled["reviewed_base"], "")
+        holds = settled["scope_holds"]
         self.assertFalse(holds(new_base), "the file the new base adds changes the scope")
         client.repository_file.assert_called_with(".github/rol.config", new_base)
         self.assertTrue(holds("f" * 40), "no file there either: the same scope")
@@ -402,8 +405,8 @@ class SameRepositoryConfigTest(unittest.TestCase):
     def test_the_same_keys_hold_and_an_unreadable_file_does_not(self) -> None:
         used = {"exclude_comments": True}
 
-        def same(client: _Client, used: dict | None, config: dict | None = None) -> bool:
-            return svc.same_repository_config(client, "e" * 40, used, config or {})
+        def same(client: _Client, used: dict | None) -> bool:
+            return svc.same_repository_config(client, "e" * 40, used, {})
 
         self.assertTrue(same(_Client([], rol_config='{"exclude_comments": true}'), used))
         self.assertFalse(same(_Client([], rol_config='{"exclude_comments": false}'), used))
