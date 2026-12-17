@@ -365,20 +365,23 @@ a JSON object at `.github/rol.config`:
   started from; the change applies to pull requests opened after it merges. Neither key can bring
   back a secret path or a file the config leaves out. When the base moved between the review and
   its auto-approval, the service reads the file at the new base and approves only if the scope in
-  effect there is the same (the config's overrides applied). When the scope cannot be checked (the
-  file read fails, or GitHub names no base, also when a file came from the diff of the old base),
-  the approver's approval of that head is dismissed at once, so nothing unchecked stands whatever
-  happens next; when the reviews cannot be listed or a dismissal fails, the note says an approval
-  may still stand and asks for a check by hand. The approval is then settled again from
-  the start after 2 and then 5 seconds, from a fresh read of the pull request, so every check runs on
-  what GitHub says then, and a scope found the same approves again (a review it dismissed does not
-  count as standing, should GitHub still list it as approved, nor as proof that a new approval with
-  an unknown outcome landed). A retry dismisses nothing (an approval
-  of the head by then is not this settlement's), a try that fails after sending an approval
-  is not repeated, and a rate limit (429, or a 403 naming a rate limit or abuse detection) ends the retries. A scope still unknown after the last try leaves
-  the head unapproved (retrigger the review). The notes and the log name a failed call by its HTTP
-  status only. One pull request is never settled twice at once: the scheduler runs one review per
-  pull request.
+  effect there is the same (the config's overrides applied).
+  - When the scope cannot be checked (the file read fails, or GitHub names no base, also when a file
+    came from the diff of the old base), the approver's approval of that head is dismissed at once,
+    so nothing unchecked stands whatever happens next. When the reviews cannot be listed or a
+    dismissal fails, the note says an approval may still stand and asks for a check by hand.
+  - The approval is then settled again from the start after 2 and then 5 seconds, from a fresh read
+    of the pull request, so every check runs on what GitHub says then, and a scope found the same
+    approves again. A review it dismissed does not count as standing, should GitHub still list it
+    as approved, nor as proof that a new approval with an unknown outcome landed.
+  - A retry does not take an unknown scope back again, but a mismatch it finds (scope, diff, base)
+    takes back any approval of the head that still stands, one GitHub listed late included. The
+    auto-approve switch is read again before each retry; a try that fails after sending an approval
+    is not repeated; a rate limit (429, or a 403 naming a rate limit or abuse detection) ends the
+    retries. A scope still unknown after the last try leaves the head unapproved (retrigger the
+    review).
+  - The notes and the log name a failed call by its HTTP status only. One pull request is never
+    settled twice at once: the scheduler runs one review per pull request.
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 - The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is

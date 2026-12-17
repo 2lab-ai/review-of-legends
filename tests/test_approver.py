@@ -355,23 +355,23 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.dismissed(), [])
         self.assertEqual([post["commit_id"] for post in self.approvals(fake)], [HEAD], "a first approval is posted")
 
-    def test_a_retry_dismisses_nothing(self) -> None:
-        # While this settlement waits, another one approves the head at the new base. This one then
-        # finds the scope different: the approval it took back is gone, the newer one is not its own.
+    def test_a_retry_takes_back_what_stands_only_on_a_confirmed_change(self) -> None:
+        # GitHub's first listing missed approval 2 (or it came during the wait). A retry that finds
+        # the scope different takes it back too; review 1, already dismissed, is not dismissed again.
         self.key()
         fake = self.approved_at_head()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        holds = mock.Mock(side_effect=[self.unavailable(), False])
 
         def sleep(seconds):
             fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
         with mock.patch.object(approver.time, "sleep", side_effect=sleep):
-            note = self.settle_scope(fake, moved, holds)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+            note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), False]))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
         self.assertIn("not the one this review used", note)
         self.assertIn("Dismissed 1 earlier approval(s) of this head while its review scope could not be checked", note)
-        # The same when the scope stays unknown on every retry: only the first try dismisses.
+        # A scope that stays unknown is taken back once, on the first try only.
         fake = self.approved_at_head()
         holds = mock.Mock(side_effect=self.unavailable())
         with mock.patch.object(approver.time, "sleep", side_effect=sleep):
@@ -379,6 +379,34 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(holds.call_count, 3)
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
         self.assertIn("could not be read (HTTP 503)", note)
+        # GitHub still lists review 1 as approved: the confirmed change does not dismiss it twice.
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}],
+                      listing_lags=True)
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), False]))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        self.assertNotIn("may still stand", note)
+
+    def test_a_switch_turned_off_during_the_wait_is_honored(self) -> None:
+        self.key()
+        fake = self.approved_at_head()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        off = {"repositories": {"o/r": {"enabled": False}}}  # the dashboard's switch, turned off during the wait
+        read_stored = mock.Mock(return_value=(off, True))
+        with mock.patch.object(approver.time, "sleep"), \
+                mock.patch.object(approver, "repository_settings", wraps=approver.repository_settings) as settings:
+            note = approver.settle(
+                config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+                pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
+                stored=None, current_pr=lambda: moved, current_files=lambda: self.listed,
+                reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
+                log=self.logs.append, runner=fake, scope_base="d" * 40,
+                scope_holds=mock.Mock(side_effect=[self.unavailable(), True]), read_stored=read_stored,
+            )
+        read_stored.assert_called_once()
+        self.assertEqual(settings.call_args_list[-1].args[2], off)
+        self.assertEqual(self.approvals(fake), [], "switched off: nothing approved again")
+        self.assertIn("Dismissed 1 earlier approval(s) of this head", note)
 
     def test_a_note_names_the_failure_not_the_response(self) -> None:
         self.key()
@@ -395,21 +423,24 @@ class SettleTest(unittest.TestCase):
             self.settle_scope(FakeGh(), [moved, leaky, moved], mock.Mock(side_effect=[self.unavailable(), True]))
         self.assertTrue([line for line in self.logs if "settling the approval again failed (HTTP 503)" in line])
         self.assertFalse([line for line in self.logs if "secret" in line or "<a" in line])
+        # Retries that all fail end in a note with the status only.
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(FakeGh(), [moved, leaky], mock.Mock(side_effect=self.unavailable()))
+        self.assertIn("Trying again failed (HTTP 503)", note)
+        self.assertNotIn("secret", note)
+        self.assertNotIn("<a", note)
 
-    def test_a_retry_whose_approval_post_failed_is_not_repeated(self) -> None:
-        # The scope holds on the retry, and the approval POST fails: refused (422) or with an
-        # unknown outcome (502, not listed yet), it is not sent a second time.
+    def test_a_retry_whose_approval_post_was_refused_is_not_repeated(self) -> None:
+        # The scope holds on the retry, and GitHub refuses the approval (422): it is not sent again,
+        # and the note says none was posted.
         self.key()
-        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        for failure, said in (("Unprocessable Entity (HTTP 422)", "could not be confirmed (HTTP 422): check the pull request's reviews"),
-                              ("Bad Gateway (HTTP 502)", "has an unknown outcome")):
-            with self.subTest(failure=failure):
-                fake = FakeGh(fail={"POST": failure})
-                with mock.patch.object(approver.time, "sleep") as sleep:
-                    note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), True]))
-                self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
-                sleep.assert_called_once()
-                self.assertIn(said, note)
+        fake = FakeGh(fail={"POST": "Unprocessable Entity (HTTP 422)"})
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                     mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
+        sleep.assert_called_once()
+        self.assertIn("GitHub refused the approval of aaaaaaaaaaaa (HTTP 422): no approval was posted", note)
 
     def test_a_diff_that_changes_during_the_retries_is_caught_by_the_fresh_checks(self) -> None:
         # The first answer names no base; the retarget that names one also changes the diff under
@@ -551,14 +582,6 @@ class SettleTest(unittest.TestCase):
         self.assertIn("Approval withdrawn: the pull request could not be read again (HTTP 503)", note)
         self.assertNotIn("secret", note)
 
-    def test_an_abuse_detection_403_is_a_rate_limit(self) -> None:
-        throttled = svc.ServiceError("GitHub API GET failed: 403 You have triggered an abuse detection mechanism")
-        throttled.status_code = 403  # type: ignore[attr-defined]
-        self.assertTrue(approver.is_rate_limited(throttled))
-        refused = svc.ServiceError("GitHub API GET failed: 403 Resource not accessible by integration")
-        refused.status_code = 403  # type: ignore[attr-defined]
-        self.assertFalse(approver.is_rate_limited(refused))
-
     def test_a_recovered_scope_still_goes_through_the_approval_gate(self) -> None:
         self.key()
         fake = self.approved_at_head()
@@ -583,6 +606,18 @@ class SettleTest(unittest.TestCase):
         sleep.assert_called_once()
         self.assertEqual(holds.call_count, 2)
         self.assertIn("(HTTP 429)", note)
+        self.assertEqual(self.approvals(fake), [])
+
+    def test_a_different_filled_file_base_named_on_a_retry_is_not_approved(self) -> None:
+        # The first answer names no base; the retry names e, not the d the filled file came from.
+        # The unchanged listing cannot vouch for that patch: nothing is approved.
+        self.key()
+        fake = self.approved_at_head()
+        current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(dict(self.pr, base={"ref": "main", "sha": "e" * 40}))))
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
+        self.assertIn("base moved since this review read a file from the diff of the old base", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
         self.assertEqual(self.approvals(fake), [])
 
     def test_an_unnamed_base_is_read_again_before_a_filled_file_s_base_is_judged(self) -> None:

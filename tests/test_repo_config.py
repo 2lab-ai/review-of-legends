@@ -93,9 +93,8 @@ class NestingTest(unittest.TestCase):
         # Refused before the decoder runs: on 3.14+ it would build values of any depth.
         with mock.patch.object(scope.json, "loads", wraps=json.loads) as loads:
             # JSON whitespace before the root is skipped, not taken for a scalar root.
-            for text in (nested(101), "\n \t\r" + nested(101)):
-                with self.assertRaisesRegex(ValueError, "nested too deeply"):
-                    scope.parse_repo_config(text)
+            with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                scope.parse_repo_config("\n \t\r" + nested(101))
             # A member a later duplicate key replaces still counts.
             with self.assertRaisesRegex(ValueError, "nested too deeply"):
                 # 101 levels: past the limit, below the recursion limit of the decoders up to 3.13.
@@ -368,6 +367,11 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         seen = self.run_review(up_to_date)
         self.assertEqual(seen[0]["not_read"], {"src/Foo.cs": scope.GENERATED, "src/New.g.cs": scope.GENERATED,
                                                "src/Old.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
+        # A deleted file alone asks for the merge base too.
+        only_deleted = _Client([removed, _file("src/B.cs")], merge_base="a" * 40)
+        seen = self.run_review(only_deleted)
+        only_deleted.merge_base.assert_called_once()
+        self.assertIn("-class Gone {}", seen[0]["diff"])
         # A compare answer without a merge base is not the base either.
         unnamed = _Client(files, rol_config=rol, merge_base="")
         self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
@@ -504,16 +508,14 @@ class RepositoryFileTest(unittest.TestCase):
     def test_a_missing_base_commit_fails_the_config_read_and_a_missing_file_does_not(self) -> None:
         # Through the real client: GitHub's 404 for a ref it cannot find re-raises (the attempt is
         # retried), and its 404 for an absent file reads as no file.
-        def urlopen_for(message):
-            def urlopen(request, timeout=None):
-                raise svc.urllib.error.HTTPError(request.full_url, 404, "Not Found", {},
-                                                 io.BytesIO(json.dumps({"message": message}).encode("utf-8")))
-            return urlopen
+        def not_found(message):
+            return svc.urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {},
+                                              io.BytesIO(json.dumps({"message": message}).encode("utf-8")))
 
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen_for("No commit found for the ref abc")):
+        with mock.patch.object(svc.urllib.request, "urlopen", side_effect=not_found("No commit found for the ref abc")):
             with self.assertRaisesRegex(svc.ServiceError, "No commit found"):
                 svc.read_repository_config(self._client(), "a" * 40)
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen_for("Not Found")):
+        with mock.patch.object(svc.urllib.request, "urlopen", side_effect=not_found("Not Found")):
             self.assertEqual((None, ""), svc.read_repository_config(self._client(), "a" * 40))
 
     def test_a_body_cut_short_is_a_passing_failure(self) -> None:

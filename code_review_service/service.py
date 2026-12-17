@@ -7993,9 +7993,13 @@ def review_pr(
             # as the approver account (its own key, through gh), a failing one takes
             # back that account's earlier approval. Best effort, never raises. A
             # dashboard choice that cannot be read is unknown, not the config's "on".
-            approve_stored, approve_readable = recorder.read_setting(approver.SETTING)
-            if not recorder.has_store and dashboard_execution.dashboard_configured(config):
-                approve_readable = False
+            def approval_choices() -> tuple[Any, bool]:
+                stored, readable = recorder.read_setting(approver.SETTING)
+                if not recorder.has_store and dashboard_execution.dashboard_configured(config):
+                    readable = False
+                return stored, readable
+
+            approve_stored, approve_readable = approval_choices()
             approval_note = approver.settle(
                 config=config,
                 config_dir=config_path.parent,
@@ -8024,6 +8028,8 @@ def review_pr(
                 scope_holds=lambda base: same_repository_config(client, base, repo_config, config),
                 stored=approve_stored,
                 stored_readable=approve_readable,
+                # Read again before a retry: a switch turned off during the wait is honored.
+                read_stored=approval_choices,
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),
                 reviewer_login=lambda: client.bot_login(),
