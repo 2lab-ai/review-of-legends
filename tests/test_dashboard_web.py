@@ -3464,13 +3464,15 @@ class ReviewLimitsSettingsTest(AppTestCase):
         payload = response.json()
         self.assertEqual((payload["max_diff_chars"], payload["source"]), (400000, "dashboard"))
         self.assertEqual(payload["updated_by"], ADMIN_EMAIL)
-        self.assertEqual(payload["config_max_diff_chars"], 180000)
+        self.assertNotIn("config_max_diff_chars", payload, "a write's answer reads nothing after it")
         call = self.store.calls_named("set_setting")[-1]
         self.assertEqual(call[1][:2], ("review_limits", {"max_diff_chars": 400000}))
         self.assertEqual(client.get("/api/settings/review-limits").json()["source"], "dashboard")
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
-        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (180000, "default"))
+        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
+        fresh = client.get("/api/settings/review-limits").json()
+        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (180000, "default"))
 
     def test_a_page_from_before_acknowledgement_answers_must_reload_to_write(self) -> None:
         # An older page takes a PUT answer as the value in effect and never reads again: it may
@@ -3522,7 +3524,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
                          headers=self.limits_headers(identity))
         self.assertEqual((put.json()["max_diff_chars"], put.json()["source"]), (400000, "dashboard"))
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
-        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (250000, "config"))
+        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"))
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
@@ -3555,7 +3557,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.store.locked = True
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
-        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (250000, "config"))
+        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
         self.store.locked = False
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"), "the DELETE landed")
@@ -3584,7 +3586,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["updated_by"]), (600000, "other@company.example"))
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity)).json()
-        self.assertEqual((deleted["max_diff_chars"], deleted["source"]), (250000, "config"))
+        self.assertEqual((deleted["max_diff_chars"], deleted["source"]), (None, "unknown"), "for the read after it to say")
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (700000, "dashboard"))
 
@@ -3595,16 +3597,46 @@ class ReviewLimitsSettingsTest(AppTestCase):
         read = client.get("/api/settings/review-limits")
         self.assertEqual(read.status_code, 503, read.text)
         self.assertIn("config max_diff_chars unavailable", read.json()["error"])
-        # A reset lands; its answer says the value in effect is not known, not "180,000, default".
-        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity)).json()
-        self.assertEqual((deleted["max_diff_chars"], deleted["source"], deleted["config_max_diff_chars"]),
-                         (None, "unknown", None))
-        # A dashboard override still decides, even without the config.
+        # A dashboard override decides even without the config.
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                          headers=self.limits_headers(identity)).json()
-        self.assertEqual((put["max_diff_chars"], put["source"], put["config_max_diff_chars"]), (400000, "dashboard", None))
+        self.assertEqual((put["max_diff_chars"], put["source"]), (400000, "dashboard"))
         read = client.get("/api/settings/review-limits").json()
-        self.assertEqual((read["max_diff_chars"], read["source"]), (400000, "dashboard"))
+        self.assertEqual((read["max_diff_chars"], read["source"], read["config_max_diff_chars"]), (400000, "dashboard", None))
+        # Removing it lands (the override is gone), and the read after it has nothing to show.
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
+        self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "unknown"))
+        self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
+        self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
+
+    def test_a_write_answers_without_reading_the_config(self) -> None:
+        # A config read that hangs or fails cannot keep a landed write from answering.
+        client = self.make_client()
+        identity = self.login(client)
+        with mock.patch.object(svc, "load_config", side_effect=AssertionError("a write read the config")):
+            put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                             headers=self.limits_headers(identity))
+            self.assertEqual((put.status_code, put.json()["source"]), (200, "dashboard"), put.text)
+            deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
+            self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "unknown"), deleted.text)
+
+    def test_a_read_sees_an_override_set_while_it_read_the_config(self) -> None:
+        # The GET reads the config first and the store after it: an override another admin sets
+        # while the config is being read (here: as it is read) is what it reports.
+        self.write_limit_config(250000)
+        client = self.make_client()
+        self.login(client)
+        real_load = svc.load_config
+        store = self.store
+
+        def load_and_race(path):
+            config = real_load(path)
+            store.set_setting("review_limits", {"max_diff_chars": 600000}, "other@company.example")
+            return config
+
+        with mock.patch.object(svc, "load_config", side_effect=load_and_race):
+            read = client.get("/api/settings/review-limits").json()
+        self.assertEqual((read["max_diff_chars"], read["source"]), (600000, "dashboard"))
 
     def test_a_config_whose_limit_fails_validation_is_unknown_through_the_api(self) -> None:
         # Valid JSON, but "max_diff_chars": null fails load_config's limit validation.

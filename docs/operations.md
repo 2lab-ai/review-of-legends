@@ -1620,9 +1620,11 @@ running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_cha
 `DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
 the `GET` (503) instead of showing the config's value; the page then marks the value it showed as
 *last known* and keeps what the admin typed; **Use config** waits for a successful read, since a
-last-known override may have been replaced already. A `PUT` or `DELETE` answers with what that write
-did, not with a read after it; the page takes that answer as an acknowledgement and keeps the form
-busy until the read that follows says which limit is in effect. It sends `X-Limits-Answer: write`
+last-known override may have been replaced already. A `PUT` or `DELETE` answers only with what that write
+did (a `DELETE` with `source` `unknown`), reading neither the store nor the config after it; the
+page takes that answer as an acknowledgement, starts a read at once, and keeps the form busy until
+that read says which limit is in effect (at most 20 seconds; then it asks for a reload and does not
+send the write again). A `GET` reads the config before the store. It sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as
 the value in effect) gets 409 and a request to reload. When the config cannot be read and no
 dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page

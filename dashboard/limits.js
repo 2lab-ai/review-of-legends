@@ -57,10 +57,12 @@ export function formatChars(digits) {
 }
 
 /** Where the value in effect comes from, in words. */
-export function describeLimitSource(limits, now = Date.now()) {
+/** `when: false` leaves out the relative time: a notice keeps its text while time
+ *  passes, and must not disagree with the Source row recomputed beside it. */
+export function describeLimitSource(limits, now = Date.now(), { when: withWhen = true } = {}) {
   if (limits.source === 'dashboard') {
     const who = limits.updatedBy ? ` by ${limits.updatedBy}` : '';
-    const when = limits.updatedAt ? `, ${relativeTime(limits.updatedAt, now)}` : '';
+    const when = withWhen && limits.updatedAt ? `, ${relativeTime(limits.updatedAt, now)}` : '';
     return `set on this dashboard${who}${when}`;
   }
   if (limits.source === 'config') return 'from config/reviewer.json (max_diff_chars)';
@@ -122,8 +124,17 @@ export const UNCONFIRMED_PENDING_NOTICE = 'The server did not confirm the change
 
 
 /** "another value is in effect now: …", for a change that landed and was replaced since. */
+/** The value in effect for a notice: no relative time, and said in words when the
+ *  config cannot be read and no dashboard value is set (no count is known). */
+function inEffect(limits) {
+  if (limits.source === 'unknown') return 'no dashboard value is set, and the config could not be read';
+  return `${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource(limits, undefined, { when: false })}`;
+}
+
 function replacedSince(limits) {
-  return `another value is in effect now: ${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource(limits)}.`;
+  return limits.source === 'unknown'
+    ? `it is no longer set: ${inEffect(limits)}.`
+    : `another value is in effect now: ${inEffect(limits)}.`;
 }
 
 /** What a save did, judged against `limits` (a known answer or read; limits-handlers.js
@@ -138,13 +149,16 @@ export function saveOutcome(limits, value, landed = false) {
   if (landed) return { confirmed: false, notice: `Your limit was saved, but ${replacedSince(limits)}` };
   return {
     confirmed: false,
-    notice: `The server did not confirm the new limit: ${formatChars(limits.maxDiffCharsText)} is in effect, `
-      + `${describeLimitSource(limits)}.${limits.error ? ` ${limits.error}` : ''}`,
+    notice: `The server did not confirm the new limit; in effect: ${inEffect(limits)}.${limits.error ? ` ${limits.error}` : ''}`,
   };
 }
 
 /** What a reset did (as saveOutcome). */
 export function resetOutcome(limits, landed = false) {
+  if (limits.source === 'unknown') {
+    // No dashboard value is set (the reset holds), but the config's value is not known.
+    return { confirmed: true, notice: 'Dashboard limit removed. The config could not be read, so the limit the next review uses is not known.' };
+  }
   if (limits.source !== 'dashboard') {
     return { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' };
   }

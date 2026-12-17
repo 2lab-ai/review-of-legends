@@ -1,7 +1,6 @@
 /** Review-limits requests and form handlers shared by app.js and the DOM tests
  *  (test-limits.mjs). The app supplies its current model, render scheduling and
  *  session error handling; only HTTP is faked in the tests. */
-import { createAdminListSync } from './admins.js';
 import { createCoalescer } from './api.js';
 import {
   PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, UNVERIFIED_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome,
@@ -9,20 +8,35 @@ import {
 } from './limits.js';
 import { syncLimitForm } from './view-settings.js';
 
+/** How long the read after a save or reset may keep the form busy before the page
+ *  stops waiting and asks for a reload (the write is not sent again). */
+export const VERIFY_SECONDS = 20;
+
 /** `draft: null` follows the server; `requested` includes failed reads. `saving` lasts
- *  through the read after a write's answer; `change` survives a failed read until a
- *  successful read or an edit. `sync` orders reads against write answers via admins.js. */
+ *  through the read after a write's answer (at most VERIFY_SECONDS); `change` survives a
+ *  failed read until a successful read or an edit. Only the newest read applies
+ *  (`readGeneration`); a write's answer starts one, so no older read outlives it. */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
-    requested: false, sync: createAdminListSync(),
+    requested: false, readGeneration: 0, verifyTimer: null,
   };
 }
 
+const STALLED_READ = {
+  title: 'The review limit in effect is taking long to read',
+  detail: null,
+  recovery: 'Reload to read it again. The change was not sent again.',
+  retryable: true,
+};
 
 /** `coalescer`: createCoalescer options for `refresher`, the coalesced refresh app.js
- *  schedules on a setting event or a stream resync. */
-export function createLimitHandlers({ getModel, api, render, handleError, coalescer = {} }) {
+ *  schedules on a setting event or a stream resync. `timers`: setTimeout/clearTimeout
+ *  for the VERIFY_SECONDS deadline. */
+export function createLimitHandlers({
+  getModel, api, render, handleError, coalescer = {},
+  timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (handle) => clearTimeout(handle) },
+}) {
   /** Show a read as in effect. The first one after a save or reset (failed or
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
@@ -45,38 +59,43 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     }
   }
 
+  /** Keep what is on screen and the draft, marked last known (so it never disables Save
+   *  as "Saved"). A notice about the value in effect no longer holds; a write that landed
+   *  is still said, naming no value. The error says what went wrong, with Reload. */
+  function unconfirmed(model, error) {
+    if (model.limits) model.limits = { ...model.limits, lastKnown: true };
+    model.notice = model.change ? model.change.unverified : null;
+    model.error = error;
+  }
+
+  /** The wait after a write's answer is over (its read ended, or took too long). */
+  function release(model) {
+    if (model.verifyTimer !== null) timers.clearTimeout(model.verifyTimer);
+    model.verifyTimer = null;
+    model.saving = null;
+  }
+
   async function loadLimitSettings() {
     const model = getModel();
     model.requested = true;
-    // A read already in flight is marked stale instead, and reads once more
-    // (a setting event during the first load, too).
-    if (!model.sync.startRead()) return;
+    // Every read starts at once (a setting event's, or the one after a write's answer,
+    // is never held behind a stalled one), and only the newest applies.
+    const generation = ++model.readGeneration;
+    const current = () => getModel() === model && generation === model.readGeneration;
+    // The read that follows a save or reset's answer: it ends the wait, whatever it finds.
+    const settling = model.saving !== null && model.change !== null;
     model.loading = true;
     model.error = null;
     render();
-    let again = false;
-    // The read that follows a save or reset's answer: it ends the wait, whatever it finds.
-    const settling = model.saving !== null && model.change !== null;
-    // Not when a save/reset answer was applied meanwhile: this read is older (and
-    // its failure says nothing about that answer); another read follows.
-    const current = () => getModel() === model && model.sync.canApplyRead();
-    // Keep what is on screen and the draft, marked last known (so it never disables
-    // Save as "Saved"). A notice about the value in effect no longer holds; a write
-    // that landed is still said, naming no value. The error says what went wrong,
-    // with Reload.
-    const unconfirmed = (error) => {
-      if (model.limits) model.limits = { ...model.limits, lastKnown: true };
-      model.notice = model.change ? model.change.unverified : null;
-      model.error = error;
-    };
     try {
       const payload = await api.reviewLimits();
       if (current()) {
         const limits = projectLimits(payload);
         if (limits.known) {
           showInEffect(model, limits);
+          model.error = null;
         } else {
-          unconfirmed({
+          unconfirmed(model, {
             title: 'The review limit in effect could not be read',
             detail: limits.error,
             recovery: 'Reload to read it again.',
@@ -87,21 +106,22 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     } catch (error) {
       // A stale read's failure still reaches session handling (401), not the model.
       handleError(error, current() ? (described) => {
-        unconfirmed(described);
-        // The 503 for a config that cannot be read with no dashboard value set
-        // (dashboard_web.py): nothing read yet and nothing in effect to show, so a blank
-        // form (Use config off), since a dashboard value decides without the config.
-        if (!model.limits && error.status === 503 && error.body && error.body.source === 'unknown') {
-          model.limits = projectLimits(error.body);
+        if (error.status === 503 && error.body && error.body.source === 'unknown') {
+          // The config cannot be read, and the store has no dashboard value
+          // (dashboard_web.py): a read all the same. It settles a pending change and
+          // shows a blank form (Use config off; a dashboard value decides without the
+          // config); only the count in effect stays unknown. Its diagnostic is the error.
+          showInEffect(model, { ...projectLimits(error.body), error: null });
+          model.error = described;
+        } else {
+          unconfirmed(model, described);
         }
       } : () => {});
     } finally {
-      model.loading = false;
-      if (settling) model.saving = null;
-      again = model.sync.finishRead();
+      if (generation === model.readGeneration) model.loading = false;
+      if (settling && current()) release(model);
       render();
     }
-    if (again && getModel() === model) loadLimitSettings();
   }
 
   function editLimitDraft(value) {
@@ -123,7 +143,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.notice = null;
     model.change = null;
     render();
-    let readNow = false;
+    let answered = false;
     try {
       // The answer acknowledges this write, and only that: another admin may have
       // written since (and this tab may already have read it), so which value is in
@@ -131,21 +151,29 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       // does, the form stays busy, the value on screen (from before this write) is
       // last known, and the notice names no value.
       const answer = projectLimits(await request());
-      // Landed: the answer shows this write, or, for a reset, says the value in effect is
-      // "unknown" (the server's answer to a DELETE when the config cannot be read; a PUT
-      // always names its own value, so "unknown" there proves nothing).
+      // Landed: the answer shows this write, or, for a reset, says "unknown" (a DELETE
+      // leaves the value in effect to the read after it; a PUT always names its own value,
+      // so "unknown" there proves nothing).
       const landed = (saving === 'reset' && answer.source === 'unknown')
         || (answer.known && outcome(answer, false).confirmed);
-      model.change = {
+      const change = {
         judge: (limits) => outcome(limits, landed),
         unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
         // Any answered save may have been written: until a read shows what is in effect
         // (or the admin edits), its draft is not sent again.
         blocksResend: saving === 'save',
       };
+      model.change = change;
       model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
-      readNow = model.sync.applyMutation();
+      answered = true;
+      model.verifyTimer = timers.setTimeout(() => {
+        model.verifyTimer = null;
+        if (getModel() !== model || model.saving !== saving || model.change !== change) return;
+        release(model);
+        unconfirmed(model, STALLED_READ);
+        render();
+      }, VERIFY_SECONDS * 1000);
     } catch (error) {
       // The draft stays for another try.
       handleError(error, (described) => {
@@ -153,10 +181,11 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       });
     } finally {
       // Answered: the read that follows frees the form. Failed: nothing changed.
-      if (!model.change) model.saving = null;
+      if (!answered) model.saving = null;
       render();
     }
-    if (readNow && getModel() === model) loadLimitSettings();
+    // At once: reads in flight are older than this answer, and this newer read retires them.
+    if (answered && getModel() === model) loadLimitSettings();
   }
 
   function saveLimits() {
