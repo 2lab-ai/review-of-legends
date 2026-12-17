@@ -133,11 +133,14 @@ def stacked_pr_advice(
     # The cutoff is the commit the next part was built on (after an earlier restack, not the merged
     # part's tip at merge time), and GitHub keeps comparing against the old base until it is retargeted.
     # git rebase drops merge commits: a change made only in a merge would be lost silently. The
-    # rewritten branch must be pushed before the retarget, or GitHub compares the old commits.
+    # rewritten branch must be pushed before the retarget, or GitHub compares the old commits; the
+    # push names that one branch (push.default=matching would push others) and leases the tip the
+    # author rebased from (a fetch during the rebase would move an implicit lease).
     split.append("If a part is squash-merged, move only the next part's own commits onto the updated base "
                  "(`git rebase --onto <base> <commit the next part was built on> <next part>`, for a branch "
-                 "without merge commits; with merges, check that changes made in a merge survive), push it "
-                 "(`git push --force-with-lease`), retarget its pull request to that base, and restack the "
-                 "parts after it the same way, so each diff holds only its own change.")
+                 "without merge commits; with merges, check that changes made in a merge survive), push that "
+                 "branch alone with a lease on the tip you rebased from (`git push --force-with-lease=<next "
+                 "part>:<that tip> <remote> <next part>`), retarget its pull request to that base, and restack "
+                 "the parts after it the same way, so each diff holds only its own change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

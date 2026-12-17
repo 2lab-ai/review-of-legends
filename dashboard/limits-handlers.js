@@ -27,7 +27,7 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
    *  change, so a later read (another admin's write) can never settle it again. After
-   *  that, a read with another value drops the notice instead of re-judging it. */
+   *  that, a read showing another write drops the notice instead of re-judging it. */
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
@@ -37,8 +37,10 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       model.notice = outcome.notice;
       if (outcome.confirmed) model.draft = null;
       model.change = null;
-    } else if (model.notice && shown
-        && (shown.maxDiffCharsText !== limits.maxDiffCharsText || shown.source !== limits.source)) {
+    } else if (model.notice && shown && ['maxDiffCharsText', 'source', 'updatedAt', 'updatedBy']
+      .some((key) => shown[key] !== limits[key])) {
+      // Another write since (even of the same value, by someone else): the notice's
+      // value or attribution no longer matches the rows beside it.
       model.notice = null;
     }
   }
