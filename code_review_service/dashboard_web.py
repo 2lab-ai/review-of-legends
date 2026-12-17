@@ -2043,8 +2043,11 @@ def create_app(
                 raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         payload = await _limits_payload(stored)
         if payload["source"] == SOURCE_UNKNOWN:
-            # As for a store read: no value at all rather than one that is not in effect.
-            raise HTTPException(status_code=503, detail=payload["error"])
+            # As for a store read: no value at all rather than one that is not in effect
+            # (an older page shows the error). The body still says "unknown" and the
+            # range, so this page can offer a blank form: a dashboard value decides
+            # without the config.
+            return _json({key: payload[key] for key in ("error", "source", "min", "max")}, status_code=503)
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None

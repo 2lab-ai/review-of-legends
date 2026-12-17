@@ -392,6 +392,11 @@ async function loadUsage() {
 
 /* -------------------------------------------------------------- coalescers */
 
+// Before the refreshers: the limits section's refresher is the handlers' own (tested there).
+const { loadLimitSettings, refresher: limitsRefresher, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
+  getModel: () => state.limits, api, render, handleError,
+});
+
 const refreshers = {
   active: createCoalescer(() => refreshBucket('active')),
   attention: createCoalescer(() => refreshBucket('attention')),
@@ -403,7 +408,7 @@ const refreshers = {
   // Re-read the policy in effect (draft kept) once it is held at all.
   settings: createCoalescer(() => (state.settings.loaded ? loadSettings({ keepDraft: true }) : null)),
   agents: createCoalescer(() => (state.agents.loaded ? loadAgentSettings({ keepDrafts: true }) : null)),
-  limits: createCoalescer(() => refreshLimitSettings()),
+  limits: limitsRefresher,
   repositories: createCoalescer(() => (state.repositories.loaded ? loadRepositorySettings() : null)),
   // Also while the first load runs: the change it announces may postdate that read.
   admins: createCoalescer(() => (state.admins.loaded || state.admins.loading ? loadAdminSettings() : null)),
@@ -452,9 +457,6 @@ const {
   getModel: () => state.agents, api, render, handleError, editingPrompt, releasePromptFocus,
 });
 
-const { loadLimitSettings, refreshLimitSettings, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
-  getModel: () => state.limits, api, render, handleError,
-});
 
 function applyRepositoryPayload(model, payload) {
   const projected = projectRepositorySettings(payload);

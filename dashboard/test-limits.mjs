@@ -5,7 +5,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
-import { createCoalescer } from './api.js';
 import { createDomShim, findById } from './dom-shim.js';
 import { ApiError, describeApiError } from './errors.js';
 import { createLimitHandlers, emptyLimitsModel } from './limits-handlers.js';
@@ -140,14 +139,6 @@ describe('review limits outcomes', () => {
     assert.equal(saveOutcome(projectLimits({ ...CONFIG, max_diff_chars: 400000 }), 400000).confirmed, false);
     assert.equal(saveOutcome(projectLimits({ ...DASHBOARD, max_diff_chars: 500000 }), 400000).confirmed, false);
   });
-
-  it('does not call a reply it cannot read a save', () => {
-    for (const outcome of [saveOutcome(projectLimits({}), 400000, true), resetOutcome(projectLimits({}), true)]) {
-      assert.equal(outcome.confirmed, false);
-      assert.doesNotMatch(outcome.notice, /saved|removed|in effect/);
-      assert.equal(outcome.notice, UNCONFIRMED_PENDING_NOTICE);
-    }
-  });
 });
 
 describe('review limits section', () => {
@@ -225,6 +216,8 @@ function harness(initial = null) {
   const sessionErrors = [];
   const handlers = createLimitHandlers({
     getModel: () => model, api, render,
+    // The refresher's timer runs at once.
+    coalescer: { setTimeoutImpl: (fn) => { fn(); return 1; }, clearTimeoutImpl: () => {} },
     handleError: (error, assign) => {
       sessionErrors.push(error);
       const described = describeApiError(error);
@@ -260,13 +253,11 @@ const typeAndSubmit = (section, value) => {
 describe('review limits handlers', () => {
   it('a setting event during the first load reads once more, and the newer value wins', async () => {
     const { named, model, handlers } = harness();
-    // The refresh app.js coalesces for a setting event (setTimeout replaced by a direct call).
-    const refresh = createCoalescer(() => handlers.refreshLimitSettings(),
-      { setTimeoutImpl: (fn) => { fn(); return 1; }, clearTimeoutImpl: () => {} });
     handlers.loadLimitSettings();
+    // app.js schedules this very refresher (`refreshers.limits`) on a setting event.
     const event = { kind: 'setting_updated', payload: { key: 'review_limits' } };
     assert.ok(isSettingEvent(event));
-    refresh.schedule();
+    handlers.refresher.schedule();
     assert.equal(named('reviewLimits').length, 1, 'one read in flight at a time');
     named('reviewLimits')[0].resolve(DASHBOARD);
     await settle();
@@ -278,7 +269,7 @@ describe('review limits handlers', () => {
 
   it('a setting event before the section was ever opened reads nothing', () => {
     const { named, handlers } = harness();
-    assert.equal(handlers.refreshLimitSettings(), null);
+    handlers.refresher.schedule();
     assert.equal(named('reviewLimits').length, 0);
   });
 
@@ -619,6 +610,71 @@ describe('review limits handlers', () => {
     // The admin saw what became of it: sending the kept draft again is a decision, not a replay.
     submit(tree());
     assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 500000 }]);
+  });
+
+  it('a refresh that shows the same write keeps the settled notice', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    const saved = { ...DASHBOARD, max_diff_chars: 500000 };
+    named('putReviewLimits')[0].resolve(saved);
+    await settle();
+    named('reviewLimits')[0].resolve(saved);
+    await settle();
+    handlers.refresher.schedule(); // this save's own setting event, arriving late
+    named('reviewLimits')[1].resolve(saved);
+    await settle();
+    assert.match(model.notice, /^Limit saved. The next review attempt/);
+    assert.match(tree().textContent, /Limit saved. The next review attempt/);
+  });
+
+  it('typing hides the notice in place, without a render', async () => {
+    const { named, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    const section = tree();
+    assert.ok(!findById(section, 'limits-notice').hidden);
+    assert.match(findById(section, 'limits-notice').textContent, /Reload to check it before saving again/);
+    typeInto(section, '550000');
+    assert.equal(findById(section, 'limits-notice').hidden, true, 'the reload warning goes with the edit');
+  });
+
+  it('a save answered "unknown" or unreadably is not acknowledged, and its draft is not resent blind', async () => {
+    for (const answer of [{ source: 'unknown' }, {}]) {
+      const { named, model, tree } = harness(DASHBOARD);
+      typeAndSubmit(tree(), '500000');
+      named('putReviewLimits')[0].resolve(answer);
+      await settle();
+      assert.equal(model.notice, UNCONFIRMED_PENDING_NOTICE, JSON.stringify(answer));
+      named('reviewLimits')[0].reject(STORE_DOWN());
+      await settle();
+      assert.equal(model.notice, null, 'nothing says it was saved');
+      const section = tree();
+      assert.equal(findById(section, 'limits-save').disabled, true, 'it may have been written: no blind resend');
+      submit(section);
+      assert.equal(named('putReviewLimits').length, 1);
+      typeInto(section, '500000');
+      submit(section);
+      assert.equal(named('putReviewLimits').length, 2, 'an edit makes it the admin\'s call');
+    }
+  });
+
+  it('with the config unreadable and nothing set, the first load offers a blank form to set a value', async () => {
+    const { named, handlers, tree } = harness();
+    handlers.loadLimitSettings();
+    named('reviewLimits')[0].reject(new ApiError(503, {
+      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
+    }));
+    await settle();
+    const section = tree();
+    assert.match(section.textContent, /at most\s*not known/);
+    assert.match(section.textContent, /config\/reviewer\.json could not be read/);
+    assert.equal(findById(section, 'limits-input').value, '');
+    assert.equal(findById(section, 'limits-reset'), null, 'nothing to hand back');
+    typeAndSubmit(section, '400000');
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {

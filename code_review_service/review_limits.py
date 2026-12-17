@@ -129,22 +129,13 @@ def stacked_pr_advice(
         split.append("Spread a large file's change over several parts too, so GitHub sends that file's whole "
                      "diff in each part.")
     # A squash commit is not an ancestor of the next part's branch: its diff would hold both parts,
-    # and a plain rebase replays the merged part's own commits (which can conflict with the squash).
-    # The cutoff is the commit the next part was built on (after an earlier restack, not the merged
-    # part's tip at merge time), and GitHub keeps comparing against the old base until it is
-    # retargeted. git rebase drops merge commits (a change made only in a merge would be lost), and
-    # rebase.updateRefs would move other local branches (a backup) along. The rewritten branch must
-    # be pushed before the retarget, or GitHub compares the old commits; the push names its source
-    # and destination ref in full (a remote.<name>.push mapping or push.default=matching would send
-    # it elsewhere, or others with it), no tags (push.followTags would publish local ones), and
-    # leases that same destination at the tip the author rebased from (a fetch during the rebase
-    # would move an implicit lease).
-    split.append("If a part is squash-merged, move only the next part's own commits onto the updated base "
-                 "(`git -c rebase.updateRefs=false rebase --onto <base> <commit the next part was built on> "
-                 "<next part>`, for a branch without merge commits; with merges, check that changes made in a "
-                 "merge survive), push that branch alone to its own ref with a lease on the tip you rebased "
-                 "from (`git push --no-follow-tags --force-with-lease=refs/heads/<next part>:<that tip> "
-                 "<remote> refs/heads/<next part>:refs/heads/<next part>`), retarget its pull request to that "
-                 "base, and restack the parts after it the same way, so each diff holds only its own change.")
+    # and a plain rebase replays the merged part's own commits. What has to happen is said in words,
+    # not as git commands: the safe form of each command depends on the author's own git setup
+    # (push mappings, leases, submodules, updateRefs), which a review comment cannot see.
+    split.append("If a part is squash-merged, move only the next part's own commits (those after the commit "
+                 "it was built on) onto the updated base; a rebase drops merge commits, so check that changes "
+                 "made in a merge survive. Then update that pull request's branch, retarget the pull request "
+                 "to that base, and restack the parts after it the same way, so each diff holds only its own "
+                 "change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

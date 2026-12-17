@@ -83,14 +83,14 @@ class AdviceTest(unittest.TestCase):
         self.assertNotIn("Spread a large file", text)
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
-        # The restack recipe, piece by piece: the cutoff, the merge caveat, one branch pushed with a
-        # pinned lease and no tags, then retarget and restack.
-        self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base", text)
-        self.assertIn("`git -c rebase.updateRefs=false rebase --onto <base> <commit the next part was built on> "
-                      "<next part>`", text)
-        self.assertIn("with merges, check that changes made in a merge survive", text)
-        self.assertRegex(text, r"`git push --no-follow-tags --force-with-lease=refs/heads/<next part>:<that tip> "
-                               r"<remote> refs/heads/<next part>:refs/heads/<next part>`.*retarget.*restack")
+        # The restack, in words: only the next part's own commits, the merge caveat, then update the
+        # branch, retarget and restack; no git command whose safe form depends on the author's setup.
+        self.assertIn("If a part is squash-merged, move only the next part's own commits (those after the commit "
+                      "it was built on) onto the updated base", text)
+        self.assertIn("a rebase drops merge commits, so check that changes made in a merge survive", text)
+        self.assertRegex(text, r"update that pull request's branch, retarget the pull request to that base, "
+                               r"and restack the parts after it")
+        self.assertNotIn("git push", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
@@ -222,6 +222,15 @@ class ReviewPrLimitTest(unittest.TestCase):
         body = client.reviews[0][0]
         self.assertIn(f"the diff of the files it reviews is at least {whole_diff_chars(files):,} characters", body)
         self.assertIn("past the diff budget", body)
+
+    def test_a_short_patch_the_scope_leaves_out_does_not_make_the_size_a_floor(self) -> None:
+        # README.md (documentation, left out) carries 1 of its 5,000 counted lines; the reviewed
+        # app.py patch is whole: the size of the reviewed files is exact.
+        app = _file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")
+        client, _ = self.run_review([app, _file("README.md", additions=5000)], max_diff_chars=10000)
+        body = client.reviews[0][0]
+        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars([app]):,} characters", body)
+        self.assertNotIn("at least", body)
 
     def test_a_file_github_sent_no_patch_for_asks_for_a_part_of_its_own(self) -> None:
         client, _ = self.run_review([_file("app.py"), _file("huge.sql", patch=None, additions=5000)], max_diff_chars=180000)

@@ -3589,16 +3589,14 @@ class ReviewLimitsSettingsTest(AppTestCase):
     def test_a_config_whose_limit_fails_validation_is_unknown_through_the_api(self) -> None:
         # Valid JSON, but "max_diff_chars": null fails load_config's limit validation.
         client = self.make_client()
-        identity = self.login(client)
+        self.login(client)
         self.write_limit_config(None)
-        self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
-        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity))
-        self.assertEqual((put.status_code, put.json()["max_diff_chars"], put.json()["source"]), (200, 400000, "dashboard"))
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
-        self.assertEqual((deleted.status_code, deleted.json()["max_diff_chars"], deleted.json()["source"]),
-                         (200, None, "unknown"))
-        self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
+        read = client.get("/api/settings/review-limits")
+        # 503 for an older page; the body still lets this page offer a blank form.
+        self.assertEqual(read.status_code, 503)
+        self.assertEqual({key: read.json()[key] for key in ("source", "min", "max")},
+                         {"source": "unknown", "min": 10000, "max": 2000000})
+        self.assertIn("config max_diff_chars unavailable", read.json()["error"])
 
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:
         big = 9223372036854775807

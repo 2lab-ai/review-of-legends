@@ -365,6 +365,10 @@ export function syncLimitForm(form, { busy = false } = {}) {
     error.textContent = form.error ?? '';
     error.hidden = !form.error;
   }
+  // Typing retires the last change's notice (limits-handlers.js editLimitDraft): a warning
+  // such as "reload before saving again" must not stay beside a Save it no longer governs.
+  const notice = document.getElementById('limits-notice');
+  if (notice) notice.hidden = true;
 }
 
 /** How many characters of diff the agents read: the value in effect, its
@@ -384,12 +388,14 @@ export function renderLimitSettings({
     el('p', { class: 'prose prose--quiet', text: LIMITS_NOTE }),
   ];
   if (model.error) body.push(errorNotice(model.error, onReload));
-  if (model.notice) body.push(el('div', { class: 'notice', role: 'status' }, [el('span', { text: model.notice })]));
+  if (model.notice) body.push(el('div', { class: 'notice', role: 'status', id: 'limits-notice' }, [el('span', { text: model.notice })]));
   if (limits) {
     if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));
     body.push(el('div', { class: 'fields' }, [
       // Last known: a change since could not be read back (limits-handlers.js).
-      field('Diff the agents read, at most', `${formatChars(limits.maxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`, { mono: true }),
+      field('Diff the agents read, at most', limits.maxDiffCharsText
+        ? `${formatChars(limits.maxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`
+        : 'not known', { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
         ? field('Config default', limits.configMaxDiffCharsText

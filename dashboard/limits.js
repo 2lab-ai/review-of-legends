@@ -62,19 +62,21 @@ export function describeLimitSource(limits, now = Date.now()) {
     return `set on this dashboard${who}${when}`;
   }
   if (limits.source === 'config') return 'from config/reviewer.json (max_diff_chars)';
+  if (limits.source === 'unknown') return 'config/reviewer.json could not be read, and no dashboard value is set';
   return 'the built-in default (config/reviewer.json sets none)';
 }
 
 /** The draft in the field: what the admin typed (even ''), else (null) the value in effect. */
 export function limitDraft(model) {
-  return model.draft ?? (model.limits ? model.limits.maxDiffCharsText : '');
+  return model.draft ?? ((model.limits && model.limits.maxDiffCharsText) || '');
 }
 
 /** Whether Save stays off over a last-known value: the field filled it in by itself, or
- *  the draft is a save that landed and was not read back (limits-handlers.js). Typing a
- *  value (even the same number) or a successful read lifts it. */
+ *  the draft is a save the server answered and no read has shown since (limits-handlers.js
+ *  `change.blocksResend`). Typing a value (even the same number) or a successful read lifts it. */
 export function saveBlocked(model) {
-  return !!model.limits && model.limits.lastKnown && (model.draft === null || !!model.resendBlocked);
+  return !!model.limits && model.limits.lastKnown
+    && (model.draft === null || (!!model.change && model.change.blocksResend));
 }
 
 /** The typed draft, checked as the server will: a whole number in range.
@@ -118,12 +120,12 @@ function replacedSince(limits) {
   return `another value is in effect now: ${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource(limits)}.`;
 }
 
-/** What a save did, judged against `limits` (the server's answer or a read after it):
+/** What a save did, judged against `limits` (a known answer or read; limits-handlers.js
+ *  checks `known` first):
  *  `{ confirmed, notice }`. `confirmed` (that value in effect, from the dashboard)
  *  settles the save and hands the field back to the server value. `landed`: the server
  *  acknowledged this very write, so a different value means another admin wrote since. */
 export function saveOutcome(limits, value, landed = false) {
-  if (!limits.known) return { confirmed: false, notice: UNCONFIRMED_PENDING_NOTICE };
   if (limits.source === 'dashboard' && limits.maxDiffCharsText === String(value)) {
     return { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' };
   }
@@ -137,7 +139,6 @@ export function saveOutcome(limits, value, landed = false) {
 
 /** What a reset did (as saveOutcome). */
 export function resetOutcome(limits, landed = false) {
-  if (!limits.known) return { confirmed: false, notice: UNCONFIRMED_PENDING_NOTICE };
   if (limits.source !== 'dashboard') {
     return { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' };
   }

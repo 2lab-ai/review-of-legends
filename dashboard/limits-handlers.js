@@ -2,6 +2,7 @@
  *  (test-limits.mjs). The app supplies its current model, render scheduling and
  *  session error handling; only HTTP is faked in the tests. */
 import { createAdminListSync } from './admins.js';
+import { createCoalescer } from './api.js';
 import {
   PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, UNVERIFIED_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome,
   saveBlocked, saveOutcome,
@@ -10,16 +11,23 @@ import { syncLimitForm } from './view-settings.js';
 
 /** `draft: null` follows the server; `requested` includes failed reads. `saving` lasts
  *  through the read after a write's answer; `change` survives a failed read until a
- *  successful read or an edit; `resendBlocked`: the draft is a save that landed and was
- *  not read back. `sync` orders reads against write answers via admins.js. */
+ *  successful read or an edit. `sync` orders reads against write answers via admins.js. */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
-    resendBlocked: false, requested: false, sync: createAdminListSync(),
+    requested: false, sync: createAdminListSync(),
   };
 }
 
-export function createLimitHandlers({ getModel, api, render, handleError }) {
+/** The 503 a read answers when the config cannot be read and no dashboard value decides
+ *  (dashboard_web.py): no value in effect, but a dashboard value can still be set. */
+function configUnreadable(error) {
+  return !!error && error.status === 503 && !!error.body && error.body.source === 'unknown';
+}
+
+/** `coalescer`: createCoalescer options for `refresher`, the coalesced refresh app.js
+ *  schedules on a setting event or a stream resync. */
+export function createLimitHandlers({ getModel, api, render, handleError, coalescer = {} }) {
   /** Show a read as in effect. The first one after a save or reset (failed or
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
@@ -29,7 +37,6 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     const shown = model.limits;
     model.limits = limits;
     model.loaded = true;
-    model.resendBlocked = false;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -84,7 +91,12 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       }
     } catch (error) {
       // A stale read's failure still reaches session handling (401), not the model.
-      handleError(error, current() ? unconfirmed : () => {});
+      handleError(error, current() ? (described) => {
+        unconfirmed(described);
+        // Nothing read yet and nothing in effect to show: a blank form (Use config off),
+        // since a dashboard value decides without the config.
+        if (!model.limits && configUnreadable(error)) model.limits = projectLimits(error.body);
+      } : () => {});
     } finally {
       model.loading = false;
       if (settling) model.saving = null;
@@ -106,7 +118,6 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     model.draft = value;
     model.notice = null;
     model.change = null;
-    model.resendBlocked = false;
     if (!model.limits) return;
     syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null });
   }
@@ -129,15 +140,18 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       // does, the form stays busy, the value on screen (from before this write) is
       // last known, and the notice names no value.
       const answer = projectLimits(await request());
-      // Landed: the answer shows this write, or says the value in effect is "unknown",
-      // which the server answers only after a write when the config cannot be read.
-      const landed = outcome(answer, false).confirmed || answer.source === 'unknown';
+      // Landed: the answer shows this write, or, for a reset, says the value in effect is
+      // "unknown" (the server's answer to a DELETE when the config cannot be read; a PUT
+      // always names its own value, so "unknown" there proves nothing).
+      const landed = (saving === 'reset' && answer.source === 'unknown')
+        || (answer.known && outcome(answer, false).confirmed);
       model.change = {
         judge: (limits) => outcome(limits, landed),
         unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
+        // Any answered save may have been written: until a read shows what is in effect
+        // (or the admin edits), its draft is not sent again.
+        blocksResend: saving === 'save',
       };
-      // Until a read says otherwise, Save does not resend a draft that already landed.
-      model.resendBlocked = landed && saving === 'save';
       model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
       readNow = model.sync.applyMutation();
@@ -175,5 +189,7 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
   }
 
-  return { loadLimitSettings, refreshLimitSettings, editLimitDraft, saveLimits, resetLimits };
+  const refresher = createCoalescer(() => refreshLimitSettings(), coalescer);
+
+  return { loadLimitSettings, refreshLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
 }
