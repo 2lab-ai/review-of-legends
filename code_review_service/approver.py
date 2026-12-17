@@ -593,6 +593,59 @@ def _take_back_head(
 SCOPE_RETRY_DELAYS = (2.0, 5.0)
 
 
+def _rate_limited(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+
+
+def _scope_at_base(
+    current: Dict[str, Any], current_pr: Callable[[], Dict[str, Any]], head_sha: str, scope_base: str,
+    scope_holds: Callable[[str], bool], log: Callable[[str], None], prefix: str,
+) -> Tuple[str, str]:
+    """Whether the review scope at the pull request's base (in ``current``) is the one the review used.
+
+    ``("same", "")``; ``("moved", note)`` when the head moved on meanwhile; or
+    ``("changed", note)`` for a scope found different, and for one still
+    unknown after the retries: unknown is not the same scope, and an approval
+    of this head would stand unchecked (a retrigger approves again). Each retry
+    reads the pull request again, so it checks the base the pull request has
+    then: a base GitHub did not name is read again, and a base that moves
+    during the check is unknown, since the checks before this one were made
+    for another. A rate limit is not retried here: its window is longer than
+    the waits.
+    """
+    base = str((current.get("base") or {}).get("sha") or "")
+    unknown = ""
+    for attempt, delay in enumerate((*SCOPE_RETRY_DELAYS, None)):
+        if attempt:
+            again = current_pr()
+            if _head(again) != head_sha or again.get("state") not in (None, "open"):
+                return "moved", "Not approved: the pull request moved on during the scope check (new head, closed or merged)."
+            again_base = str((again.get("base") or {}).get("sha") or "")
+            if base and again_base and again_base != base:
+                unknown = "the pull request's base moved again while its review scope was being read"
+                break
+            base = base or again_base
+        if not base:
+            unknown = "GitHub did not name the pull request's base commit"
+        elif base == scope_base:
+            return "same", ""
+        else:
+            try:
+                if scope_holds(base):
+                    return "same", ""
+                return "changed", ("Not approved: the pull request's base moved since this review, and the "
+                                   "repository's review scope there is not the one this review used.")
+            except Exception as exc:  # noqa: BLE001 - unknown: retried, then taken as changed
+                log(f"{prefix}: WARNING the review scope at {base[:12]} could not be read: {exc}")
+                unknown = f"the repository's review scope at the new base {base[:12]} could not be read ({str(exc)[:200]})"
+                if _rate_limited(exc):
+                    break
+        if delay is not None:
+            time.sleep(delay)
+    return "changed", f"Not approved: {unknown}; retrigger the review to approve it."
+
+
 def _head(pr: Dict[str, Any]) -> str:
     return str(((pr.get("head") or {}).get("sha")) or "")
 
@@ -746,26 +799,10 @@ def _settle(
                                "Not approved: the pull request's base moved since this review read a file "
                                "from the diff of the old base.")
     if scope_base and scope_holds is not None and current_base != scope_base:
-        # Unknown is not the same scope. An approval of this head stands only where the
-        # scope is read and found the same: a base GitHub does not name, or a scope read
-        # that still fails after the retries, takes it back like a changed scope (nothing
-        # would check it again for this head; a retrigger approves again).
-        holds, unknown = False, "the pull request's base commit could not be read"
-        if current_base:
-            for delay in (*SCOPE_RETRY_DELAYS, None):
-                try:
-                    holds, unknown = scope_holds(current_base), ""
-                    break
-                except Exception as exc:  # noqa: BLE001 - unknown, retried, then taken as changed
-                    log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc}")
-                    unknown = (f"the repository's review scope at the new base {current_base[:12]} could not be "
-                               f"read ({str(exc)[:200]})")
-                    if delay is not None:
-                        time.sleep(delay)
-        if not holds:
-            note = (f"Not approved: {unknown}; retrigger the review to approve it." if unknown else
-                    "Not approved: the pull request's base moved since this review, and the repository's review "
-                    "scope there is not the one this review used.")
+        outcome, note = _scope_at_base(current, current_pr, head_sha, scope_base, scope_holds, log, prefix)
+        if outcome == "moved":
+            return note
+        if outcome == "changed":
             return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's

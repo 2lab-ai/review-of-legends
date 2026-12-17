@@ -290,10 +290,11 @@ def has_generated_header(
     side it needs has the notice or is past the header (hunks come in
     ascending order, so no later line can be in it), or one has neither.
     """
-    need_before = removed or (base_only and not new_file)
-    need_after = not removed
+    # A side the answer does not need starts out satisfied.
+    before = not (removed or (base_only and not new_file))
+    after = removed
     old_line = new_line = 0
-    in_hunk = before = after = False
+    in_hunk = False
     # split, not splitlines: a U+2028 inside a diff line must not shift the count.
     for raw in patch.split("\n"):
         hunk = _HUNK.match(raw)
@@ -313,11 +314,9 @@ def has_generated_header(
                 new_line += 1
         else:
             continue
-        sides = ([(before, old_line > first_lines)] if need_before else []) + (
-            [(after, new_line > first_lines)] if need_after else [])
-        if all(found or past for found, past in sides) or any(past and not found for found, past in sides):
+        if (before and after) or (not before and old_line > first_lines) or (not after and new_line > first_lines):
             break
-    return (before or not need_before) and (after or not need_after)
+    return before and after
 
 
 @dataclasses.dataclass(frozen=True)
@@ -345,7 +344,7 @@ def file_reason(file_info: dict[str, Any], settings: ScopeSettings, trust_header
     Order: a secret path always; then the operator's ``exclude``; then
     ``include``, which beats every category; then the categories. With
     ``trust_header`` False a generator's notice in the patch does not make an
-    existing file generated (generated_by_header_only).
+    existing file generated (has_header_only_exclusions).
     """
     path = str(file_info.get("filename") or "")
     previous = str(file_info.get("previous_filename") or "")
@@ -371,8 +370,8 @@ def file_reason(file_info: dict[str, Any], settings: ScopeSettings, trust_header
     return None
 
 
-def generated_by_header_only(scope: Scope, files: Iterable[dict[str, Any]], settings: ScopeSettings) -> list:
-    """The existing files ``scope`` (select_files) left out by a generator's notice alone.
+def has_header_only_exclusions(scope: Scope, files: Iterable[dict[str, Any]], settings: ScopeSettings) -> bool:
+    """Whether ``scope`` (select_files) left an existing file out by a generator's notice alone.
 
     GitHub's patch is three-dot: its old side is the merge base, not the base
     branch now. Such a file is left out only when the two are the same commit
@@ -381,9 +380,8 @@ def generated_by_header_only(scope: Scope, files: Iterable[dict[str, Any]], sett
     out as generated are read again.
     """
     generated = {path for path, reason in scope.excluded if reason == GENERATED}
-    return [file_info for file_info in files
-            if str(file_info.get("filename") or "<unknown>") in generated and file_info.get("status") != "added"
-            and file_reason(file_info, settings, trust_header=False) is None]
+    return any(str(file_info.get("filename") or "<unknown>") in generated and file_info.get("status") != "added"
+               and file_reason(file_info, settings, trust_header=False) is None for file_info in files)
 
 
 def select_files(files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: bool = True) -> Scope:
@@ -506,6 +504,7 @@ JSON_MAX_DEPTH = 100
 #: or escapes inside a string. A character class never backtracks, so the scan
 #: is one linear pass even over an unterminated string.
 _JSON_DEPTH_CHARS = re.compile(r'[\[\]{}"\\]')
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
 def json_text_deeper_than(text: str, limit: int) -> bool:
@@ -521,12 +520,13 @@ def json_text_deeper_than(text: str, limit: int) -> bool:
     valid or not, is left to ``json.loads``, and so is text whose root is not a
     list or an object (``null [[[...``): nothing after a scalar is part of it.
     """
-    if not text.lstrip(" \t\r\n").startswith(("[", "{")):
+    start = _JSON_SPACE.match(text).end()  # an index, not a copy of the text
+    if text[start:start + 1] not in ("[", "{"):
         return False
     depth = 0
     in_string = False
     escaped_at = -1  # the index a backslash in a string escapes
-    for match in _JSON_DEPTH_CHARS.finditer(text):
+    for match in _JSON_DEPTH_CHARS.finditer(text, start):
         at, char = match.start(), match.group()
         if in_string:
             if at == escaped_at:

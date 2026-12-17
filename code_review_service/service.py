@@ -3638,10 +3638,10 @@ def patches_start_at_base(
     The patches are three-dot: their old side is the merge base of the base and
     head, which is the base commit only when the branch is up to date with it.
     Asked only when ``scope`` left a file out by its notice alone
-    (review_scope.generated_by_header_only); an unknown merge base is not the
+    (review_scope.has_header_only_exclusions); an unknown merge base is not the
     base, so such files are then reviewed.
     """
-    if not review_scope.generated_by_header_only(scope, files, settings):
+    if not review_scope.has_header_only_exclusions(scope, files, settings):
         return True
     if not (base_sha and head_sha):
         return False

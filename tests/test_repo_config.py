@@ -92,8 +92,10 @@ class NestingTest(unittest.TestCase):
         self.assertEqual({"exclude_comments": True}, scope.parse_repo_config(nested(100)))
         # Refused before the decoder runs: on 3.14+ it would build values of any depth.
         with mock.patch.object(scope.json, "loads", wraps=json.loads) as loads:
-            with self.assertRaisesRegex(ValueError, "nested too deeply"):
-                scope.parse_repo_config(nested(101))
+            # JSON whitespace before the root is skipped, not taken for a scalar root.
+            for text in (nested(101), "\n \t\r" + nested(101)):
+                with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                    scope.parse_repo_config(text)
             # A member a later duplicate key replaces still counts.
             with self.assertRaisesRegex(ValueError, "nested too deeply"):
                 # 101 levels: past the limit, below the recursion limit of the decoders up to 3.13.
@@ -361,10 +363,16 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         unknown = _Client(files)
         unknown.merge_base.side_effect = svc.ServiceError("GitHub API GET failed: 502")
         self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unknown)[0]["diff"])
-        # Asked only when a notice alone leaves a file out.
+        # Asked only when a notice alone leaves an existing file out: not for a plain PR, and not for
+        # a new file with the notice or an existing one a generated glob names.
         plain = _Client(self.files())
         self.run_review(plain)
         plain.merge_base.assert_not_called()
+        named = _Client([added, _file("ApiClient/Generated/Client.cs", patch=patch), _file("src/B.cs")],
+                        rol_config=json.dumps({"generated": ["ApiClient/Generated/**"]}), merge_base="a" * 40)
+        seen = self.run_review(named)
+        named.merge_base.assert_not_called()
+        self.assertEqual(seen[0]["not_read"], {"src/New.g.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
 
     def test_the_approval_reads_the_scope_at_the_pull_request_s_new_base(self) -> None:
         new_base = "e" * 40
@@ -486,18 +494,14 @@ class RepositoryFileTest(unittest.TestCase):
         self.assertEqual(reads, [65537], "never the whole body")
 
     def test_the_merge_base_comes_from_a_compare_page_without_files(self) -> None:
-        seen = []
         compared = {"merge_base_commit": {"sha": "m" * 40}, "base_commit": {"sha": "b" * 40},
                     "commits": [{"sha": "c" * 40}], "status": "diverged"}
-
-        def urlopen(request, timeout=None):
-            seen.append(request.full_url)
-            return _Response(json.dumps(compared).encode("utf-8"))
-
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen):
+        response = _Response(json.dumps(compared).encode("utf-8"))
+        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
             self.assertEqual("m" * 40, self._client().merge_base("b" * 40, "h" * 40))
-        self.assertEqual(seen, ["https://api.github.com/repos/acme-corp/app/compare/%s...%s?per_page=1&page=2"
-                                % ("b" * 40, "h" * 40)])
+        urlopen.assert_called_once()
+        self.assertEqual("https://api.github.com/repos/acme-corp/app/compare/%s...%s?per_page=1&page=2" % ("b" * 40, "h" * 40),
+                         urlopen.call_args.args[0].full_url)
 
     def test_the_limit_is_in_bytes_not_characters(self) -> None:
         # 21,845 Hangul syllables (3 bytes each) plus one byte: 65,536 bytes, far fewer characters.
