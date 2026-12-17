@@ -377,7 +377,7 @@ def load_config(path: Path) -> dict[str, Any]:
     try:
         contributors.gate_settings(config)
         review_scope.validate(config)
-        review_limits.validate_config(config)
+        review_limits.config_max_diff_chars(config)
         ui_diff.validate(config)
         approver.validate(config)
     except ValueError as exc:
@@ -3660,21 +3660,13 @@ def _diff_chunk_parts(file_info: dict[str, Any]) -> tuple[str, str]:
     return f"diff --git a/{filename} b/{filename}\n# status: {status}\n", patch
 
 
-def _diff_chunk(file_info: dict[str, Any]) -> str:
-    header, patch = _diff_chunk_parts(file_info)
-    return header + patch + "\n"
-
-
 def diff_chars_needed(files: list[dict[str, Any]]) -> int:
     """The characters the agents' diff of ``files`` takes with no limit (diff_and_shown_files).
 
     Counted without building that diff: a pull request sets the size of its own
     patches, and the uncut diff is never needed.
     """
-    total = 0
-    for file_info in files:
-        header, patch = _diff_chunk_parts(file_info)
-        total += len(header) + len(patch) + 1
+    total = sum(len(header) + len(patch) + 1 for header, patch in map(_diff_chunk_parts, files))
     return total + max(len(files) - 1, 0)
 
 
@@ -3689,7 +3681,8 @@ def diff_and_shown_files(files: list[dict[str, Any]], max_chars: int) -> tuple[s
     used = 0
     for file_info in files:
         filename = file_info.get("filename", "<unknown>")
-        chunk = _diff_chunk(file_info)
+        header, patch = _diff_chunk_parts(file_info)
+        chunk = header + patch + "\n"
         if used + len(chunk) > max_chars:
             remaining = max_chars - used
             if remaining > 200:
@@ -4986,7 +4979,7 @@ def build_review_body(
     unplaced: list[Finding] | None = None,
     files_total: int | None = None,
     not_read: list[tuple[str, str]] | None = None,
-    diff_limit: tuple[int, int, str] | None = None,
+    diff_limit: tuple[int, int, str, bool] | None = None,
     repository_config: str = "",
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
@@ -7262,7 +7255,9 @@ def review_pr(
                 log(f"{client.repo} pr #{number}: {repo_config_note}")
             diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
             not_read = review_scope.files_not_read(scope, shown_files)
-            diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source)
+            # A patch GitHub sent short (or not at all) counts only what was sent: the size is then a floor.
+            diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source,
+                          any(review_scope.patch_incomplete(file_info) for file_info in scope.reviewed))
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue

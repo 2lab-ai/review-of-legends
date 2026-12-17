@@ -42,7 +42,7 @@ import {
 } from './authors.js';
 import { cell, el, field, headerCell, replace, statusChip } from './dom.js';
 import { formatTimestamp, relativeTime } from './format.js';
-import { LIMITS_NOTE, describeLimitSource, formatChars, parseLimitDraft } from './limits.js';
+import { LIMITS_NOTE, describeLimitSource, formatChars, limitDraft, parseLimitDraft } from './limits.js';
 import {
   CLAUDE_NOTE,
   MAX_FALLBACKS,
@@ -352,24 +352,19 @@ export function renderRepositorySettings({
   return el('section', { class: 'panel__section', 'aria-labelledby': 'repositories-heading' }, body);
 }
 
-/** Patch the save button and the inline errors while typing, without rebuilding the input. */
-export function syncLimitForm(form, { busy = false, unchanged = false } = {}) {
+/** Patch the save button and the inline error while typing, without rebuilding the input.
+ *  `form` is limits.js parseLimitDraft's answer. */
+export function syncLimitForm(form, { busy = false } = {}) {
   const button = document.getElementById('limits-save');
   if (button) {
-    button.disabled = busy || !form.ok || unchanged;
-    if (!busy) button.textContent = unchanged ? 'Saved' : 'Save limit';
+    button.disabled = busy || !form.ok || form.unchanged;
+    if (!busy) button.textContent = form.unchanged ? 'Saved' : 'Save limit';
   }
-  const errors = document.getElementById('limits-errors');
-  if (errors) {
-    replace(errors, form.errors.map((message) => el('li', { text: message })));
-    errors.hidden = form.errors.length === 0;
+  const error = document.getElementById('limits-errors');
+  if (error) {
+    error.textContent = form.error ?? '';
+    error.hidden = !form.error;
   }
-}
-
-/** Whether the draft names the value already saved on the dashboard. */
-export function limitDraftUnchanged(model) {
-  const parsed = model.limits ? parseLimitDraft(model.draft, model.limits) : null;
-  return !!(parsed && parsed.ok && model.limits.source === 'dashboard' && parsed.value === model.limits.maxDiffChars);
 }
 
 /** How many characters of diff the agents read: the value in effect, its
@@ -393,22 +388,19 @@ export function renderLimitSettings({
   if (limits) {
     if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));
     body.push(el('div', { class: 'fields' }, [
-      field('Diff the agents read, at most', formatChars(limits.maxDiffChars), { mono: true }),
+      field('Diff the agents read, at most', formatChars(limits.maxDiffCharsText), { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
-        ? field('Config default', formatChars(limits.configMaxDiffChars), { mono: true })
+        ? field('Config default', formatChars(limits.configMaxDiffCharsText), { mono: true })
         : null,
     ].filter(Boolean)));
   }
   if (model.loading) body.push(el('p', { class: 'loading', role: 'status', text: 'Loading the review limits...' }));
-  if (readOnly) {
-    if (limits) body.push(el('p', { class: 'prose prose--quiet', text: 'Read-only account: only an admin can change the review limits.' }));
-    return el('section', { class: 'panel__section', 'aria-labelledby': 'limits-heading' }, body);
-  }
-  if (limits) {
+  if (readOnly && limits) body.push(el('p', { class: 'prose prose--quiet', text: 'Read-only account: only an admin can change the review limits.' }));
+  if (!readOnly && limits) {
     const saving = model.saving !== null;
-    const form = parseLimitDraft(model.draft, limits);
-    const unchanged = limitDraftUnchanged(model);
+    const draft = limitDraft(model);
+    const form = parseLimitDraft(draft, limits);
     // Typing patches the button without a render (syncLimitForm): the submit
     // handler judges the draft at submit time, in onSave, never this render's.
     body.push(el('form', { class: 'repo-add', on: { submit: (event) => { event.preventDefault(); onSave(); } } }, [
@@ -420,7 +412,7 @@ export function renderLimitSettings({
           id: 'limits-input',
           type: 'text',
           inputmode: 'numeric',
-          value: model.draft,
+          value: draft,
           autocomplete: 'off',
           spellcheck: 'false',
           readonly: saving,
@@ -431,9 +423,9 @@ export function renderLimitSettings({
           class: 'button button--primary',
           type: 'submit',
           id: 'limits-save',
-          disabled: saving || !form.ok || unchanged,
+          disabled: saving || !form.ok || form.unchanged,
           'aria-busy': model.saving === 'save' ? 'true' : null,
-          text: model.saving === 'save' ? 'Saving...' : unchanged ? 'Saved' : 'Save limit',
+          text: model.saving === 'save' ? 'Saving...' : form.unchanged ? 'Saved' : 'Save limit',
         }),
         limits.source === 'dashboard'
           ? el('button', {
@@ -448,13 +440,11 @@ export function renderLimitSettings({
           })
           : null,
       ]),
-      el('ul', { class: 'policy__errors', id: 'limits-errors', role: 'alert', hidden: form.errors.length === 0 },
-        form.errors.map((message) => el('li', { text: message }))),
+      el('p', { class: 'policy__errors', id: 'limits-errors', role: 'alert', hidden: !form.error, text: form.error ?? '' }),
       el('p', {
         class: 'prose prose--quiet',
         id: 'limits-range',
-        text: `From ${limits.min.toLocaleString('en-US')} to ${limits.max.toLocaleString('en-US')}. `
-          + `The built-in default is ${limits.defaultMaxDiffChars.toLocaleString('en-US')}.`,
+        text: `From ${limits.min.toLocaleString('en-US')} to ${limits.max.toLocaleString('en-US')}.`,
       }),
     ]));
   }

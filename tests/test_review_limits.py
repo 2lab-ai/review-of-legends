@@ -43,15 +43,15 @@ class ValidateTest(unittest.TestCase):
                 limits.validate_stored(bad)
 
     def test_the_config_value_must_be_a_positive_whole_number(self) -> None:
-        limits.validate_config({})
-        limits.validate_config({"max_diff_chars": 400})
+        self.assertEqual(limits.config_max_diff_chars({}), 180000)
+        self.assertEqual(limits.config_max_diff_chars({"max_diff_chars": 400}), 400)
         for bad in ("lots", "", 0, -1, True, 1.5, "0", None, [1]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                limits.validate_config({"max_diff_chars": bad})
+                limits.config_max_diff_chars({"max_diff_chars": bad})
         # What int() read before this setting existed still reads: an upgrade does not break that config.
         for good in ("400000", " 400000 ", "+400_000", 400000.0):
             with self.subTest(good=good):
-                limits.validate_config({"max_diff_chars": good})
+                self.assertEqual(limits.config_max_diff_chars({"max_diff_chars": good}), 400000)
                 self.assertEqual(limits.effective({"max_diff_chars": good}, None), (400000, "config"))
 
 
@@ -68,9 +68,6 @@ class EffectiveTest(unittest.TestCase):
 
 
 class AdviceTest(unittest.TestCase):
-    def test_no_partial_reason_gives_no_advice(self) -> None:
-        self.assertEqual(limits.stacked_pr_advice([], 1000, 180000, "config"), [])
-
     def test_the_budget_names_both_numbers_and_where_the_limit_is_set(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["budget"], 274012, 180000, "dashboard"))
         self.assertIn("the diff of the files it reviews is 274,012 characters and this review reads up to 180,000", text)
@@ -79,12 +76,21 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
         self.assertNotIn("Spread a large file", text)
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
+        # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
+        self.assertIn("If a part is squash-merged, rebase the next part onto the updated base branch", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
         self.assertIn("GitHub does not send the whole diff of a file this large", text)
         self.assertIn("Spread a large file's change over several parts too", text)
-        self.assertNotIn("characters of diff", text)
+        # A part GitHub sends whole is still cut past this deployment's limit.
+        self.assertIn("Keep each part under 180,000 characters of diff.", text)
+        self.assertNotIn("this review reads up to", text, "the cause stays GitHub's alone")
+        self.assertIn("squash-merged", text)
+
+    def test_a_patch_github_cut_short_makes_the_size_a_floor(self) -> None:
+        text = "\n".join(limits.stacked_pr_advice(["budget"], 20142, 10000, "dashboard", at_least=True))
+        self.assertIn("the diff of the files it reviews is at least 20,142 characters", text)
 
     def test_both_limits_name_both_causes_and_both_asks(self) -> None:
         lines = limits.stacked_pr_advice(["cut-patch", "budget"], 274012, 180000, "config")
@@ -187,9 +193,20 @@ class ReviewPrLimitTest(unittest.TestCase):
         self.assertNotIn("x" * 20000, seen[0])
         self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
 
-    def test_a_review_that_read_everything_says_nothing_about_stacking(self) -> None:
+    def test_files_left_out_by_the_scope_alone_bring_no_stacking_advice(self) -> None:
+        # README.md is left out as documentation: not read, yet the review is not partial.
         client, _ = self.run_review([_file("app.py"), _file("README.md")], max_diff_chars=180000)
         self.assertNotIn("stacked", client.reviews[0][0])
+
+    def test_a_patch_github_cut_short_past_the_budget_gives_the_size_as_a_floor(self) -> None:
+        # gen.py's patch carries 1 of the 5,000 lines GitHub counts, and the budget cuts it off:
+        # it is listed as past the budget, yet the size counts only GitHub's short patch.
+        files = [_file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n"),
+                 _file("gen.py", additions=5000)]
+        client, _ = self.run_review(files, max_diff_chars=10000)
+        body = client.reviews[0][0]
+        self.assertIn(f"the diff of the files it reviews is at least {svc.diff_chars_needed(files):,} characters", body)
+        self.assertIn("past the diff budget", body)
 
     def test_a_file_github_sent_no_patch_for_asks_for_a_part_of_its_own(self) -> None:
         client, _ = self.run_review([_file("app.py"), _file("huge.sql", patch=None, additions=5000)], max_diff_chars=180000)

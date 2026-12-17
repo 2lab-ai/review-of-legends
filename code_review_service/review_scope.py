@@ -408,7 +408,7 @@ def files_not_read(scope: Scope, shown: Iterable[str]) -> list:
     for file_info in scope.reviewed:
         path = str(file_info.get("filename") or "<unknown>")
         if path in seen:
-            if _patch_lines(str(file_info.get("patch") or "")) < _changed(file_info):
+            if patch_incomplete(file_info):
                 missing.append((path, CUT_PATCH))
             continue
         if file_info.get("patch"):
@@ -427,6 +427,12 @@ def _changed(file_info: dict[str, Any]) -> int:
         return int(file_info.get("additions") or 0) + int(file_info.get("deletions") or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def patch_incomplete(file_info: dict[str, Any]) -> bool:
+    """Whether GitHub's patch for a file carries fewer added and deleted lines than
+    GitHub counts for it: no patch, or one GitHub cut short."""
+    return _patch_lines(str(file_info.get("patch") or "")) < _changed(file_info)
 
 
 def _patch_lines(patch: str) -> int:

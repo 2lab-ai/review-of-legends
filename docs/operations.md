@@ -413,9 +413,12 @@ into stacked pull requests (smaller parts, each built on the one before it, revi
 order), with the numbers that decided it. Past the diff budget
 it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
 diff of the files it reviews is 274,012 characters and this review reads up to 180,000
-(`max_diff_chars`, config/reviewer.json)*, and asks
-for parts under that limit. For a file GitHub sends no whole patch for, it asks to spread that
-file's change over several parts, so GitHub sends the file's whole diff in each.
+(`max_diff_chars`, config/reviewer.json)*; the size reads *at least* when GitHub sent a reviewed
+file's patch short or not at all, since only what GitHub sent is counted. It always asks for parts
+under that limit. For a file GitHub sends no whole patch for, it also asks to spread that file's
+change over several parts, so GitHub sends the file's whole diff in each. A part that is
+squash-merged is not an ancestor of the next part's branch, so the advice says to rebase the next
+part onto the updated base branch: otherwise its diff holds both parts again.
 
 A name that looks generated or like documentation is not proof: the patterns also leave out code
 named `*.min.js` or `*.md`. Such a file is still named on the review, so the people reading it see
@@ -1610,7 +1613,10 @@ The Settings page's **Review limits** section shows how many characters of diff 
 admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use config** hands it back
 to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
-`DELETE /api/settings/review-limits` (store key `review_limits`). A stored value out of range is
+`DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
+the `GET` (503) instead of showing the config's value; when only the read-back after a `PUT` or
+`DELETE` fails, the answer says the change was saved and gives no value (`source` `unknown`), and the
+page asks for a reload. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.

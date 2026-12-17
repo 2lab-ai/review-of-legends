@@ -87,8 +87,8 @@ import {
 } from './authors.js';
 import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
-import { limitDraftUnchanged, renderSettings, syncAdminForm, syncLimitForm, syncRepositoryForm } from './view-settings.js';
-import { nextLimitDraft, parseLimitDraft, projectLimits, resetLimitNotice, savedLimitNotice } from './limits.js';
+import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
+import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
@@ -163,16 +163,6 @@ function emptyAdmins() {
     owner: null, rows: [], canEdit: false, maxAdded: MAX_ADMINS, storeError: null,
     draft: '', loading: false, saving: null, error: null, actionError: null, notice: null, loaded: false,
     sync: createAdminListSync(),
-  };
-}
-
-/** Review limits on the Settings page: `limits` is the server's answer
- *  (limits.js projectLimits), `draft` what the admin typed, `saving` is
- *  'save' or 'reset' while a change is in flight. */
-function emptyLimits() {
-  return {
-    limits: null, draft: '', draftTouched: false, loading: false, again: false, saving: null, error: null, notice: null,
-    loaded: false,
   };
 }
 
@@ -463,81 +453,9 @@ const {
   getModel: () => state.agents, api, render, handleError, editingPrompt, releasePromptFocus,
 });
 
-function applyLimitsPayload(model, payload) {
-  model.limits = projectLimits(payload);
-  model.draft = nextLimitDraft(model.draft, model.draftTouched, model.limits);
-  model.loaded = true;
-}
-
-async function loadLimitSettings() {
-  const model = state.limits;
-  if (model.loading) {
-    // A refresh asked for while a read is in flight reads once more after it.
-    model.again = true;
-    return;
-  }
-  model.again = false;
-  model.loading = true;
-  model.error = null;
-  render();
-  try {
-    applyLimitsPayload(model, await api.reviewLimits());
-  } catch (error) {
-    handleError(error, (described) => {
-      model.error = described;
-    });
-  } finally {
-    model.loading = false;
-    render();
-  }
-  if (model.again && state.limits === model) loadLimitSettings();
-}
-
-function editLimitDraft(value) {
-  const model = state.limits;
-  model.draft = value;
-  model.draftTouched = true;
-  model.notice = null;
-  if (!model.limits) return;
-  syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null, unchanged: limitDraftUnchanged(model) });
-}
-
-async function changeLimits(saving, request, noticeFor) {
-  const model = state.limits;
-  if (model.saving) return;
-  model.saving = saving;
-  model.error = null;
-  model.notice = null;
-  render();
-  try {
-    const payload = await request();
-    model.draftTouched = false;
-    applyLimitsPayload(model, payload);
-    model.notice = noticeFor(model.limits);
-  } catch (error) {
-    handleError(error, (described) => {
-      model.error = described;
-    });
-  } finally {
-    model.saving = null;
-    render();
-  }
-}
-
-function saveLimits() {
-  const model = state.limits;
-  const parsed = model.limits ? parseLimitDraft(model.draft, model.limits) : null;
-  // Judged now, not at render: typing changes the draft without a render.
-  if (!parsed || !parsed.ok || model.saving || limitDraftUnchanged(model)) {
-    if (parsed && !parsed.ok) syncLimitForm(parsed, { busy: model.saving !== null });
-    return;
-  }
-  changeLimits('save', () => api.putReviewLimits({ max_diff_chars: parsed.value }), (limits) => savedLimitNotice(limits, parsed.value));
-}
-
-function resetLimits() {
-  changeLimits('reset', () => api.deleteReviewLimits(), (limits) => resetLimitNotice(limits));
-}
+const { loadLimitSettings, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
+  getModel: () => state.limits, api, render, handleError,
+});
 
 function applyRepositoryPayload(model, payload) {
   const projected = projectRepositorySettings(payload);
