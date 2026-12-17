@@ -210,7 +210,9 @@ describe('review limits section', () => {
 /** The real handlers on a model, an api whose every call waits for the test to answer it,
  *  the session error handling of app.js (errors.js), and a render that rebuilds the
  *  section as app.js does. */
-function harness(initial = null, { clockCoalescer = false } = {}) {
+/** `abortRejects: false`: an aborted request still answers (as one already on its way would),
+ *  to show that a superseded read's answer is ignored anyway. */
+function harness(initial = null, { clockCoalescer = false, abortRejects = true } = {}) {
   const calls = [];
   const api = {};
   for (const method of ['reviewLimits', 'putReviewLimits', 'deleteReviewLimits']) {
@@ -218,7 +220,9 @@ function harness(initial = null, { clockCoalescer = false } = {}) {
       calls.push({ method, args, resolve, reject });
       // Like fetch: an aborted request rejects (ApiClient turns that into status 0).
       const signal = args[0] && args[0].signal;
-      if (signal) signal.addEventListener('abort', () => reject(new ApiError(0, { message: 'aborted', code: 'network' })));
+      if (signal && abortRejects) {
+        signal.addEventListener('abort', () => reject(new ApiError(0, { message: 'aborted', code: 'network' })));
+      }
     });
   }
   const model = emptyLimitsModel();
@@ -773,9 +777,6 @@ describe('review limits handlers', () => {
     advance(20000); // A's read is given up: the form is free again
     await settle();
     typeAndSubmit(tree(), '550000'); // save B
-    assert.equal(model.saving, 'save');
-    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // too late: A's read was aborted
-    await settle();
     assert.equal(model.saving, 'save', 'B is still in flight');
     handlers.saveLimits();
     handlers.resetLimits();
@@ -937,8 +938,48 @@ describe('review limits handlers', () => {
     assert.doesNotMatch(model.notice, /another value/);
   });
 
+  it('a read that takes over the verification aborts it, and the write\'s 20 s still bound the wait', async () => {
+    const { named, model, handlers, advance, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    advance(19000);
+    handlers.refresher.schedule(); // a setting event 19 s after the answer
+    await settle();
+    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, true, 'the verification read it replaces is aborted');
+    advance(1000); // 20 s after the answer: the wait ends, the event's read goes on
+    await settle();
+    assert.equal(model.saving, null);
+    assert.equal(model.notice, UNVERIFIED_NOTICE.save);
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.match(model.notice, /^Limit saved. The next review attempt/, 'and it still settles the save');
+  });
+
+  it('a stale answer delivered while the next save is verifying changes nothing', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD, { abortRejects: false });
+    typeAndSubmit(tree(), '500000'); // save A
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    handlers.refresher.schedule(); // a newer read settles A while A's verification read is pending
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.saving, null);
+    typeAndSubmit(tree(), '550000'); // save B
+    named('putReviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
+    await settle();
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 300000 }); // A's original read, at last
+    await settle();
+    assert.equal(model.saving, 'save', 'B is still verifying');
+    assert.equal(model.limits.maxDiffCharsText, '500000', 'A\'s late answer is not shown');
+    named('reviewLimits')[2].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
+    await settle();
+    assert.equal(model.saving, null);
+    assert.equal(model.limits.maxDiffCharsText, '550000');
+  });
+
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {
-    const { named, model, handlers, sessionErrors, tree } = harness(DASHBOARD);
+    const { named, model, handlers, sessionErrors, tree } = harness(DASHBOARD, { abortRejects: false });
     handlers.loadLimitSettings(); // in flight when the save answers
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
@@ -1026,6 +1067,7 @@ describe('review limits handlers', () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    assert.deepEqual(named('deleteReviewLimits')[0].args, [{ acknowledgement: true }], 'Use config opts in');
     // The config changed between the two requests: the read, not the acknowledgement, is shown.
     named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();

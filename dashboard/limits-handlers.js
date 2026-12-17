@@ -13,7 +13,8 @@ import { syncLimitForm } from './view-settings.js';
 export const READ_SECONDS = 20;
 
 /** `draft: null` follows the server. `saving` lasts through the read after a write's
- *  answer; `verifying` is that write's change, freed by the newest read when it ends.
+ *  answer, at most READ_SECONDS from that answer: `verifying` is that write's change (with
+ *  its own deadline `timer`), freed by the newest read when it ends or by that deadline.
  *  `change` survives a failed read until a successful read or an edit. Only the newest
  *  read applies (`readGeneration`, which also says a read was ever asked for). At most
  *  one ordinary read (Reload, a setting event, opening the page) runs at a time
@@ -24,7 +25,7 @@ export const READ_SECONDS = 20;
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    change: null, verifying: null, readGeneration: 0, ordinaryRead: false, readAgain: false,
+    change: null, verifying: null, readGeneration: 0, ordinaryRead: false, readAgain: false, readAbort: null,
   };
 }
 
@@ -70,8 +71,9 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.error = error;
   }
 
-  /** The wait after a write's answer is over (its read ended). */
+  /** The wait after a write's answer is over (the newest read ended, or the write's deadline came). */
   function release(model) {
+    if (model.verifying) timers.clearTimeout(model.verifying.timer); // a no-op once it fired
     model.verifying = null;
     model.saving = null;
   }
@@ -90,19 +92,20 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     const generation = ++model.readGeneration;
     const current = () => getModel() === model && generation === model.readGeneration;
     if (ordinary) model.ordinaryRead = true;
+    // The read this one replaces (an ordinary one behind which the read after a write did
+    // not wait, or the read after a write that an event's read takes over) is aborted:
+    // its answer would not apply, and the tab keeps one request in flight.
+    if (model.readAbort) model.readAbort.abort('superseded');
     // Every read ends within READ_SECONDS: past it, it is aborted and fails.
-    const abort = typeof AbortController === 'function' ? new AbortController() : null;
-    let timedOut = false;
-    const deadline = timers.setTimeout(() => {
-      timedOut = true;
-      if (abort) abort.abort();
-    }, READ_SECONDS * 1000);
+    const abort = new AbortController();
+    model.readAbort = abort;
+    const deadline = timers.setTimeout(() => abort.abort('timeout'), READ_SECONDS * 1000);
     // The last read's error (and its Reload) stays until this read answers: a retry that
     // stalls too must leave a way to retry.
     model.loading = true;
     render();
     try {
-      const payload = await api.reviewLimits({ signal: abort ? abort.signal : null });
+      const payload = await api.reviewLimits({ signal: abort.signal });
       if (current()) {
         const limits = projectLimits(payload);
         if (limits.known) {
@@ -118,7 +121,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
         }
       }
     } catch (error) {
-      if (timedOut) {
+      if (abort.signal.aborted && abort.signal.reason === 'timeout') {
         if (current()) unconfirmed(model, STALLED_READ);
         return;
       }
@@ -143,7 +146,10 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       } : () => {});
     } finally {
       timers.clearTimeout(deadline);
-      if (generation === model.readGeneration) model.loading = false;
+      if (generation === model.readGeneration) {
+        model.loading = false;
+        model.readAbort = null;
+      }
       // The newest read ends a write's wait, whatever it found. A later write cannot be
       // released by it: until its answer it has no `verifying`, and its answer starts a
       // newer read.
@@ -209,6 +215,14 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     };
     model.change = change;
     model.verifying = change;
+    // The write's own deadline, from its answer: a read that takes over later (a setting
+    // event's) does not extend the wait.
+    change.timer = timers.setTimeout(() => {
+      if (getModel() !== model || model.verifying !== change) return;
+      release(model);
+      unconfirmed(model, STALLED_READ);
+      render();
+    }, READ_SECONDS * 1000);
     model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
     if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
     // At once, even while an ordinary read runs: reads in flight are older than this

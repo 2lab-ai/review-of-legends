@@ -7256,11 +7256,12 @@ def review_pr(
             diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
             not_read = review_scope.files_not_read(scope, shown_files)
             # A file past the budget whose patch GitHub sent short counts only what was sent: the size
-            # is then a floor. (A short patch the agents saw is already a cut-patch or no-patch reason.)
+            # is then a floor. A cut-patch or no-patch reason already makes it one, so no scan then.
             past_budget = {path for path, reason in not_read if reason == review_scope.BUDGET}
+            floor = any(reason in (review_scope.CUT_PATCH, review_scope.NO_PATCH) for _, reason in not_read)
             diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source,
-                          any(review_scope.patch_incomplete(file_info) for file_info in scope.reviewed
-                              if str(file_info.get("filename") or "<unknown>") in past_budget))
+                          not floor and any(review_scope.patch_incomplete(file_info) for file_info in scope.reviewed
+                                            if str(file_info.get("filename") or "<unknown>") in past_budget))
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue

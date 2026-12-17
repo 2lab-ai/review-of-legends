@@ -3456,6 +3456,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual((payload["max_diff_chars"], payload["source"]), (180000, "default"))
 
     def test_put_stores_the_value_and_delete_hands_it_back_to_the_config(self) -> None:
+        self.write_limit_config(250000)
         client = self.make_client()
         identity = self.login(client)
         response = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
@@ -3471,8 +3472,9 @@ class ReviewLimitsSettingsTest(AppTestCase):
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
+        self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         fresh = client.get("/api/settings/review-limits").json()
-        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (180000, "default"))
+        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"))
 
     def test_a_page_from_before_acknowledgement_answers_must_reload_to_write(self) -> None:
         # An older page takes a PUT answer as the value in effect and never reads again: it may
@@ -3516,19 +3518,6 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(client.delete("/api/settings/review-limits", headers=bad_origin).status_code, 403)
         self.assertEqual(self.store.calls_named("set_setting"), [])
         self.assertEqual(self.store.calls_named("delete_setting"), [])
-
-    def test_delete_hands_the_value_back_to_the_config_on_a_fresh_read(self) -> None:
-        self.write_limit_config(250000)
-        client = self.make_client()
-        identity = self.login(client)
-        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.limits_headers(identity))
-        self.assertEqual((put.json()["max_diff_chars"], put.json()["source"]), (400000, "dashboard"))
-        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
-        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
-        fresh = client.get("/api/settings/review-limits").json()
-        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"))
-        self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
 
     def test_a_store_that_cannot_be_read_never_reports_the_config_value_as_in_effect(self) -> None:
         class Unreadable(FakeDashboardStore):

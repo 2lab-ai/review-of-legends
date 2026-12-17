@@ -1625,9 +1625,10 @@ last-known override may have been replaced already. A `PUT` or `DELETE` answers 
 did (a `DELETE` with `source` `unknown`), reading neither the store nor the config after it; the
 page takes that answer as an acknowledgement, starts a read at once, and keeps the form busy until
 that read says which limit is in effect (at most 20 seconds; then it asks for a reload and does not
-send the write again). A `GET` reads the config before the store. A page runs at most two reads at once (one
-ordinary read, queued behind any in flight, and the read after a write) and gives each up after 20
-seconds. The page sends `X-Limits-Answer: write`
+send the write again). A `GET` reads the config before the store. A page keeps one read in flight: an ordinary
+read (Reload, a setting event, opening Settings) waits behind one in flight, the read after a write
+does not and aborts it, and a read that takes over another aborts that one; each read is given up
+after 20 seconds, and the form waits at most 20 seconds from a write's answer. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as
 the value in effect) gets 409 and a request to reload. When the config cannot be read and no
 dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page

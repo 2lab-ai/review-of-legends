@@ -233,6 +233,23 @@ class ReviewPrLimitTest(unittest.TestCase):
         self.assertIn(f"the diff of the files it reviews is {whole_diff_chars([app]):,} characters", body)
         self.assertNotIn("at least", body)
 
+    def test_a_known_floor_skips_scanning_the_patches_past_the_budget(self) -> None:
+        # huge.sql has no patch (a no-patch reason: the size is a floor already), so the
+        # patches past the budget are not scanned for it.
+        scanned: list = []
+        real = scope.patch_incomplete
+
+        def counting(file_info):
+            scanned.append(file_info.get("filename"))
+            return real(file_info)
+
+        files = [_file("huge.sql", patch=None, additions=5000),
+                 _file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")]
+        with mock.patch.object(scope, "patch_incomplete", side_effect=counting):
+            client, _ = self.run_review(files, max_diff_chars=10000)
+        self.assertNotIn("app.py", scanned, "app.py is past the budget: only the floor scan would read it")
+        self.assertIn("is at least", client.reviews[0][0])
+
     def test_a_file_github_sent_no_patch_for_asks_for_a_part_of_its_own(self) -> None:
         client, _ = self.run_review([_file("app.py"), _file("huge.sql", patch=None, additions=5000)], max_diff_chars=180000)
         body = client.reviews[0][0]
