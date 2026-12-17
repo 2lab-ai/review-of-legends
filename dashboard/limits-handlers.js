@@ -13,23 +13,17 @@ import { syncLimitForm } from './view-settings.js';
 export const VERIFY_SECONDS = 20;
 
 /** `draft: null` follows the server. `saving` lasts through the read after a write's
- *  answer (at most VERIFY_SECONDS): `verifying` is that write's change, and only a read
- *  started for it frees the form. `change` survives a failed read until a successful
- *  read or an edit. Only the newest read applies (`readGeneration`, which also says a
- *  read was ever asked for); a write's answer starts one, so no older read outlives it.
- *  `errorFrom`: whether `error` came from a read or a write (a read clears only its own). */
+ *  answer (at most VERIFY_SECONDS): `verifying` is that write's change (with its deadline
+ *  `timer`), and only a read started for it frees the form. `change` survives a failed
+ *  read until a successful read or an edit. Only the newest read applies
+ *  (`readGeneration`, which also says a read was ever asked for); a write's answer starts
+ *  one, so no older read outlives it. `error` is a read's (with Reload; it stays until a
+ *  read answers), `actionError` a failed save's or reset's (until the next one). */
 export function emptyLimitsModel() {
   return {
-    limits: null, draft: null, loading: false, saving: null, error: null, errorFrom: null, notice: null, loaded: false,
-    change: null, verifying: null, readGeneration: 0, verifyTimer: null,
+    limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
+    loaded: false, change: null, verifying: null, readGeneration: 0,
   };
-}
-
-/** A read's error replaces only a read's: a failed save's stays until the next change. */
-function setReadError(model, error) {
-  if (error === null && model.errorFrom !== 'read') return;
-  model.error = error;
-  model.errorFrom = error === null ? null : 'read';
 }
 
 const STALLED_READ = {
@@ -72,15 +66,15 @@ export function createLimitHandlers({
    *  as "Saved"). A notice about the value in effect no longer holds; a write that landed
    *  is still said, naming no value. The error says what went wrong, with Reload. */
   function unconfirmed(model, error) {
-    if (model.limits) model.limits = { ...model.limits, lastKnown: true };
+    // (Any "no override" an earlier read found may be out of date now.)
+    if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
     model.notice = model.change ? model.change.unverified : null;
-    setReadError(model, error);
+    model.error = error;
   }
 
   /** The wait after a write's answer is over (its read ended, or took too long). */
   function release(model) {
-    if (model.verifyTimer !== null) timers.clearTimeout(model.verifyTimer);
-    model.verifyTimer = null;
+    if (model.verifying && model.verifying.timer !== null) timers.clearTimeout(model.verifying.timer);
     model.verifying = null;
     model.saving = null;
   }
@@ -95,8 +89,9 @@ export function createLimitHandlers({
     // it finds), but only for that write: a later write, after the deadline freed the
     // form, is not this read's to release.
     const verifies = model.verifying;
+    // The last read's error (and its Reload) stays until this read answers: a retry that
+    // stalls too must leave a way to retry.
     model.loading = true;
-    setReadError(model, null);
     render();
     try {
       const payload = await api.reviewLimits();
@@ -104,7 +99,7 @@ export function createLimitHandlers({
         const limits = projectLimits(payload);
         if (limits.known) {
           showInEffect(model, limits);
-          setReadError(model, null);
+          model.error = null;
         } else {
           unconfirmed(model, {
             title: 'The review limit in effect could not be read',
@@ -120,10 +115,16 @@ export function createLimitHandlers({
         if (error.status === 503 && error.body && error.body.source === 'unknown') {
           // The config cannot be read, and the store has no dashboard value
           // (dashboard_web.py): a read all the same. It settles a pending change and
-          // shows a blank form (Use config off; a dashboard value decides without the
-          // config); only the count in effect stays unknown. Its diagnostic is the error.
-          showInEffect(model, { ...projectLimits(error.body), error: null });
-          setReadError(model, described);
+          // offers the form (Use config off; a dashboard value decides without the
+          // config); only the count in effect stays unknown: a config or default count
+          // shown before stays, marked last known (not saved blind), else the field is
+          // blank (a dashboard count is known to be gone). Its diagnostic is the error.
+          const previous = model.limits && model.limits.source !== 'dashboard' && model.limits.maxDiffCharsText;
+          showInEffect(model, {
+            ...projectLimits(error.body), error: null, noOverride: true,
+            ...(previous ? { maxDiffCharsText: previous, lastKnown: true } : {}),
+          });
+          model.error = described;
         } else {
           unconfirmed(model, described);
         }
@@ -150,8 +151,7 @@ export function createLimitHandlers({
     const model = getModel();
     if (model.saving) return;
     model.saving = saving;
-    model.error = null;
-    model.errorFrom = null;
+    model.actionError = null;
     model.notice = null;
     model.change = null;
     render();
@@ -169,6 +169,7 @@ export function createLimitHandlers({
       const landed = (saving === 'reset' && answer.source === 'unknown')
         || (answer.known && outcome(answer, false).confirmed);
       const change = {
+        timer: null,
         judge: (limits) => outcome(limits, landed),
         unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
         // Any answered save may have been written: until a read shows what is in effect
@@ -178,20 +179,19 @@ export function createLimitHandlers({
       model.change = change;
       model.verifying = change;
       model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
-      if (model.limits) model.limits = { ...model.limits, lastKnown: true };
+      if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
       answered = true;
-      model.verifyTimer = timers.setTimeout(() => {
-        model.verifyTimer = null;
+      change.timer = timers.setTimeout(() => {
+        change.timer = null;
         if (getModel() !== model || model.verifying !== change) return;
         release(model);
         unconfirmed(model, STALLED_READ);
         render();
       }, VERIFY_SECONDS * 1000);
     } catch (error) {
-      // The draft stays for another try; a read that succeeds meanwhile keeps this error.
+      // The draft stays for another try; reads (failing or not) leave this error alone.
       handleError(error, (described) => {
-        model.error = described;
-        model.errorFrom = 'write';
+        model.actionError = described;
       });
     } finally {
       // Answered: the read that follows frees the form. Failed: nothing changed.

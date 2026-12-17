@@ -1991,18 +1991,11 @@ def create_app(
 
     # ----------------------------------------------------------- review limits
     # How many characters of diff the agents read (store key review_limits.SETTING).
-    # Every session reads what is in effect and where it comes from; the admin
-    # sets a value or hands it back to config/reviewer.json (DELETE). The daemon
-    # reads it at the start of every review attempt.
-    #
-    # A store that cannot be read fails the GET (503): the config's value is not
-    # what is in effect when the store holds one. The GET reads the config first
-    # and the store after it, so an override set meanwhile is seen. A PUT or DELETE
-    # answers only with what that write did (the row set_setting returned; for a
-    # DELETE, "unknown": the read after it says what is in effect). Neither reads
-    # the config or the store after the write, so a write that landed cannot then
-    # fail or stall; the page reads again after every change. The ``*_text``
-    # fields carry the exact digits of a value JavaScript numbers cannot hold.
+    # Every session reads what is in effect and where it comes from; the admin sets a
+    # value or hands it back to config/reviewer.json (DELETE); the daemon reads it at
+    # the start of every review attempt. A store that cannot be read fails the GET
+    # (503): it cannot tell whether an override is in effect. The ``*_text`` fields
+    # keep the digits of a value JavaScript numbers cannot hold.
     def _limits_base() -> Dict[str, Any]:
         return {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
@@ -2021,17 +2014,15 @@ def create_app(
             payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
             payload["updated_by"] = sanitize_text(stored.get("updated_by"), 254) or None
 
-    async def _limits_config() -> tuple:
-        """``(config, error)``: the service config, or (None, why) when it cannot be read."""
-        try:
-            return await current_config(), None
-        except (svc.ServiceError, ValueError) as exc:
-            return None, sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
-
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
         # The config first, the store after: an override set while the config was read is seen.
-        config, config_error = await _limits_config()
+        config: Optional[Dict[str, Any]] = None
+        config_error = None
+        try:
+            config = await current_config()
+        except (svc.ServiceError, ValueError) as exc:
+            config_error = sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
         stored = None
         if store is not None:
             try:

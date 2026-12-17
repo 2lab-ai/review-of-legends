@@ -21,6 +21,11 @@ const DASHBOARD = {
   ...CONFIG, max_diff_chars: 400000, source: 'dashboard',
   updated_at: '2026-12-15T00:00:00+00:00', updated_by: 'admin@company.example',
 };
+/** What a DELETE answers (dashboard_web.py): the removal, and no value in effect. */
+const DELETE_ACK = {
+  min: 10000, max: 2000000, default: 180000, updated_at: null, updated_by: null,
+  max_diff_chars: null, max_diff_chars_text: null, source: 'unknown',
+};
 const STORE_DOWN = () => new ApiError(503, { body: { error: 'The dashboard store could not be read; try again.' } });
 const NOW = Date.parse('2026-12-15T01:00:00Z');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -408,7 +413,7 @@ describe('review limits handlers', () => {
   it('keeps the form busy from the answer until the read after it, so nothing acts on the old value', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
-    named('deleteReviewLimits')[0].resolve(CONFIG);
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
     assert.equal(model.saving, 'reset');
     assert.equal(model.notice, PENDING_NOTICE.reset);
@@ -470,11 +475,12 @@ describe('review limits handlers', () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
-    named('deleteReviewLimits')[0].resolve({ ...CONFIG, max_diff_chars: null, max_diff_chars_text: null, source: 'unknown',
-      config_max_diff_chars: null, error: 'config max_diff_chars unavailable: bad json' });
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
-    // The removal landed: acknowledged, with no value named.
+    // The removal landed: acknowledged, with no value named, on screen too.
     assert.equal(model.notice, PENDING_NOTICE.reset);
+    assert.match(tree().textContent, /Dashboard limit removed. Reading which limit the next review uses/);
+    assert.doesNotMatch(model.notice, /\d/);
     named('reviewLimits')[0].reject(new ApiError(503, { body: { error: 'config max_diff_chars unavailable: bad json' } }));
     await settle();
     assert.equal(model.draft, '450000');
@@ -489,7 +495,7 @@ describe('review limits handlers', () => {
   it('a reset whose read failed waits for a fresh read before Use config acts again; Save stays on', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
-    named('deleteReviewLimits')[0].resolve(CONFIG);
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
     named('reviewLimits')[0].reject(STORE_DOWN());
     await settle();
@@ -517,7 +523,7 @@ describe('review limits handlers', () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
-    named('deleteReviewLimits')[0].resolve(CONFIG);
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 700000 }); // replaced by another admin
     await settle();
@@ -683,9 +689,10 @@ describe('review limits handlers', () => {
     assert.equal(findById(section, 'limits-reset'), null, 'nothing to hand back');
     typeAndSubmit(section, '400000');
     assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
-    // Saved, but the read after it fails: the page no longer says no dashboard value is set.
+    // Saved: from the answer on, the page no longer says no dashboard value is set.
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, config_max_diff_chars: null });
     await settle();
+    assert.match(tree().textContent, /Source\s*could not be confirmed/, 'while the read after the save runs');
     named('reviewLimits')[1].reject(new ApiError(503, { body: { error: 'still unreadable' } }));
     await settle();
     assert.match(tree().textContent, /Source\s*could not be confirmed/);
@@ -800,10 +807,10 @@ describe('review limits handlers', () => {
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
     await settle();
-    assert.match(model.error.title, /Cannot reach/);
+    assert.match(model.actionError.title, /Cannot reach/);
     named('reviewLimits')[0].resolve(DASHBOARD);
     await settle();
-    assert.match(model.error.title, /Cannot reach/, 'the read does not clear the write\'s error');
+    assert.match(model.actionError.title, /Cannot reach/, 'the read does not clear the write\'s error');
     assert.equal(model.draft, '500000');
   });
 
@@ -811,7 +818,7 @@ describe('review limits handlers', () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
-    named('deleteReviewLimits')[0].resolve({ ...CONFIG, max_diff_chars: null, source: 'unknown' });
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
     named('reviewLimits')[0].reject(new ApiError(503, {
       body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
@@ -822,6 +829,52 @@ describe('review limits handlers', () => {
     assert.equal(findById(tree(), 'limits-input').value, '450000');
     assert.match(model.notice, /^Dashboard limit removed. The config could not be read/);
     assert.doesNotMatch(model.notice, /back on its config value/);
+  });
+
+  it('a failed save keeps its error through a failed refresh and the reload after it', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.loadLimitSettings(); // a background refresh
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(new ApiError(403, { body: { error: 'invalid CSRF token' } }));
+    await settle();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    assert.match(model.actionError.detail, /invalid CSRF token/);
+    assert.match(model.error.detail, /store could not be read/);
+    clickReload(tree());
+    named('reviewLimits')[1].resolve(DASHBOARD);
+    await settle();
+    assert.equal(model.error, null);
+    assert.match(model.actionError.detail, /invalid CSRF token/, 'still says why the draft was not saved');
+    assert.match(tree().textContent, /invalid CSRF token/);
+  });
+
+  it('Reload stays on screen while a retry after a stalled verification is pending', async () => {
+    const { named, advance, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    advance(20000);
+    clickReload(tree()); // the retry stalls too
+    assert.equal(named('reviewLimits').length, 2);
+    assert.doesNotThrow(() => clickReload(tree()), 'Reload is still there');
+    assert.equal(named('reviewLimits').length, 3);
+  });
+
+  it('a config that becomes unreadable keeps the config count shown before, as last known', async () => {
+    const { named, model, handlers, tree } = harness(CONFIG);
+    handlers.loadLimitSettings();
+    named('reviewLimits')[0].reject(new ApiError(503, {
+      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
+    }));
+    await settle();
+    const section = tree();
+    assert.match(section.textContent, /at most\s*180,000 characters \(last known\)/);
+    assert.match(section.textContent, /Source\s*config\/reviewer\.json could not be read, and no dashboard value is set/);
+    assert.equal(findById(section, 'limits-save').disabled, true, 'not saved blind');
+    typeInto(section, '180000');
+    assert.equal(findById(section, 'limits-save').disabled, false);
+    assert.equal(model.limits.noOverride, true);
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {
@@ -879,7 +932,7 @@ describe('review limits handlers', () => {
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(STORE_DOWN());
     await settle();
-    assert.match(model.error.detail, /store could not be read/);
+    assert.match(model.actionError.detail, /store could not be read/);
     assert.equal(model.notice, null);
     assert.equal(model.draft, '500000');
     assert.equal(named('reviewLimits').length, 0, 'nothing changed: no read follows');
@@ -906,7 +959,7 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.draft, '450000');
     assert.equal(model.limits.maxDiffCharsText, '400000');
-    assert.match(model.error.detail, /store could not be read/);
+    assert.match(model.actionError.detail, /store could not be read/);
   });
 
   it('a confirmed reset makes the field follow the config value', async () => {
@@ -914,7 +967,7 @@ describe('review limits handlers', () => {
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
     // The config changed between the two requests: the read, not the acknowledgement, is shown.
-    named('deleteReviewLimits')[0].resolve(CONFIG); // 180,000
+    named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
     named('reviewLimits')[0].resolve({ ...CONFIG, max_diff_chars: 250000, config_max_diff_chars: 250000 });
     await settle();

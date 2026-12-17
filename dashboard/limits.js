@@ -57,18 +57,17 @@ export function formatChars(digits) {
 }
 
 /** Where the value in effect comes from, in words. */
-/** `when: false` leaves out the relative time: a notice keeps its text while time
- *  passes, and must not disagree with the Source row recomputed beside it. */
-export function describeLimitSource(limits, now = Date.now(), { when: withWhen = true } = {}) {
+export function describeLimitSource(limits, now = Date.now()) {
   if (limits.source === 'dashboard') {
     const who = limits.updatedBy ? ` by ${limits.updatedBy}` : '';
-    const when = withWhen && limits.updatedAt ? `, ${relativeTime(limits.updatedAt, now)}` : '';
+    const when = limits.updatedAt ? `, ${relativeTime(limits.updatedAt, now)}` : '';
     return `set on this dashboard${who}${when}`;
   }
   if (limits.source === 'config') return 'from config/reviewer.json (max_diff_chars)';
   if (limits.source === 'unknown') {
-    // Last known: a change since (a save from the blank form) may have set one.
-    return limits.lastKnown ? 'could not be confirmed'
+    // Last known without a read that found no override: a change since (a save from the
+    // blank form) may have set one.
+    return limits.lastKnown && !limits.noOverride ? 'could not be confirmed'
       : 'config/reviewer.json could not be read, and no dashboard value is set';
   }
   return 'the built-in default (config/reviewer.json sets none)';
@@ -128,7 +127,9 @@ export const UNCONFIRMED_PENDING_NOTICE = 'The server did not confirm the change
  *  config cannot be read and no dashboard value is set (no count is known). */
 function inEffect(limits) {
   if (limits.source === 'unknown') return 'no dashboard value is set, and the config could not be read';
-  return `${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource(limits, undefined, { when: false })}`;
+  // No relative time: a notice keeps its text while time passes, and must not disagree
+  // with the Source row recomputed beside it.
+  return `${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource({ ...limits, updatedAt: null })}`;
 }
 
 function replacedSince(limits) {

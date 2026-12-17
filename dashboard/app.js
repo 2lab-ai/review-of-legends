@@ -1259,6 +1259,7 @@ function onRouteChange() {
     state.admins.actionError = null;
     state.limits.notice = null;
     state.limits.error = null;
+    state.limits.actionError = null;
     if (!state.limits.loaded) loadLimitSettings();
     if (!state.repositories.loaded) loadRepositorySettings();
     if (!state.admins.loaded) loadAdminSettings();
