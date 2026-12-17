@@ -712,10 +712,14 @@ class ServiceShDomainTest(unittest.TestCase):
                          "launchd loaded this install's plist")
 
     def test_a_plist_swapped_during_the_bootstrap_fails_the_install(self) -> None:
+        # The target is gui/: a failed check after the bootstrap must not be taken for a refused
+        # gui/ bootstrap (no user/ fallback, no rewrite, no kickstart).
+        (self.state / "gui").touch()
         (self.state / "swap-plist").touch()
         result = self.service("install")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("was replaced by another process during the install", result.stdout + result.stderr)
+        self.assertEqual(["gui"], [line.split()[1].split("/")[0] for line in self.log() if line.startswith("bootstrap ")])
         self.assertFalse([line for line in self.log() if line.startswith("kickstart ")])
 
     def test_a_plist_that_cannot_be_written_leaves_the_job_running(self) -> None:
