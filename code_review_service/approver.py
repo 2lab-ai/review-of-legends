@@ -570,30 +570,6 @@ def withdraw_stale(
         return ""
 
 
-def _dismiss_head(
-    gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
-    log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str, skip: Sequence[int] = (),
-) -> Tuple[List[int], str]:
-    """Dismiss the approver's approvals of ``head_sha``: the ids dismissed, and the first failure
-    ("" for none). Reviews that cannot be listed are a failure too: an approval may still stand."""
-    try:
-        listed = list_reviews(gh_bin, token, repo, number, **kwargs)
-    except ApproverError as exc:
-        log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
-        return [], f"the pull request's reviews could not be listed ({_failure(exc)})"
-    mine = [review for review in _mine_approved(listed, login)
-            if review.get("commit_id") == head_sha and review.get("id") not in skip]
-    count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
-                                   f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
-    if failures:
-        # A failure stops the retries: the ids are not needed then.
-        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]} ({failures[0]})")
-        return [], f"the dismissal failed ({failures[0]})"
-    if count:
-        log(f"{prefix}: dismissed {count} approval(s) by {login} of {head_sha[:12]}: {note}")
-    return [int(review["id"]) for review in mine], ""  # list_reviews keeps int ids only
-
-
 #: Waits before settlement starts again when the review scope at a moved base
 #: could not be checked (the head's approval is already taken back by then): a
 #: 5xx usually passes within seconds, and a scope found the same approves again.
@@ -776,15 +752,18 @@ def _settle(
     switched_off = not reasons and not settings["enabled"] and settings["source"] != "unreadable"
     if switched_off and dismissed is None:
         return ""
+    # A retry that cannot use the key cannot list the reviews again: say what may still stand.
+    unlisted = (" An approval of this head GitHub listed late may still stand: check the pull request's reviews."
+                if dismissed is not None else "")
     token, problem = _usable_token(config, config_dir, prefix, log)
     if problem:
-        return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
+        return (f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}.") + unlisted
     if token is None:
         # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
         if not reasons and settings["enabled"]:
             log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
                 f"at {token_path(config, config_dir)} (approver set)")
-        return ""
+        return f"Not approved: the approver key is gone.{unlisted}" if unlisted else ""
     gh_bin = str(config.get("gh_bin", "gh"))
     kwargs = {"runner": runner}
     login = approver_login(gh_bin, token, **kwargs)
@@ -795,14 +774,27 @@ def _settle(
         this head's (the scheduler settles one pull request at a time), and reviews this settlement
         already dismissed are skipped. ``try_again``: an unknown scope, settled again unless the
         dismissal failed."""
-        ids, failure = _dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note,
-                                     skip=dismissed or [])
-        if failure:
+        def may_still_stand(failure: str) -> str:
             return (f"{note} An earlier approval by {login} may still stand ({failure}): check the pull request's "
                     "reviews and dismiss it by hand.")
+
+        try:
+            listed = list_reviews(gh_bin, token, repo, number, **kwargs)
+        except ApproverError as exc:
+            log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
+            return may_still_stand(f"the pull request's reviews could not be listed ({_failure(exc)})")
+        mine = [review for review in _mine_approved(listed, login)
+                if review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])]
+        count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
+                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+        if failures:
+            log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]} ({failures[0]})")
+            return may_still_stand(f"the dismissal failed ({failures[0]})")
+        if count:
+            log(f"{prefix}: dismissed {count} approval(s) by {login} of {head_sha[:12]}: {note}")
         if try_again:
-            raise _ScopeUnknown(note, ids)
-        return f"{note} Dismissed {len(ids)} earlier approval(s) by {login} of this head." if ids else note
+            raise _ScopeUnknown(note, [int(review["id"]) for review in mine])  # list_reviews keeps int ids only
+        return f"{note} Dismissed {count} earlier approval(s) by {login} of this head." if count else note
 
     def scope_unknown(why: str, rate_limited: bool = False) -> str:
         """Unknown is not the same scope: take this head's approval back now (nothing would check
@@ -827,7 +819,8 @@ def _settle(
             raise
         log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
         return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
-    if dismissed is not None and not all(isinstance(current.get(key) or {}, dict) for key in ("head", "base")):
+    if dismissed is not None and not (isinstance(current, dict)
+                                      and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))):
         # A retry's answer that is not the pull request's shape is unknown.
         return scope_unknown("GitHub's answer for the pull request was malformed")
     if dismissed is not None and not _head(current):
@@ -870,13 +863,15 @@ def _settle(
     # The base and its scope come before the file list: a scope that cannot be read yet costs
     # no listing of every changed file on each try.
     current_base = str((current.get("base") or {}).get("sha") or "")
-    if (reviewed_base or (scope_base and scope_holds is not None)) and not current_base:
+    if (reviewed_base or scope_holds is not None) and not current_base:
         # Unknown, not moved: taken back, and read again on the next try.
         return scope_unknown("GitHub did not name the pull request's base commit")
     if reviewed_base and current_base != reviewed_base:
         return take_back("Not approved: the pull request's base moved since this review read a file "
                          "from the diff of the old base.")
-    if scope_base and scope_holds is not None and current_base != scope_base:
+    # scope_base "" (the review's pull request named no base commit): the scope it used is read
+    # at the base named now, like a moved one.
+    if scope_holds is not None and current_base != scope_base:
         try:
             holds = scope_holds(current_base)
         except Exception as exc:  # noqa: BLE001 - unknown: tried again, then taken as changed

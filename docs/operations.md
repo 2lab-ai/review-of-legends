@@ -365,7 +365,8 @@ a JSON object at `.github/rol.config`:
   started from; the change applies to pull requests opened after it merges. Neither key can bring
   back a secret path or a file the config leaves out. When the base moved between the review and
   its auto-approval, the service reads the file at the new base and approves only if the scope in
-  effect there is the same (the config's overrides applied).
+  effect there is the same (the config's overrides applied). A review whose pull request named no
+  base commit used the service's scope alone; the base named at approval is checked against that.
   - When the scope cannot be checked (the file read fails, or GitHub names no base, also when a file
     came from the diff of the old base), the approver's approval of that head is dismissed at once,
     so nothing unchecked stands whatever happens next. When the reviews cannot be listed or a
@@ -379,7 +380,7 @@ a JSON object at `.github/rol.config`:
     head that still stands, one GitHub listed late included, and skips the ones already taken back.
     On a retry, a pull request or file-list read that fails, or an answer that names no head or no
     base or is malformed, is unknown too. A retry that ends before it can list the reviews (the
-    approver account cannot be read, say) says that an approval listed late may still stand. A try reads the base and its scope before the list of changed files. The
+    approver account or key cannot be read, say) says that an approval listed late may still stand. A try reads the base and its scope before the list of changed files. The
     auto-approve switch is read on every try: a retry that finds it turned off, or cannot read it,
     approves nothing. A try that fails after sending an approval is not repeated, and a rate limit
     (429, or a 403 naming a rate limit or abuse detection) ends the retries. A scope still unknown

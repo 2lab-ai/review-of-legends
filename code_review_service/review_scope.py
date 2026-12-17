@@ -29,7 +29,7 @@ import dataclasses
 import json
 import posixpath
 import re
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable
 
 # Why a file is not in the diff the agents read. The first five are review
 # scope decisions; the last three are what the diff itself could not carry.
@@ -266,13 +266,6 @@ def is_secret_path(path: str) -> bool:
     return _matches(path, _SECRET)
 
 
-def _lines(text: str) -> Iterator[str]:
-    """``text``'s lines, one at a time: an early stop leaves the rest unread. Only "\\n" ends a
-    line (not splitlines): a U+2028 inside a diff line must not shift the count."""
-    for match in _LINE.finditer(text):
-        yield match.group()
-
-
 def has_generated_header(
     patch: str,
     removed: bool = False,
@@ -302,7 +295,10 @@ def has_generated_header(
     before = not (removed or (base_only and not new_file))
     after = removed
     old_line = new_line = None  # set together by the first hunk header
-    for raw in _lines(patch):
+    # Lazily, one line at a time: an early stop leaves the rest unread. Only "\n" ends a line
+    # (not splitlines): a U+2028 inside a diff line must not shift the count.
+    for line in _LINE.finditer(patch):
+        raw = line.group()
         hunk = _HUNK.match(raw)
         if hunk:
             old_line, new_line = int(hunk.group(1)), int(hunk.group(2))

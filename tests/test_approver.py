@@ -407,6 +407,55 @@ class SettleTest(unittest.TestCase):
                 self.assertIn(said + " while the review scope could not be checked", note)
                 self.assertEqual(self.approvals(fake), [])
 
+    def test_a_switch_turned_off_during_the_second_wait_is_honored(self) -> None:
+        # On through the first retry (whose scope read fails again), off during the second wait:
+        # the last try approves nothing, though the scope matches then, and takes back a late approval.
+        self.key()
+        fake = self.approved_at_head()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        read_stored = mock.Mock(return_value=(None, True))
+        waits = iter([None, "off"])
+
+        def wait(seconds):
+            if next(waits):
+                read_stored.return_value = ({"repositories": {"o/r": {"enabled": False}}}, True)
+                fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+        with mock.patch.object(approver.time, "sleep", side_effect=wait):
+            note = self.settle(fake, current_pr=lambda: moved, scope_base="d" * 40, read_stored=read_stored,
+                               scope_holds=mock.Mock(side_effect=[self.unavailable(), self.unavailable(), True]))
+        self.assertEqual(read_stored.call_count, 3)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
+        self.assertIn("auto-approve was turned off while the review scope could not be checked", note)
+        self.assertEqual(self.approvals(fake), [])
+
+    def test_a_key_gone_during_the_wait_says_an_approval_may_stand(self) -> None:
+        # The approver key is removed (or turns unreadable) during the wait: the retry cannot list the
+        # reviews again, so it says that an approval listed late may still stand.
+        self.key()
+        for remove, said in ((lambda path: path.unlink(), "the approver key is gone"),
+                             (lambda path: path.write_text("not a token\n", encoding="utf-8"), "cannot be used")):
+            with self.subTest(said=said):
+                self.key()
+                with mock.patch.object(approver.time, "sleep", side_effect=lambda seconds: remove(self.dir / "approver.token")):
+                    note = self.settle_scope(self.approved_at_head(), dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                             mock.Mock(side_effect=self.unavailable()))
+                self.assertIn(said, note)
+                self.assertIn("An approval of this head GitHub listed late may still stand", note)
+
+    def test_a_review_that_named_no_base_commit_still_has_its_scope_checked(self) -> None:
+        # The review's pull request named no base commit (service-only scope, scope_base ""). The base
+        # named now is checked against that scope like a moved one.
+        self.key()
+        current = lambda: dict(self.pr, base={"ref": "main", "sha": "e" * 40})  # noqa: E731
+        for holds, said in ((False, "not the one this review used"), (True, "Approved by approver-bot")):
+            with self.subTest(holds=holds):
+                check = mock.Mock(return_value=holds)
+                note = self.settle(FakeGh(), current_pr=current, scope_base="", scope_holds=check)
+                check.assert_called_once_with("e" * 40)
+                self.assertIn(said, note)
+
     def test_a_note_names_the_failure_not_the_response(self) -> None:
         self.key()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
@@ -498,6 +547,7 @@ class SettleTest(unittest.TestCase):
                 (dict(moved, head={"sha": "9" * 40}), "moved on since this review", 1),
                 (dict(moved, head={}), "GitHub's answer named no head commit", 2),
                 (dict(moved, state="closed"), "moved on since this review", 1),
+                (dict(moved, draft=True), "the pull request is a draft", 1),
                 (svc.ServiceError("GitHub API GET failed: 502"), "could not be read again (ServiceError)", 2),
                 (limited, "could not be read again (HTTP 403)", 1),  # a rate limit ends the retries
                 (approver.ApproverError("gh api failed: HTTP 429 slow down", status=429), "could not be read again (HTTP 429)", 1)):
@@ -538,18 +588,30 @@ class SettleTest(unittest.TestCase):
                 self.assertIn("An approval of this head GitHub listed late may still stand", note)
 
     def test_a_malformed_answer_on_a_retry_is_unknown(self) -> None:
+        # A head that is not an object, or an answer that is a list: unknown, the late approval is
+        # taken back, and a valid answer on the last try approves once.
         self.key()
-        fake = self.approved_at_head()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        for malformed in (dict(self.pr, head="abc"), [{}]):
+            with self.subTest(malformed=str(malformed)[:30]):
+                fake = self.approved_at_head()
 
-        def late(seconds):
-            fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+                def late(seconds, fake=fake):
+                    if len(fake.reviews) == 1:
+                        fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
-        with mock.patch.object(approver.time, "sleep", side_effect=late):
-            note = self.settle_scope(fake, [dict(self.pr, base={"ref": "main", "sha": "e" * 40}), dict(self.pr, head="abc")],
-                                     mock.Mock(side_effect=self.unavailable()))
-        self.assertIn("GitHub's answer for the pull request was malformed", note)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
-                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
+                with mock.patch.object(approver.time, "sleep", side_effect=late):
+                    note = self.settle_scope(fake, [moved, malformed, moved],
+                                             mock.Mock(side_effect=[self.unavailable(), True]))
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                                    "repos/o/r/pulls/7/reviews/2/dismissals"])
+                self.assertEqual(len(self.approvals(fake)), 1)
+                self.assertIn("Approved by approver-bot", note)
+                # Malformed on every retry: unknown to the end.
+                fake = self.approved_at_head()
+                with mock.patch.object(approver.time, "sleep"):
+                    note = self.settle_scope(fake, [moved, malformed], mock.Mock(side_effect=self.unavailable()))
+                self.assertIn("GitHub's answer for the pull request was malformed", note)
 
     def test_a_failed_pull_request_read_on_a_retry_is_tried_again(self) -> None:
         # The scope read at e fails, then the pull request read fails once: the last try reads both
@@ -786,29 +848,23 @@ class SettleTest(unittest.TestCase):
         self.assertIn("(HTTP 429)", note)
         self.assertEqual(self.approvals(fake), [])
 
-    def test_a_different_filled_file_base_named_on_a_retry_is_not_approved(self) -> None:
-        # The first answer names no base; the retry names e, not the d the filled file came from.
-        # The unchanged listing cannot vouch for that patch: nothing is approved.
-        self.key()
-        fake = self.approved_at_head()
-        current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(dict(self.pr, base={"ref": "main", "sha": "e" * 40}))))
-        with mock.patch.object(approver.time, "sleep"):
-            note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
-        self.assertIn("base moved since this review read a file from the diff of the old base", note)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
-        self.assertEqual(self.approvals(fake), [])
-
     def test_an_unnamed_base_is_read_again_before_a_filled_file_s_base_is_judged(self) -> None:
-        # The review read a file from the diff of base d; GitHub's first answer names no base.
-        # That is unknown, not moved: read again, the base is d, and the head is approved.
+        # The review read a file from the diff of base d; GitHub's first answer names no base. That
+        # is unknown, not moved: read again. At d the head is approved again; at e the unchanged
+        # listing cannot vouch for that patch, and nothing is approved.
         self.key()
-        fake = self.approved_at_head()
-        current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(dict(self.pr, base={"ref": "main", "sha": "d" * 40}))))
-        with mock.patch.object(approver.time, "sleep") as sleep:
-            note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
-        sleep.assert_called_once()
-        self.assertIn("Approved by approver-bot", note)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        for base, said, posts in (("d", "Approved by approver-bot", 1),
+                                  ("e", "base moved since this review read a file from the diff of the old base", 0)):
+            with self.subTest(base=base):
+                fake = self.approved_at_head()
+                named = dict(self.pr, base={"ref": "main", "sha": base * 40})
+                current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(named)))
+                with mock.patch.object(approver.time, "sleep") as sleep:
+                    note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
+                sleep.assert_called_once()
+                self.assertIn(said, note)
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+                self.assertEqual(len(self.approvals(fake)), posts)
 
     def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
         self.key()
