@@ -42,6 +42,7 @@ the Google client is provisioned.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import errno
 import fcntl
@@ -258,28 +259,36 @@ def install_domain() -> str:
     the console login's ``gui/`` domain when the host has one, else the
     per-user background ``user/`` domain (a host nobody is logged into at the
     console). A job already loaded stays in its domain (domain)."""
-    completed = run(["launchctl", "print", gui_domain()], check=False, capture=True)
+    try:
+        completed = run(["launchctl", "print", gui_domain()], check=False, capture=True, timeout=PROBE_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return user_domain()  # no answer from gui/: the domain every host has
     return gui_domain() if completed.returncode == 0 else user_domain()
 
 
-def loaded_domains(label: str) -> List[str]:
-    """The domains ``label`` is loaded in now. A job a person loaded by hand
-    into ``user/`` blocks ``bootstrap`` into ``gui/`` (launchctl error 5), so
-    every restart boots it out of both."""
-    return [
-        candidate
-        for candidate in (gui_domain(), user_domain())
-        if run(["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True).returncode == 0
-    ]
+def loaded_domains(label: str, strict: bool = False) -> List[str]:
+    """The domains ``label`` is loaded in now (each probe bounded). A job a
+    person loaded by hand into ``user/`` blocks ``bootstrap`` into ``gui/``
+    (launchctl error 5), so every restart boots it out of both. ``strict``:
+    fail when a domain does not answer, rather than count it as not loaded."""
+    loaded = []
+    for candidate in (gui_domain(), user_domain()):
+        state = probe(label, candidate, PROBE_SECONDS)
+        if state == "unknown" and strict:
+            fail("launchctl print %s/%s failed; %s left as it is" % (candidate, label, label))
+        if state == "loaded":
+            loaded.append(candidate)
+    return loaded
 
 
-def domain(label: Optional[str] = None) -> str:
+def domain(label: Optional[str] = None, strict: bool = False) -> str:
     """Where ``label`` (default: the dashboard job) is loaded, else where it would be installed.
 
     A job stays where it runs: on a host kept running with nobody logged in,
     the jobs live in ``user/`` and must survive a console login coming and
-    going."""
-    loaded = loaded_domains(label or LABEL)
+    going. ``strict``: see loaded_domains (an install must not move a job it
+    could not see)."""
+    loaded = loaded_domains(label or LABEL, strict)
     return loaded[0] if loaded else install_domain()
 
 
@@ -476,7 +485,11 @@ def loaded_venv(label: str) -> Optional[Path]:
     ``launchctl print``), or None when there is none or it cannot be read. Read
     before the plist is rewritten: ``install --no-launchctl`` changes the plist
     but not what launchd runs."""
-    completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True)
+    try:
+        completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True,
+                        timeout=PROBE_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if completed.returncode != 0:
         return None
     for line in (completed.stdout or "").splitlines():
@@ -727,10 +740,8 @@ def publish(staged: Path, destination: Path) -> None:
     try:
         os.replace(str(staged), str(destination))
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             staged.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -764,7 +775,11 @@ def replaceable(destination: Path) -> bool:
 
 
 def launchctl_state(label: str) -> Optional[str]:
-    completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True)
+    try:
+        completed = run(["launchctl", "print", "%s/%s" % (domain(label), label)], check=False, capture=True,
+                        timeout=PROBE_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if completed.returncode != 0:
         return None
     for line in (completed.stdout or "").splitlines():
@@ -889,6 +904,9 @@ def boot_out(label: str) -> None:
         time.sleep(1)
 
 
+#: Exit status when another install, start or stop holds the label lock:
+#: service.sh's combined stop stops there instead of going on with the daemon.
+LOCK_BUSY_EXIT = 75
 #: Lock file descriptors this process holds (path -> fd). flock belongs to an
 #: open file, so a second command in the same process must not open it again.
 _LABEL_LOCKS: Dict[str, int] = {}
@@ -929,7 +947,9 @@ def hold_label_lock(label: str) -> None:
     except OSError as exc:
         os.close(fd)
         if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-            fail("another install, start or stop of %s is running (lock %s)" % (label, path))
+            print("[dashboard][error] another install, start or stop of %s is running (lock %s)" % (label, path),
+                  file=sys.stderr, flush=True)
+            raise SystemExit(LOCK_BUSY_EXIT)
         fail("cannot lock %s: %s" % (path, exc))
     except SystemExit:
         os.close(fd)
@@ -937,14 +957,31 @@ def hold_label_lock(label: str) -> None:
     _LABEL_LOCKS[str(path)] = fd
 
 
-def require_launchd_answers(label: str) -> None:
-    """Fail, changing nothing, unless launchctl answers for ``label`` in both
-    domains (loaded, or not found). A domain it cannot read now is one the wait
-    after a bootout could not confirm either: the job would be taken down and
-    never started again. Runs before an install or start unloads anything."""
-    for candidate in (gui_domain(), user_domain()):
-        if probe(label, candidate, PROBE_SECONDS) == "unknown":
-            fail("launchctl print %s/%s failed; %s left as it is" % (candidate, label, label))
+def require_launchd_answers(label: str) -> List[str]:
+    """The domains ``label`` is loaded in; fail, changing nothing, unless
+    launchctl answers for it in both (loaded, or not found). A domain it cannot
+    read now is one the wait after a bootout could not confirm either: the job
+    would be taken down and never started again. Runs before an install or
+    start unloads anything."""
+    return loaded_domains(label, strict=True)
+
+
+def check_replaceable(destination: Path) -> None:
+    """Fail unless ``destination`` can be replaced: it is moved aside and back,
+    which needs what the publish after the unload needs (no immutable flag, no
+    ACL denying its removal, a writable directory). Fails before anything is
+    unloaded."""
+    if not destination.exists():
+        return
+    aside = destination.with_name(".%s.probe.%d" % (destination.name, os.getpid()))
+    try:
+        os.rename(str(destination), str(aside))
+    except OSError as exc:
+        fail("cannot replace %s (%s); fix that before installing" % (destination, exc))
+    try:
+        os.rename(str(aside), str(destination))
+    except OSError as exc:
+        fail("cannot move %s back to %s (%s); move it back by hand" % (aside, destination, exc))
 
 
 def bootstrap_into(target: str, destination: Path, intended: bytes) -> subprocess.CompletedProcess:
@@ -963,12 +1000,25 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
     if completed.returncode != 0 and label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS) == "loaded":
         # It is unloaded only where the wait can confirm it gone: both domains must answer.
         require_launchd_answers(LABEL)
-        warn("%s was loaded by another process during the install; unloading it again" % LABEL)
-        boot_out(LABEL)
         # That process may have left its own plist at destination, or moved it
-        # away: write ours again.
-        if read_or_none(destination) != intended:
-            write_bytes(intended, destination)
+        # away: ours is staged now (a full disk stops here) and published after.
+        try:
+            staged = stage_plist(intended, destination)
+        except OSError as exc:
+            fail("cannot write the plist beside %s: %s" % (destination, exc))
+        warn("%s was loaded by another process during the install; unloading it again" % LABEL)
+        try:
+            boot_out(LABEL)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            raise
+        try:
+            publish(staged, destination)
+        except OSError as exc:
+            warn("cannot replace %s (%s); starting the job again from it" % (destination, exc))
+            bootstrap_once(target, destination)
+            fail("cannot replace %s: %s" % (destination, exc))
         completed = bootstrap_once(target, destination)
     if completed.returncode == 0 and read_or_none(destination) != intended:
         fail("%s was replaced by another process during the install" % destination)
@@ -1003,7 +1053,7 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
     # path can take a file, and the new plist is staged (a full or read-only
     # disk fails here). ``intended``: the bytes this run means launchd to
     # load, taken before anything is published (never read back from the path).
-    require_launchd_answers(LABEL)
+    previous_domains = require_launchd_answers(LABEL)
     try:
         domain_answer = run(["launchctl", "print", target_domain], check=False, capture=True,
                             timeout=PROBE_SECONDS).returncode
@@ -1024,6 +1074,7 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
     if spec is not None:
         if not replaceable(destination):
             fail("%s is marked immutable or append-only (chflags); clear the flag before installing" % destination)
+        check_replaceable(destination)
         intended = plistlib.dumps(spec)
         try:
             staged = stage_plist(intended, destination)
@@ -1041,12 +1092,15 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         try:
             publish(staged, destination)
         except OSError as exc:
-            # The old job is down: start it again from the installed plist, if
-            # it still is the one for this label that was there before.
+            # The old job is down: start it again where it ran, from the
+            # installed plist, if it still is the one for this label that was
+            # there before. A job that was not loaded stays unloaded.
             warn("cannot replace %s (%s); starting the job again from the installed plist" % (destination, exc))
-            if previous is not None and read_or_none(destination) == previous:
-                if bootstrap_once(target_domain, destination).returncode == 0:
-                    run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], check=False, capture=True)
+            if previous_domains and previous is not None and read_or_none(destination) == previous:
+                if bootstrap_once(previous_domains[0], destination).returncode == 0:
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        run(["launchctl", "kickstart", "-k", "%s/%s" % (previous_domains[0], LABEL)], check=False,
+                            capture=True, timeout=BOOTSTRAP_SECONDS)
             fail("cannot replace %s: %s" % (destination, exc))
         info("launchd job written: %s" % destination)
     completed = bootstrap_into(target_domain, destination, intended)
@@ -1061,7 +1115,10 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0:
         fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))
-    run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)])
+    try:
+        run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], timeout=BOOTSTRAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        fail("launchctl kickstart %s/%s did not answer within %ds" % (target_domain, LABEL, BOOTSTRAP_SECONDS))
 
 
 # ------------------------------------------------------------------ preflight
@@ -1379,7 +1436,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     live_venv = plist_venv(destination)  # read before the new plist replaces it
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
     # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
-    target = plist_domain(destination, lenient=True) if args.no_launchctl else domain(LABEL)
+    target = plist_domain(destination, lenient=True) if args.no_launchctl else domain(LABEL, strict=True)
     spec = build_plist(root, venv_dir, settings_file, target)
 
     if args.no_launchctl:

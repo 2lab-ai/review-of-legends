@@ -1794,34 +1794,36 @@ Input/output error`); the install then puts the job in `user/<uid>`. A `user/` p
 plist parser, so a binary plist or the list `[Aqua, Background]` counts too, and a plist it cannot
 parse stops `start` before anything is unloaded. One install, start, stop or uninstall of a label
 runs at a time on a host: each holds a lock on `$HOME/.review-of-legends-locks/<label>.lock` (flock;
-the directory must be the user's own, mode 0700), and a second one is refused at once. The dashboard
-installer holds it itself; for service.sh a small python3 holder holds it while the shell runs and,
-if the shell is killed, while commands it started still run (at most 35 seconds; every launchctl
-call is bounded below that). Before install or start unloads a working job, launchctl must answer
-for it in both domains (loaded, or not found); otherwise nothing is written or unloaded. Install
-writes its new plist to a private temporary file first (a full or read-only disk stops it there) and
-publishes it only once the old job is gone, so a failed unload leaves the installed plist as it was;
-`install --no-launchctl` touches no job and may rewrite a plist it cannot read. A directory at the
-plist path, or a plist marked immutable or append-only (`chflags`), is refused before the unload; if
-the new plist still cannot be moved into place after it, the old job is started again from the
-installed plist (if it still is this label's plist) and the install fails. Every install, stop and
-uninstall first unloads the job from both domains (each `bootout` bounded to 10 seconds), so it is
-loaded once, and waits until launchd no longer lists it: `launchctl bootout` returns while the job
-is still exiting, and a `bootstrap` of the same label before then fails with error 5. The wait is 60
-seconds on a monotonic clock (`CLOCK_MONOTONIC`, read with `python3`; a wall-clock step does not
-move it), and no single `launchctl print` may take more than 10 of them (`python3`'s `subprocess`
-kills it with SIGKILL at the limit, and a probe cut off says nothing else). Only launchctl's own
-"not found" ends the wait; a `launchctl print` that fails or hangs keeps it waiting, and at the
-deadline the install fails without bootstrapping. If another process (a host's own recovery job,
-say) loads the label between the wait and the bootstrap, install unloads that registration again
-(only when launchctl answers in both domains), writes its own plist again and bootstraps it once
-more; after any bootstrap the plist must still be the one the install wrote (each `bootstrap` may
-take 30 seconds; one that does not answer fails the install with no fallback), so the job never runs
-a plist this install did not write. A job loaded again during the wait cannot be told apart from the
-one draining: the install then fails after the 60 seconds, so a host that runs such a recovery job
-should keep it off the labels while a deploy runs. A restart checks that its target domain exists
-before it unloads anything. The drain below counts the daemon as running when it runs in either
-domain, and a deployment's verify step should look for it in both.
+the directory must be the user's own, mode 0700), and a second one is refused at once (the dashboard
+installer exits with 75 then, and `./service.sh stop` stops there instead of going on to the
+daemon). The dashboard installer holds it itself; for service.sh a small python3 holder holds it
+while the shell runs and, if the shell is killed, while commands it started still run (at most 35
+seconds; every launchctl call is bounded below that). Before install or start unloads a working job,
+launchctl must answer for it in both domains (loaded, or not found); otherwise nothing is written or
+unloaded. Install writes its new plist to a private temporary file first (a full or read-only disk
+stops it there) and publishes it only once the old job is gone, so a failed unload leaves the
+installed plist as it was; `install --no-launchctl` touches no job and may rewrite a plist it cannot
+read. A directory at the plist path, a plist marked immutable or append-only (`chflags`), or one
+that cannot be moved aside and back (an ACL, a read-only directory) is refused before the unload; if
+the new plist still cannot be moved into place after it, the old job is started again in the domain
+it ran in, from the plist it ran from (only if it was loaded and that plist is unchanged), and the
+install fails. Every install, stop and uninstall first unloads the job from both domains (each
+`bootout` bounded to 10 seconds), so it is loaded once, and waits until launchd no longer lists it:
+`launchctl bootout` returns while the job is still exiting, and a `bootstrap` of the same label
+before then fails with error 5. The wait is 60 seconds on a monotonic clock (`CLOCK_MONOTONIC`, read
+with `python3`; a wall-clock step does not move it), and no single `launchctl print` may take more
+than 10 of them (`python3`'s `subprocess` kills it with SIGKILL at the limit, and a probe cut off
+says nothing else). Only launchctl's own "not found" ends the wait; a `launchctl print` that fails
+or hangs keeps it waiting, and at the deadline the install fails without bootstrapping. If another
+process (a host's own recovery job, say) loads the label between the wait and the bootstrap, install
+unloads that registration again (only when launchctl answers in both domains), writes its own plist
+again and bootstraps it once more; after any bootstrap the plist must still be the one the install
+wrote (each `bootstrap` may take 30 seconds; one that does not answer fails the install with no
+fallback), so the job never runs a plist this install did not write. A job loaded again during the
+wait cannot be told apart from the one draining: the install then fails after the 60 seconds, so a
+host that runs such a recovery job should keep it off the labels while a deploy runs. A restart
+checks that its target domain exists before it unloads anything. The drain below counts the daemon
+as running when it runs in either domain, and a deployment's verify step should look for it in both.
 
 A deployment repository can automate the steps: pin a released commit of this repository, copy its
 own `config/reviewer.json` and `config/deploy.env` over the tree, run the test suite with the
