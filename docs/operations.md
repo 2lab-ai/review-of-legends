@@ -366,10 +366,11 @@ a JSON object at `.github/rol.config`:
   back a secret path or a file the config leaves out. When the base moved between the review and
   its auto-approval, the service reads the file at the new base and approves only if the scope in
   effect there is the same (the config's overrides applied). A read that fails is retried twice
-  (after 2 and 5 seconds; a rate limit is not retried), each time on the base the pull request has
-  then: a base GitHub did not name is read again, and a base that moves during the check leaves the
-  scope unknown. A scope still unknown counts as changed: no approval, and the approver's earlier
-  approval of that head is dismissed (retrigger the review to approve again).
+  (after 2 and 5 seconds; a rate limit is not retried). Each retry reads the pull request again and
+  checks only the base that response names: a response without one, or a read that fails, leaves
+  that try unknown, and a base that moves during the check leaves the scope unknown. A scope still
+  unknown after the last try counts as changed: no approval, and the approver's earlier approval of
+  that head is dismissed (retrigger the review to approve again).
 - A review that used the file says so in its header: `Repository config: .github/rol.config at the
   base commit: comment text not reviewed, 2 generated-code globs`.
 - The file is at most 64 KiB and nested at most 100 lists and objects deep; past either, it is

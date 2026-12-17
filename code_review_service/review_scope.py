@@ -293,15 +293,13 @@ def has_generated_header(
     # A side the answer does not need starts out satisfied.
     before = not (removed or (base_only and not new_file))
     after = removed
-    old_line = new_line = 0
-    in_hunk = False
+    old_line = new_line = None  # set together by the first hunk header
     # split, not splitlines: a U+2028 inside a diff line must not shift the count.
     for raw in patch.split("\n"):
         hunk = _HUNK.match(raw)
         if hunk:
             old_line, new_line = int(hunk.group(1)), int(hunk.group(2))
-            in_hunk = True
-        elif in_hunk and not raw.startswith("\\"):
+        elif old_line is not None and not raw.startswith("\\"):
             kind = raw[:1]
             old_top = kind != "+" and old_line <= first_lines
             new_top = kind != "-" and new_line <= first_lines

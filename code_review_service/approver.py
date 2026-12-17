@@ -599,46 +599,52 @@ def _rate_limited(exc: Exception) -> bool:
 
 
 def _scope_at_base(
-    current: Dict[str, Any], current_pr: Callable[[], Dict[str, Any]], head_sha: str, scope_base: str,
+    base: str, current_pr: Callable[[], Dict[str, Any]], head_sha: str, scope_base: str,
     scope_holds: Callable[[str], bool], log: Callable[[str], None], prefix: str,
 ) -> Tuple[str, str]:
-    """Whether the review scope at the pull request's base (in ``current``) is the one the review used.
+    """Whether the review scope at the pull request's base ``base`` is the one the review used.
 
     ``("same", "")``; ``("moved", note)`` when the head moved on meanwhile; or
     ``("changed", note)`` for a scope found different, and for one still
     unknown after the retries: unknown is not the same scope, and an approval
     of this head would stand unchecked (a retrigger approves again). Each retry
-    reads the pull request again, so it checks the base the pull request has
-    then: a base GitHub did not name is read again, and a base that moves
-    during the check is unknown, since the checks before this one were made
-    for another. A rate limit is not retried here: its window is longer than
-    the waits.
+    reads the pull request again and checks only the base that response names:
+    a response without one, or a read that fails, leaves the scope unknown
+    for that try, and a base that moves during the check leaves it unknown,
+    since the checks before this one were made for another. A rate limit is
+    not retried here: its window is longer than the waits.
     """
-    base = str((current.get("base") or {}).get("sha") or "")
-    unknown = ""
+    first = base  # the first base GitHub named: the checks before this one were made for it
+    named: Optional[str] = base  # the base this try's response names; None: the read failed
     for attempt, delay in enumerate((*SCOPE_RETRY_DELAYS, None)):
         if attempt:
-            again = current_pr()
-            if _head(again) != head_sha or again.get("state") not in (None, "open"):
-                return "moved", "Not approved: the pull request moved on during the scope check (new head, closed or merged)."
-            again_base = str((again.get("base") or {}).get("sha") or "")
-            if base and again_base and again_base != base:
-                unknown = "the pull request's base moved again while its review scope was being read"
-                break
-            base = base or again_base
-        if not base:
-            unknown = "GitHub did not name the pull request's base commit"
-        elif base == scope_base:
-            return "same", ""
-        else:
             try:
-                if scope_holds(base):
+                again = current_pr()
+            except Exception as exc:  # noqa: BLE001 - unknown for this try
+                log(f"{prefix}: WARNING the pull request could not be read again: {exc}")
+                named, unknown = None, f"the pull request could not be read again ({str(exc)[:200]})"
+            else:
+                if _head(again) != head_sha or again.get("state") not in (None, "open"):
+                    return "moved", ("Not approved: the pull request moved on during the scope check "
+                                     "(new head, closed or merged).")
+                named = str((again.get("base") or {}).get("sha") or "")
+                if first and named and named != first:
+                    unknown = "the pull request's base moved again while its review scope was being read"
+                    break
+                first = first or named
+        if named == "":
+            unknown = "GitHub did not name the pull request's base commit"
+        elif named == scope_base:
+            return "same", ""
+        elif named is not None:
+            try:
+                if scope_holds(named):
                     return "same", ""
                 return "changed", ("Not approved: the pull request's base moved since this review, and the "
                                    "repository's review scope there is not the one this review used.")
             except Exception as exc:  # noqa: BLE001 - unknown: retried, then taken as changed
-                log(f"{prefix}: WARNING the review scope at {base[:12]} could not be read: {exc}")
-                unknown = f"the repository's review scope at the new base {base[:12]} could not be read ({str(exc)[:200]})"
+                log(f"{prefix}: WARNING the review scope at {named[:12]} could not be read: {exc}")
+                unknown = f"the repository's review scope at the new base {named[:12]} could not be read ({str(exc)[:200]})"
                 if _rate_limited(exc):
                     break
         if delay is not None:
@@ -799,7 +805,7 @@ def _settle(
                                "Not approved: the pull request's base moved since this review read a file "
                                "from the diff of the old base.")
     if scope_base and scope_holds is not None and current_base != scope_base:
-        outcome, note = _scope_at_base(current, current_pr, head_sha, scope_base, scope_holds, log, prefix)
+        outcome, note = _scope_at_base(current_base, current_pr, head_sha, scope_base, scope_holds, log, prefix)
         if outcome == "moved":
             return note
         if outcome == "changed":

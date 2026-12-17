@@ -269,11 +269,15 @@ class SettleTest(unittest.TestCase):
         self.assertIn("Approved by approver-bot", same)
 
     def settle_scope(self, fake: FakeGh, current, holds) -> str:
-        """``current``: the pull request GitHub returns, or a list of them, one per read (the last repeats)."""
+        """``current``: the pull request GitHub returns, or a list of them, one per read (the last
+        repeats); an exception in the list is raised by that read."""
         reads = list(current) if isinstance(current, list) else [current]
 
         def current_pr():
-            return reads.pop(0) if len(reads) > 1 else reads[0]
+            answer = reads.pop(0) if len(reads) > 1 else reads[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
 
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
@@ -319,10 +323,40 @@ class SettleTest(unittest.TestCase):
         sleep.assert_called_once_with(approver.SCOPE_RETRY_DELAYS[0])
         self.assertEqual(fake.dismissed(), [])
         self.assertIn("Already approved by approver-bot", note)
-        # With no earlier approval, the retried read approves.
+
+    def test_a_retry_checks_only_a_base_the_fresh_response_names(self) -> None:
+        # The read at e fails; the next responses name no base. e is not read again from memory:
+        # the scope stays unknown, and the earlier approval of this head is taken back.
+        self.key()
+        fake = self.approved_at_head()
         flaky = mock.Mock(side_effect=[svc.ServiceError("GitHub API GET failed: 503"), True])
+        no_sha = dict(self.pr, base={"ref": "main"})
         with mock.patch.object(approver.time, "sleep"):
-            self.assertIn("Approved by approver-bot", self.settle_scope(FakeGh(), moved, flaky))
+            note = self.settle_scope(fake, [dict(self.pr, base={"ref": "main", "sha": "e" * 40}), no_sha], flaky)
+        flaky.assert_called_once_with("e" * 40)
+        self.assertIn("GitHub did not name the pull request's base commit", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+
+    def test_a_failed_pull_request_read_stays_inside_the_retries(self) -> None:
+        # The scope read at e fails, then the pull request read fails once: the last try reads
+        # the pull request and the scope again, and the scope holds.
+        self.key()
+        fake = self.approved_at_head()
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        flaky = mock.Mock(side_effect=[svc.ServiceError("GitHub API GET failed: 503"), True])
+        down = svc.ServiceError("GitHub API GET failed: 502")
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, [moved, down, moved], flaky)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(fake.dismissed(), [])
+        self.assertIn("Already approved by approver-bot", note)
+        # Never read again: the scope is unknown, and the earlier approval is taken back.
+        fake = self.approved_at_head()
+        flaky = mock.Mock(side_effect=svc.ServiceError("GitHub API GET failed: 503"))
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(fake, [moved, down], flaky)
+        self.assertIn("could not be read again", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
 
     def test_a_base_that_moves_during_the_retries_is_not_checked_at_the_old_one(self) -> None:
         # The read at e fails; during the wait the base moves to f. The retry does not read e
@@ -348,6 +382,7 @@ class SettleTest(unittest.TestCase):
         self.assertIn("moved on during the scope check", note)
         self.assertEqual(flaky.call_count, 1)
         self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
+        self.assertEqual(fake.dismissed(), [], "the old head's approval is GitHub's to drop, not taken back here")
 
     def test_a_scope_that_stays_unreadable_takes_back_an_earlier_approval(self) -> None:
         # The base moved and every read of its scope fails: the scope is unknown, and an

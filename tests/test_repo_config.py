@@ -494,14 +494,20 @@ class RepositoryFileTest(unittest.TestCase):
         self.assertEqual(reads, [65537], "never the whole body")
 
     def test_the_merge_base_comes_from_a_compare_page_without_files(self) -> None:
-        compared = {"merge_base_commit": {"sha": "m" * 40}, "base_commit": {"sha": "b" * 40},
-                    "commits": [{"sha": "c" * 40}], "status": "diverged"}
-        response = _Response(json.dumps(compared).encode("utf-8"))
-        with mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
-            self.assertEqual("m" * 40, self._client().merge_base("b" * 40, "h" * 40))
-        urlopen.assert_called_once()
-        self.assertEqual("https://api.github.com/repos/acme-corp/app/compare/%s...%s?per_page=1&page=2" % ("b" * 40, "h" * 40),
-                         urlopen.call_args.args[0].full_url)
+        # Page 2 of a one-commit comparison, as GitHub answers it: no commits, no files, and
+        # merge_base_commit still there (the keys of a real response, the values shortened).
+        one_commit = {"url": "u", "html_url": "u", "permalink_url": "u", "diff_url": "u", "patch_url": "u",
+                      "base_commit": {"sha": "b" * 40}, "merge_base_commit": {"sha": "b" * 40},
+                      "status": "ahead", "ahead_by": 1, "behind_by": 0, "total_commits": 1, "commits": []}
+        diverged = dict(one_commit, merge_base_commit={"sha": "m" * 40}, status="diverged", commits=[{"sha": "c" * 40}])
+        for body, expected in ((one_commit, "b" * 40), (diverged, "m" * 40)):
+            response = _Response(json.dumps(body).encode("utf-8"))
+            with self.subTest(status=body["status"]), \
+                    mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
+                self.assertEqual(expected, self._client().merge_base("b" * 40, "h" * 40))
+            urlopen.assert_called_once()
+            self.assertEqual("https://api.github.com/repos/acme-corp/app/compare/%s...%s?per_page=1&page=2"
+                             % ("b" * 40, "h" * 40), urlopen.call_args.args[0].full_url)
 
     def test_the_limit_is_in_bytes_not_characters(self) -> None:
         # 21,845 Hangul syllables (3 bytes each) plus one byte: 65,536 bytes, far fewer characters.
