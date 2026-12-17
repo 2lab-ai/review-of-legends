@@ -3542,6 +3542,36 @@ class ReviewLimitsSettingsTest(AppTestCase):
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"), "the DELETE landed")
 
+    def test_a_write_answers_with_what_it_did_and_a_fresh_read_with_what_is_in_effect(self) -> None:
+        # Another admin writes right after each of this admin's writes: the answer reports this
+        # write (its own value, then the config's), and a fresh GET the newer override.
+        class Busy(FakeDashboardStore):
+            def set_setting(self, key, value, updated_by):
+                row = super().set_setting(key, value, updated_by)
+                super().set_setting(key, {"max_diff_chars": 600000}, "other@company.example")
+                return row
+
+            def delete_setting(self, key, updated_by):
+                existed = super().delete_setting(key, updated_by)
+                super().set_setting(key, {"max_diff_chars": 700000}, "other@company.example")
+                return existed
+
+        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
+                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
+                                    encoding="utf-8")
+        self.store = Busy()
+        client = self.make_client()
+        identity = self.login(client)
+        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                         headers=self.auth_headers(identity)).json()
+        self.assertEqual((put["max_diff_chars"], put["source"], put["updated_by"]), (400000, "dashboard", ADMIN_EMAIL))
+        fresh = client.get("/api/settings/review-limits").json()
+        self.assertEqual((fresh["max_diff_chars"], fresh["updated_by"]), (600000, "other@company.example"))
+        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).json()
+        self.assertEqual((deleted["max_diff_chars"], deleted["source"]), (250000, "config"))
+        fresh = client.get("/api/settings/review-limits").json()
+        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (700000, "dashboard"))
+
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:
         big = 9223372036854775807
         self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": big,

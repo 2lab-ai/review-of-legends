@@ -1995,9 +1995,8 @@ def create_app(
     # again after every change, which picks up another admin's newer value. The
     # ``*_text`` fields carry the exact digits of a value JavaScript numbers
     # cannot hold (past 2**53).
-    read_store = object()  # _limits_payload's default: read the stored row
-
-    async def _limits_payload(active_store: Any, stored: Any = read_store) -> Dict[str, Any]:
+    async def _limits_payload(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """The limits in effect given ``stored``, the dashboard's row (None: no row)."""
         payload: Dict[str, Any] = {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
             "max": review_limits.MAX_MAX_DIFF_CHARS,
@@ -2012,13 +2011,6 @@ def create_app(
         config_chars = review_limits.config_max_diff_chars(config)
         payload["config_max_diff_chars"] = config_chars
         payload["config_max_diff_chars_text"] = str(config_chars)
-        if stored is read_store:
-            stored = None
-            if active_store is not None:
-                try:
-                    stored = await run_in_threadpool(active_store.get_setting, review_limits.SETTING)
-                except Exception:  # noqa: BLE001 - any store failure means the same here
-                    raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None
         chars, source = review_limits.effective(config, value if isinstance(value, dict) else None)
         payload["max_diff_chars"] = chars
@@ -2031,7 +2023,13 @@ def create_app(
 
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
-        payload = await _limits_payload(store)
+        stored = None
+        if store is not None:
+            try:
+                stored = await run_in_threadpool(store.get_setting, review_limits.SETTING)
+            except Exception:  # noqa: BLE001 - any store failure means the same here
+                raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
+        payload = await _limits_payload(stored)
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None
@@ -2050,14 +2048,14 @@ def create_app(
             row = await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
         except ValueError:
             raise _bad_request("the review limits were rejected by the store") from None
-        return _json(await _limits_payload(active_store, stored=row))
+        return _json(await _limits_payload(row))
 
     async def delete_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
         active_store = require_store()
         await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
-        return _json(await _limits_payload(active_store, stored=None))
+        return _json(await _limits_payload(None))
 
     # ---------------------------------------------------------- agent settings
     # Per-agent prompt, required flag and model (store key ``agent:<id>``). Every

@@ -14,13 +14,13 @@ function wholeNumber(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-/** A positive count of characters as its exact digits: the server's text when it sent
- *  it (a JSON number loses digits past 2**53 and is Infinity past ~1.8e308), else the
- *  number's own; null when neither is one. The config may set any positive integer. */
+/** A positive count of characters as its exact digits: the server's text (a JSON number
+ *  loses digits past 2**53 and is Infinity past ~1.8e308; the config may set any positive
+ *  integer), else a number small enough to be exact; null when neither is one. */
 function count(value, digits) {
   if (typeof digits === 'string' && /^[1-9]\d*$/.test(digits)) return digits;
-  if (Number.isInteger(value) && value > 0) return BigInt(value).toString();
-  return null;
+  const exact = wholeNumber(value, null);
+  return exact === null ? null : String(exact);
 }
 
 function text(value) {
@@ -90,13 +90,21 @@ export function parseLimitDraft(draft, limits) {
 
 const NOT_UNDERSTOOD = 'The server\'s answer could not be read, so the change is not confirmed. Reload to check.';
 
-/** What a save did, from the server's answer: `{ confirmed, notice }`. `confirmed` (that
- *  value in effect, from the dashboard) hands the field back to the server value. */
-export function saveOutcome(limits, value) {
+/** "another value is in effect now: …", for a change that landed and was replaced since. */
+function replacedSince(limits) {
+  return `another value is in effect now: ${formatChars(limits.maxDiffCharsText)}, ${describeLimitSource(limits)}.`;
+}
+
+/** What a save did, judged against `limits` (the server's answer or a read after it):
+ *  `{ confirmed, notice }`. `confirmed` (that value in effect, from the dashboard)
+ *  settles the save and hands the field back to the server value. `landed`: the server
+ *  acknowledged this very write, so a different value means another admin wrote since. */
+export function saveOutcome(limits, value, landed = false) {
   if (!limits.known) return { confirmed: false, notice: NOT_UNDERSTOOD };
   if (limits.source === 'dashboard' && limits.maxDiffCharsText === String(value)) {
     return { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' };
   }
+  if (landed) return { confirmed: false, notice: `Your limit was saved, but ${replacedSince(limits)}` };
   return {
     confirmed: false,
     notice: `The server did not confirm the new limit: ${formatChars(limits.maxDiffCharsText)} is in effect, `
@@ -104,12 +112,13 @@ export function saveOutcome(limits, value) {
   };
 }
 
-/** What a reset did, from the server's answer (as saveOutcome). */
-export function resetOutcome(limits) {
+/** What a reset did (as saveOutcome). */
+export function resetOutcome(limits, landed = false) {
   if (!limits.known) return { confirmed: false, notice: NOT_UNDERSTOOD };
   if (limits.source !== 'dashboard') {
     return { confirmed: true, notice: 'Dashboard limit removed. The service is back on its config value.' };
   }
+  if (landed) return { confirmed: false, notice: `The dashboard limit was removed, but ${replacedSince(limits)}` };
   return {
     confirmed: false,
     notice: `The server still reports the dashboard limit (${formatChars(limits.maxDiffCharsText)}).${limits.error ? ` ${limits.error}` : ''}`,

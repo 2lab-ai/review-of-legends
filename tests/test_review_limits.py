@@ -78,7 +78,8 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
         self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base "
-                      "(`git rebase --onto <base> <merged part's old tip> <next part>`)", text)
+                      "(`git rebase --onto <base> <commit the next part was built on> <next part>`), retarget its "
+                      "pull request to that base, and restack the parts after it the same way", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
@@ -193,6 +194,9 @@ class ReviewPrLimitTest(unittest.TestCase):
         client, seen = self.run_review(files, max_diff_chars=180000, stored={"max_diff_chars": 10000})
         self.assertNotIn("x" * 20000, seen[0])
         self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
+        # Every patch is whole: the size is exact, not a floor.
+        self.assertIn(f"the diff of the files it reviews is {svc.diff_chars_needed(files):,} characters", client.reviews[0][0])
+        self.assertNotIn("at least", client.reviews[0][0])
 
     def test_files_left_out_by_the_scope_alone_bring_no_stacking_advice(self) -> None:
         # README.md is left out as documentation: not read, yet the review is not partial.
