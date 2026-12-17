@@ -326,6 +326,7 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         errors = []
         for status, transport, text in ((502, False, "failed"), (None, True, "failed"), (429, False, "slow down"),
                                         (403, False, "API rate limit exceeded"),
+                                        (403, False, "You have triggered an abuse detection mechanism"),
                                         (404, False, '{"message":"No commit found for the ref abc"}')):
             error = svc.ServiceError(f"GitHub API GET failed: {status} {text}")
             error.status_code = status  # type: ignore[attr-defined]

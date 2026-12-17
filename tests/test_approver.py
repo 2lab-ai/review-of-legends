@@ -35,13 +35,15 @@ class FakeGh:
 
     def __init__(self, login: str = "approver-bot", reviews: Optional[List[Dict[str, Any]]] = None,
                  fail: Optional[Dict[str, str]] = None, rules: Optional[List[Dict[str, Any]]] = None,
-                 reviews_after_post: Optional[List[Dict[str, Any]]] = None, listing_lags: bool = False) -> None:
+                 reviews_after_post: Optional[List[Dict[str, Any]]] = None, listing_lags: bool = False,
+                 fail_after_post: Optional[Dict[str, str]] = None) -> None:
         self.login = login
         self.reviews = reviews or []
         self.fail = fail or {}
         self.rules = rules or []
         self.reviews_after_post = reviews_after_post
         self.listing_lags = listing_lags  # a dismissed review is still listed as APPROVED
+        self.fail_after_post = fail_after_post or {}  # failures once a POST was tried
         self.post_tried = False
         self.calls: List[Dict[str, Any]] = []
 
@@ -50,7 +52,8 @@ class FakeGh:
         self.calls.append({"args": args, "input": input, "env": env})
         if "--method" in args and "POST" in args:
             self.post_tried = True
-        for needle, message in self.fail.items():
+        failing = dict(self.fail, **(self.fail_after_post if self.post_tried and "POST" not in args else {}))
+        for needle, message in failing.items():
             if needle in " ".join(args):
                 return subprocess.CompletedProcess(argv, 1, "", f"gh: {message}")
         path = args[1] if args[:1] == ["api"] and len(args) > 1 and not args[1].startswith("--") else (
@@ -239,13 +242,14 @@ class SettleTest(unittest.TestCase):
     def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3,
                stored_readable: bool = True, current_pr=None, reviewed_base: str = "", current_files=None,
                **scope) -> str:
+        read_stored = scope.pop("read_stored", lambda: (stored, stored_readable))
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author=author, reasons=list(reasons), files_total=files_total,
-            reviewed_diff=approver.diff_identity(self.files), stored=stored,
+            reviewed_diff=approver.diff_identity(self.files), read_stored=read_stored,
             current_pr=current_pr or (lambda: self.pr), current_files=current_files or (lambda: self.listed),
             reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
-            log=self.logs.append, stored_readable=stored_readable, runner=fake, reviewed_base=reviewed_base, **scope,
+            log=self.logs.append, runner=fake, reviewed_base=reviewed_base, **scope,
         )
 
     def test_a_moved_base_approves_only_where_the_repository_scope_is_the_same(self) -> None:
@@ -260,7 +264,7 @@ class SettleTest(unittest.TestCase):
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
-            stored=None, current_pr=lambda: moved, current_files=lambda: self.listed,
+            read_stored=lambda: (None, True), current_pr=lambda: moved, current_files=lambda: self.listed,
             reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
             log=self.logs.append, runner=FakeGh(), scope_base="d" * 40, scope_holds=holds,
         )
@@ -269,7 +273,7 @@ class SettleTest(unittest.TestCase):
         same = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
-            stored=None, current_pr=lambda: moved, current_files=lambda: self.listed,
+            read_stored=lambda: (None, True), current_pr=lambda: moved, current_files=lambda: self.listed,
             reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
             log=self.logs.append, runner=FakeGh(), scope_base="d" * 40, scope_holds=lambda base: True,
         )
@@ -277,8 +281,7 @@ class SettleTest(unittest.TestCase):
 
     def settle_scope(self, fake: FakeGh, current, holds) -> str:
         """``current``: the pull request GitHub returns, or a list of them, one per read (the last
-        repeats; an exception in the list is raised by that read). ``listings``: the same for the
-        changed files (default: the reviewed ones)."""
+        repeats; an exception in the list is raised by that read)."""
         # The number of reads per try varies (an approval reads the pull request again), so a
         # list's last answer repeats instead of running out.
         if isinstance(current, list):
@@ -371,17 +374,6 @@ class SettleTest(unittest.TestCase):
         self.assertIn("not the one this review used", note)
         self.assertIn("Dismissed 1 earlier approval(s) of this head while its review scope could not be checked", note)
         self.assertNotIn("may still stand", note)
-        # A scope that stays unknown: each try lists the reviews again and takes back an approval
-        # GitHub lists only now (2), never one taken back already (1).
-        fake = self.approved_at_head()
-        holds = mock.Mock(side_effect=self.unavailable())
-        with mock.patch.object(approver.time, "sleep", side_effect=sleep):
-            note = self.settle_scope(fake, moved, holds)
-        self.assertEqual(holds.call_count, 3)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
-                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
-        self.assertIn("could not be read (HTTP 503)", note)
-        self.assertIn("Dismissed 2 earlier approval(s) of this head while its review scope could not be checked", note)
         # Stale listings on every try, and a new approval listed at each wait: each review is
         # dismissed exactly once across the three tries (the ids add up from try to try).
         fake = self.approved_at_head(listing_lags=True)
@@ -396,30 +388,17 @@ class SettleTest(unittest.TestCase):
         self.assertIn("Dismissed 3 earlier approval(s) of this head", note)
 
     def test_a_switch_turned_off_during_the_wait_is_honored(self) -> None:
-        # On before the wait, off during it: the retry reads the switch again and approves nothing.
+        # On before the wait, off during it, and an approval GitHub lists only now: the retry reads
+        # the switch again, approves nothing, and takes the late approval back (its scope unchecked).
         self.key()
         fake = self.approved_at_head()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
         choices = {"stored": None}
 
-        def on_wait(seconds):
-            choices["stored"] = {"repositories": {"o/r": {"enabled": False}}}
-
-        with mock.patch.object(approver.time, "sleep", side_effect=on_wait):
-            note = self.settle(fake, current_pr=lambda: moved, scope_base="d" * 40,
-                               scope_holds=mock.Mock(side_effect=[self.unavailable(), True]),
-                               read_stored=lambda: (choices["stored"], True))
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
-        self.assertEqual(self.approvals(fake), [], "switched off: nothing approved again")
-        self.assertIn("Dismissed 1 earlier approval(s) of this head", note)
-        # Switched off, but an approval GitHub lists only now had its scope go unchecked: taken back.
-        fake = self.approved_at_head()
-
         def off_and_late(seconds):
-            on_wait(seconds)
+            choices["stored"] = {"repositories": {"o/r": {"enabled": False}}}
             fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
-        choices["stored"] = None
         with mock.patch.object(approver.time, "sleep", side_effect=off_and_late):
             note = self.settle(fake, current_pr=lambda: moved, scope_base="d" * 40,
                                scope_holds=mock.Mock(side_effect=[self.unavailable(), True]),
@@ -427,7 +406,7 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
                                             "repos/o/r/pulls/7/reviews/2/dismissals"])
         self.assertIn("auto-approve was turned off while the review scope could not be checked", note)
-        self.assertEqual(self.approvals(fake), [])
+        self.assertEqual(self.approvals(fake), [], "switched off: nothing approved again")
         # The switch cannot be read on the retry: the same, nothing approved and the late one taken back.
         fake = self.approved_at_head()
 
@@ -454,14 +433,35 @@ class SettleTest(unittest.TestCase):
         self.assertNotIn("secret", note)
         self.assertNotIn("<a", note)
         self.assertFalse([line for line in self.logs if "secret" in line or "<a" in line], "nor in the log")
-        # Retries that all fail: the note and their log lines name the status only.
+        # Retries whose PR reads all fail: the note and their log lines name the status only.
         with mock.patch.object(approver.time, "sleep"):
             note = self.settle_scope(FakeGh(), [moved, leaky], mock.Mock(side_effect=self.unavailable()))
-        self.assertIn("Trying again failed (HTTP 503)", note)
+        self.assertIn("the pull request could not be read again (HTTP 503)", note)
         self.assertNotIn("secret", note)
         self.assertNotIn("<a", note)
-        self.assertTrue([line for line in self.logs if "settling the approval again failed (HTTP 503)" in line])
+        self.assertTrue([line for line in self.logs if "could not be read again (HTTP 503)" in line])
         self.assertFalse([line for line in self.logs if "secret" in line or "<a" in line])
+
+    def test_failed_pull_request_reads_on_the_retries_still_take_back_a_late_approval(self) -> None:
+        # Every retry's PR read fails, and GitHub lists approval 2 only after the first try: the
+        # approver's own listing still runs on each try, and 2 is taken back.
+        self.key()
+        fake = self.approved_at_head()
+        late = iter([2])
+
+        def appear(seconds):
+            for review_id in late:
+                fake.reviews.append({"id": review_id, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+        down = svc.ServiceError("GitHub API GET failed: 502")
+        down.status_code = 502  # type: ignore[attr-defined]
+        with mock.patch.object(approver.time, "sleep", side_effect=appear):
+            note = self.settle_scope(fake, [dict(self.pr, base={"ref": "main", "sha": "e" * 40}), down],
+                                     mock.Mock(side_effect=self.unavailable()))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                            "repos/o/r/pulls/7/reviews/2/dismissals"])
+        self.assertIn("the pull request could not be read again (HTTP 502)", note)
+        self.assertIn("Dismissed 2 earlier approval(s) of this head", note)
 
     def test_a_retry_whose_approval_write_is_unconfirmed_is_not_repeated(self) -> None:
         # The retry sends the POST and its handling raises (not a gh error): the write may have
@@ -516,9 +516,9 @@ class SettleTest(unittest.TestCase):
                 (dict(moved, head={"sha": "9" * 40}), "moved on since this review", 1),
                 (dict(moved, head={}), "moved on since this review", 1),
                 (dict(moved, state="closed"), "moved on since this review", 1),
-                (svc.ServiceError("GitHub API GET failed: 502"), "Trying again failed", 2),
-                (limited, "Trying again failed (HTTP 403)", 1),  # a rate limit ends the retries
-                (approver.ApproverError("gh api failed: HTTP 429 slow down", status=429), "Trying again failed (HTTP 429)", 1)):
+                (svc.ServiceError("GitHub API GET failed: 502"), "could not be read again (ServiceError)", 2),
+                (limited, "could not be read again (HTTP 403)", 1),  # a rate limit ends the retries
+                (approver.ApproverError("gh api failed: HTTP 429 slow down", status=429), "could not be read again (HTTP 429)", 1)):
             with self.subTest(why=why, answer=str(answer)[:40]):
                 fake = self.approved_at_head()
                 flaky = mock.Mock(side_effect=self.unavailable())
@@ -639,6 +639,35 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
                                             "repos/o/r/pulls/7/reviews/99/dismissals"])
         self.assertIn("Approval withdrawn: the head moved to 999999999999", note)
+
+    def test_an_unknown_post_and_a_failed_confirmation_are_reported_by_status(self) -> None:
+        # The retry's POST answers 502 and the listing that would confirm it answers 503: one
+        # POST, an unknown outcome, and both statuses without either response body.
+        self.key()
+        fake = FakeGh(fail={"POST": "<i>post-secret</i> (HTTP 502)"},
+                      fail_after_post={"reviews?per_page=100": "<i>list-secret</i> (HTTP 503)"})
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                     mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
+        self.assertIn("has an unknown outcome (HTTP 502)", note)
+        self.assertTrue([line for line in self.logs if "(HTTP 502; listing: HTTP 503)" in line])
+        self.assertFalse([text for text in [note] + self.logs if "secret" in text or "<i>" in text])
+
+    def test_an_incomplete_listing_does_not_get_past_the_scope_take_back(self) -> None:
+        # GitHub counts 4 changed files, the review read 3, and the scope read fails once: the
+        # standing approval is taken back before the wait, and the count still blocks a replacement.
+        self.key()
+        fake = self.approved_at_head()
+        incomplete = dict(self.pr, base={"ref": "main", "sha": "e" * 40}, changed_files=4)
+
+        def on_wait(seconds):
+            self.assertEqual([review["state"] for review in fake.reviews], ["DISMISSED"])
+
+        with mock.patch.object(approver.time, "sleep", side_effect=on_wait):
+            note = self.settle_scope(fake, incomplete, mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertIn("the review read 3 of the 4 changed files", note)
+        self.assertEqual(self.approvals(fake), [])
 
     def test_a_posted_approval_that_cannot_be_withdrawn_is_reported_by_status(self) -> None:
         # The retry's POST lands, the read after it fails, and withdrawing review 99 fails too.
@@ -920,7 +949,7 @@ class SettleTest(unittest.TestCase):
         fake = FakeGh()
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
-            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), read_stored=lambda: (None, True),
             current_pr=lambda: self.pr, current_files=lambda: listings.pop(0), reviewer_login=lambda: "",
             approval_gate=lambda: None, version="v", log=self.logs.append, runner=fake,
         )
@@ -944,7 +973,7 @@ class SettleTest(unittest.TestCase):
         fake = FakeGh()
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
-            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), stored=None,
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files), read_stored=lambda: (None, True),
             current_pr=lambda: self.pr, current_files=lambda: self.files, reviewer_login=lambda: "",
             approval_gate=gate, version="v", log=self.logs.append, runner=fake,
         )
@@ -998,7 +1027,7 @@ class SettleTest(unittest.TestCase):
 
         note = approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
-            pr_author="dev", reasons=[], files_total=3, reviewed_diff="", stored=None, current_pr=broken,
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff="", read_stored=lambda: (None, True), current_pr=broken,
             current_files=lambda: [], reviewer_login=lambda: "", approval_gate=lambda: None, version="v",
             log=self.logs.append, runner=FakeGh(),
         )

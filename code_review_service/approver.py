@@ -657,13 +657,11 @@ def settle(
     approval_gate: Callable[[], Optional[str]],
     version: str,
     log: Callable[[str], None],
-    stored: Any = None,
-    stored_readable: bool = True,
+    read_stored: Callable[[], Tuple[Any, bool]],
     runner: Callable[..., Any] = subprocess.run,
     reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
-    read_stored: Optional[Callable[[], Tuple[Any, bool]]] = None,
 ) -> str:
     """Approve a passing reviewed head, or take back the approver's approval of a failing one.
 
@@ -673,23 +671,22 @@ def settle(
 
     The approval is for exactly what was reviewed: ``head_sha`` on ``base_ref``
     with the diff ``reviewed_diff`` (diff_identity of the files the review
-    listed). ``stored_readable`` False means the dashboard's choices could not
-    be read: the switch is then off (dismissal still runs). ``reviewed_base``
+    listed). ``read_stored`` reads the dashboard's choices, ``(stored, readable)``, on
+    every try (a switch turned off during a retry's wait is honored); readable
+    False means they could not be read: the switch is then off (dismissal still
+    runs). ``reviewed_base``
     (set when the review read a file from the diff of its base and head, not
     from GitHub's list) is the base commit that diff was of: the pull request
     must still have it, since GitHub's list alone does not show that change.
     ``scope_base`` is the base commit the review read its scope at (the
     repository's own file); when the pull request's base moved since,
     ``scope_holds(new base)`` must say that scope still applies there.
-    ``read_stored``, when given, reads ``(stored, stored_readable)`` on every try
-    instead, so a switch turned off during a retry's wait is honored.
     """
     prefix = f"{repo} pr #{number}"
     wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
 
     def attempt(dismissed: Optional[List[int]] = None) -> str:
-        # The dashboard's switch, read again on every try when a reader is given.
-        choices, readable = read_stored() if read_stored is not None else (stored, stored_readable)
+        choices, readable = read_stored()  # the dashboard's switch, read on every try
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
@@ -813,7 +810,13 @@ def _settle(
         why = "auto-approve was turned off" if switched_off else "the dashboard's auto-approve choices could not be read"
         return take_back(f"Not approved: {why} while the review scope could not be checked.")
 
-    current = current_pr()
+    try:
+        current = current_pr()
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        if dismissed is None:
+            raise
+        log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
+        return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
     if reasons:
         # A failing head takes back every approval the approver gave on the PR,

@@ -8026,8 +8026,7 @@ def review_pr(
                 # approves only where that file still says the same.
                 scope_base=base_sha,
                 scope_holds=lambda base: same_repository_config(client, base, repo_config, config),
-                # Read on every try: a switch turned off during a retry's wait is honored.
-                read_stored=approval_choices,
+                read_stored=approval_choices,  # read on every try
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),
                 reviewer_login=lambda: client.bot_login(),
