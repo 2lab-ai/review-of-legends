@@ -493,13 +493,14 @@ def _mine_approved(reviews: List[Dict[str, Any]], login: str) -> List[Dict[str, 
 def _dismiss_all(
     gh_bin: str, token: str, repo: str, number: int, reviews: List[Dict[str, Any]], message: str, **kwargs: Any
 ) -> Tuple[int, List[str]]:
+    """Dismiss ``reviews``: how many, and each failure by its HTTP status (never the response text)."""
     dismissed, failures = 0, []
     for review in reviews:
         try:
             dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
             dismissed += 1
         except ApproverError as exc:
-            failures.append(str(exc))
+            failures.append(_failure(exc))
     return dismissed, failures
 
 
@@ -581,20 +582,15 @@ def _dismiss_head(
         log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
         return [], f"the pull request's reviews could not be listed ({_failure(exc)})"
     mine = [review for review in _mine_approved(listed, login) if review.get("commit_id") == head_sha]
-    message = f"Review of Legends: {note.replace('Not approved: ', '')}"
-    dismissed: List[int] = []
-    failure = ""
-    for review in mine:
-        try:
-            dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
-            dismissed.append(int(review["id"]))
-        except ApproverError as exc:
-            failure = failure or str(exc)
-    if failure:
-        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]}: {failure}")
-    elif dismissed:
-        log(f"{prefix}: dismissed {len(dismissed)} approval(s) by {login} of {head_sha[:12]}: {note}")
-    return dismissed, failure
+    count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
+                                   f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+    if failures:
+        # A failure stops the retries: the ids are not needed then.
+        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]} ({failures[0]})")
+        return [], f"the dismissal failed ({failures[0]})"
+    if count:
+        log(f"{prefix}: dismissed {count} approval(s) by {login} of {head_sha[:12]}: {note}")
+    return [int(review["id"]) for review in mine], ""  # list_reviews keeps int ids only
 
 
 def _dismissal_note(note: str, login: str, dismissed: List[int], failure: str) -> str:
@@ -620,9 +616,11 @@ def _status(exc: Exception) -> Optional[int]:
 
 
 def is_rate_limited(exc: Exception) -> bool:
-    """A GitHub rate limit (429, or a 403 that says so): its window is longer than a retry's wait."""
+    """A GitHub rate limit: 429, or a 403 that names a rate limit or the abuse detection that
+    throttles too. Its window is longer than a retry's wait."""
     status = _status(exc)
-    return status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+    text = str(exc).lower()
+    return status == 429 or (status == 403 and ("rate limit" in text or "abuse detection" in text))
 
 
 def _failure(exc: Exception) -> str:
@@ -867,8 +865,11 @@ def _settle(
     problem = approval_gate()
     if problem:
         return f"Not approved: {problem}."
-    if any(review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])
-           for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
+    def standing(review: Dict[str, Any]) -> bool:
+        # A review this settlement dismissed is not standing, whatever GitHub still lists.
+        return review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])
+
+    if any(standing(review) for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
     if wrote is not None:
         wrote["approval"] = True
@@ -880,7 +881,7 @@ def _settle(
         # The outcome is unknown (a timeout, a reset, a 5xx): find the approval if it landed.
         try:
             found = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
-                     if review.get("commit_id") == head_sha]
+                     if standing(review)]
         except ApproverError as again:
             log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome: {exc}; {again}")
             return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); check the PR's "
@@ -906,7 +907,7 @@ def _settle(
         elif diff_identity(current_files()) != reviewed_diff:
             why = "the pull request's diff changed"
     except Exception as exc:  # noqa: BLE001 - unknown is treated as moved
-        why = f"the pull request could not be read again ({exc})"
+        why = f"the pull request could not be read again ({_failure(exc)})"
     if why:
         posted_id = posted.get("id")
         try:
@@ -915,9 +916,9 @@ def _settle(
             dismiss(gh_bin, token, repo, number, posted_id,
                     f"Review of Legends: {why} while {head_sha[:12]} was being approved.", **kwargs)
         except ApproverError as exc:
-            log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it: {exc}")
-            return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn ({exc}): "
-                    "dismiss it by hand.")
+            log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it ({_failure(exc)})")
+            return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn "
+                    f"({_failure(exc)}): dismiss it by hand.")
         log(f"{prefix}: withdrew the approval of {head_sha[:12]}: {why}")
         return f"Approval withdrawn: {why} while {head_sha[:12]} was being approved."
     url = str(posted.get("html_url") or "")

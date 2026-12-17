@@ -372,13 +372,14 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         unnamed = _Client(files, rol_config=rol, merge_base="")
         self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
         # A rate limit on the compare call fails the attempt: the review could not be posted under it.
-        limited = svc.ServiceError("GitHub API GET failed: 403 API rate limit exceeded")
-        limited.status_code = 403  # type: ignore[attr-defined]
-        throttled = _Client(files, rol_config=rol)
-        throttled.merge_base.side_effect = limited
-        with self.assertRaises(svc.ServiceError):
-            self.run_review(throttled)
-        self.assertEqual(throttled.reviews, [])
+        for text in ("API rate limit exceeded", "You have triggered an abuse detection mechanism"):
+            limited = svc.ServiceError("GitHub API GET failed: 403 " + text)
+            limited.status_code = 403  # type: ignore[attr-defined]
+            throttled = _Client(files, rol_config=rol)
+            throttled.merge_base.side_effect = limited
+            with self.subTest(text=text), self.assertRaises(svc.ServiceError):
+                self.run_review(throttled)
+            self.assertEqual(throttled.reviews, [])
         # An unknown merge base is not the base either.
         unknown = _Client(files)
         unknown.merge_base.side_effect = svc.ServiceError("GitHub API GET failed: 502")
@@ -499,6 +500,21 @@ class RepositoryFileTest(unittest.TestCase):
         with mock.patch.object(svc.urllib.request, "urlopen", urlopen):
             with self.assertRaisesRegex(svc.ServiceError, "No commit found"):
                 self._client().repository_file(".github/rol.config", "abc")
+
+    def test_a_missing_base_commit_fails_the_config_read_and_a_missing_file_does_not(self) -> None:
+        # Through the real client: GitHub's 404 for a ref it cannot find re-raises (the attempt is
+        # retried), and its 404 for an absent file reads as no file.
+        def urlopen_for(message):
+            def urlopen(request, timeout=None):
+                raise svc.urllib.error.HTTPError(request.full_url, 404, "Not Found", {},
+                                                 io.BytesIO(json.dumps({"message": message}).encode("utf-8")))
+            return urlopen
+
+        with mock.patch.object(svc.urllib.request, "urlopen", urlopen_for("No commit found for the ref abc")):
+            with self.assertRaisesRegex(svc.ServiceError, "No commit found"):
+                svc.read_repository_config(self._client(), "a" * 40)
+        with mock.patch.object(svc.urllib.request, "urlopen", urlopen_for("Not Found")):
+            self.assertEqual((None, ""), svc.read_repository_config(self._client(), "a" * 40))
 
     def test_a_body_cut_short_is_a_passing_failure(self) -> None:
         response = _Response(b'{"exclude')
