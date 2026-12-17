@@ -112,7 +112,7 @@ ensure_dirs() {
 # user/. A job loaded in user/ makes "bootstrap gui/" fail with error 5, so
 # every restart unloads it from both.
 install_domain() {
-    if launchctl print "$GUI_DOMAIN" >/dev/null 2>&1; then
+    if launchctl_within "$PROBE_SECONDS" print "$GUI_DOMAIN" >/dev/null 2>&1; then
         echo "$GUI_DOMAIN"
     else
         echo "$USER_DOMAIN"
@@ -123,7 +123,7 @@ install_domain() {
 loaded_domain() {
     local candidate
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        if launchctl print "$candidate/$1" >/dev/null 2>&1; then
+        if launchctl_within "$PROBE_SECONDS" print "$candidate/$1" >/dev/null 2>&1; then
             echo "$candidate"
             return 0
         fi
@@ -207,26 +207,24 @@ label_presence() {
 # a second one would unload the first one's job between its bootout and its
 # bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
 # file per label in LOCK_DIR, a directory of this user's own, closed to
-# others. A python3 holder takes it and keeps it while this shell runs: the
-# EXIT trap ends the holder, and if the shell is killed the holder sees it is
-# no longer its parent and exits. No other process of the install has the
-# lock's descriptor, so nothing a killed install leaves behind keeps the lock.
+# others. A python3 holder takes it and keeps it while this shell runs; the
+# EXIT trap ends it. If the shell is killed, the holder keeps the lock while
+# commands the shell started (its process group) still run, at most
+# LOCK_GRACE_SECONDS (every launchctl call is bounded below that), then lets
+# go. No other process has the lock's descriptor. The holder reports through
+# a marker file in LOCK_DIR, written only after it has checked the directory.
 LOCK_DIR="$HOME/.review-of-legends-locks"
 LOCK_HOLDER=""
+LOCK_GRACE_SECONDS=35
 take_label_lock() {
-    local handoff answer i
-    # The holder reports through a private directory (mktemp -d, mode 0700).
-    handoff="$(mktemp -d "${TMPDIR:-/tmp}/rol-lock.XXXXXX")" || { err "cannot create a directory for the lock handoff"; return 1; }
+    local marker="$LOCK_DIR/.$1.$$.held" rc=0 i
     python3 -I -c '
 import errno, fcntl, os, stat, sys, time
-directory, label, handoff, installer = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-status = os.path.join(handoff, "status")
+directory, label, installer, grace = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
 if os.getppid() != installer:
     sys.exit(1)  # the installer is gone already: take nothing
-def report(text):
-    with open(status + ".new", "w") as handle:
-        handle.write(text)
-    os.replace(status + ".new", status)
+group = os.getpgrp()  # the installer and the commands it starts
+os.setsid()  # out of that group, to watch it
 path = os.path.join(directory, label + ".lock")
 try:
     try:
@@ -235,41 +233,47 @@ try:
         pass
     meta = os.lstat(directory)
     if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-        report("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)" % directory)
-        sys.exit(1)
+        sys.exit(3)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
-        report("%s is not a regular file" % path)
-        sys.exit(1)
+        sys.exit(4)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    marker = os.path.join(directory, ".%s.%d.held" % (label, installer))
+    os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600))
 except OSError as exc:
-    if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-        report("another install, start or stop of %s is running (lock %s)" % (label, path))
-    else:
-        report("cannot lock %s: %s" % (path, exc))
-    sys.exit(1)
-report("held")
+    sys.exit(5 if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else 6)
 while os.getppid() == installer:
     time.sleep(0.2)
-' "$LOCK_DIR" "$1" "$handoff" "$$" </dev/null >/dev/null 2>&1 &
+deadline = time.monotonic() + grace
+while time.monotonic() < deadline:
+    try:
+        os.killpg(group, 0)
+    except OSError:
+        break  # nothing the installer started is left
+    time.sleep(0.2)
+' "$LOCK_DIR" "$1" "$$" "$LOCK_GRACE_SECONDS" </dev/null >/dev/null 2>&1 &
     LOCK_HOLDER=$!
-    # The holder only opens a file: its answer comes at once (30 s at most).
+    # The holder only opens files: its answer comes at once (30 s at most).
     for (( i = 0; i < 600; i++ )); do
-        [[ -s "$handoff/status" ]] && break
+        [[ -e "$marker" ]] && break
         kill -0 "$LOCK_HOLDER" 2>/dev/null || break
         /bin/sleep 0.05
     done
-    answer="$(cat "$handoff/status" 2>/dev/null || true)"
-    rm -f "$handoff/status" "$handoff/status.new"
-    rmdir "$handoff" 2>/dev/null || true
-    if [[ "$answer" != held ]]; then
-        kill "$LOCK_HOLDER" 2>/dev/null || true
-        wait "$LOCK_HOLDER" 2>/dev/null || true
-        LOCK_HOLDER=""
-        err "${answer:-the lock for $1 could not be taken}"
-        return 1
+    if [[ -e "$marker" ]]; then
+        rm -f "$marker"
+        trap release_label_lock EXIT
+        return 0
     fi
-    trap release_label_lock EXIT
+    kill "$LOCK_HOLDER" 2>/dev/null || true
+    wait "$LOCK_HOLDER" 2>/dev/null || rc=$?
+    LOCK_HOLDER=""
+    case $rc in
+        3) err "cannot use the lock directory $LOCK_DIR: it must be a directory of this user, closed to others (mode 0700)" ;;
+        4) err "$LOCK_DIR/$1.lock is not a regular file" ;;
+        5) err "another install, start or stop of $1 is running (lock $LOCK_DIR/$1.lock)" ;;
+        *) err "cannot lock $LOCK_DIR/$1.lock" ;;
+    esac
+    return 1
 }
 
 release_label_lock() {
@@ -373,11 +377,27 @@ bootstrap_plist() {
 publish_plist() {
     local staged
     staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 1; }
-    if ! generate_plist "$1" > "$staged" || ! mv -f "$staged" "$PLIST"; then
+    if ! generate_plist "$1" > "$staged" || ! replace_file "$staged" "$PLIST"; then
         rm -f "$staged"
         err "cannot write $PLIST"
         return 1
     fi
+}
+
+# Move file $1 to exactly path $2 (rename(2)): onto a directory at $2 it
+# fails, where mv would move the file into it.
+replace_file() {
+    python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
+}
+
+# Whether $PLIST is a plist for this label (a regular file whose Label is
+# $LABEL): the only file a rollback may hand to launchctl bootstrap.
+plist_is_this_label() {
+    python3 -I -c '
+import plistlib, sys
+with open(sys.argv[1], "rb") as handle:
+    sys.exit(0 if plistlib.load(handle).get("Label") == sys.argv[2] else 1)
+' "$PLIST" "$LABEL" 2>/dev/null
 }
 
 # Whether $PLIST is still the plist this install writes for domain $1: a
@@ -420,7 +440,7 @@ is_loaded() {
 print_job() {
     local where
     where="$(loaded_domain "$1")"
-    [[ -n "$where" ]] && launchctl print "$where/$1" 2>/dev/null
+    [[ -n "$where" ]] && launchctl_within "$PROBE_SECONDS" print "$where/$1" 2>/dev/null
 }
 
 is_running() {
@@ -575,6 +595,10 @@ cmd_install() {
     # and published only once the old job is gone: a failed install leaves
     # the installed plist as it was.
     local staged
+    if [[ -d "$PLIST" ]]; then
+        err "$PLIST is a directory; remove it before installing"
+        return 1
+    fi
     if ! plist_replaceable; then
         err "$PLIST is marked immutable or append-only (chflags); clear the flag before installing"
         return 1
@@ -584,12 +608,13 @@ cmd_install() {
         rm -f "$staged"
         return 1
     fi
-    if ! mv -f "$staged" "$PLIST"; then
-        # The old job is down and its plist unchanged: start it again from that.
+    if ! replace_file "$staged" "$PLIST"; then
+        # The old job is down and its plist unchanged: start it again from
+        # that, if it still is a plist for this label.
         rm -f "$staged"
         err "cannot replace $PLIST; starting the job again from the installed plist"
-        if launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$domain" "$PLIST"; then
-            launchctl kickstart -k "$domain/$LABEL" || true
+        if plist_is_this_label && launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$domain" "$PLIST"; then
+            launchctl_within "$BOOTSTRAP_SECONDS" kickstart -k "$domain/$LABEL" || true
         fi
         return 1
     fi
@@ -609,7 +634,7 @@ cmd_install() {
         (( rc == 2 )) || err "launchctl bootstrap $domain failed"
         return 1
     fi
-    launchctl kickstart -k "$domain/$LABEL"
+    launchctl_within "$BOOTSTRAP_SECONDS" kickstart -k "$domain/$LABEL"
     sleep 2
 
     if is_running; then
@@ -672,9 +697,9 @@ cmd_start() {
             err "$PLIST cannot be read; run './service.sh install' to rewrite it"
             return 1
         fi
-        launchctl bootstrap "$domain" "$PLIST"
+        launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$domain" "$PLIST"
     fi
-    launchctl kickstart -k "$domain/$LABEL"
+    launchctl_within "$BOOTSTRAP_SECONDS" kickstart -k "$domain/$LABEL"
     sleep 2
     if is_running; then
         ok "Service started (PID: $(get_pid))"

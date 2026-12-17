@@ -707,15 +707,14 @@ def build_plist(root: Path, venv_dir: Path, settings_file: Path, target_domain: 
     return spec
 
 
-def stage_plist(spec: Dict[str, Any], destination: Path) -> Path:
-    """Write ``spec`` to a new private file (mode 0600) beside ``destination``
-    and return it; ``os.replace`` publishes it. ``plistlib`` owns the XML
-    escaping; never format plists with strings."""
+def stage_plist(data: bytes, destination: Path) -> Path:
+    """Write ``data`` to a new private file (mode 0600) beside ``destination``
+    and return it; ``os.replace`` publishes it."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
     try:
         with os.fdopen(fd, "wb") as handle:
-            plistlib.dump(spec, handle)
+            handle.write(data)
         os.chmod(tmp_name, 0o600)
     except BaseException:
         os.unlink(tmp_name)
@@ -723,23 +722,35 @@ def stage_plist(spec: Dict[str, Any], destination: Path) -> Path:
     return Path(tmp_name)
 
 
-def write_plist(spec: Dict[str, Any], destination: Path) -> None:
-    """Replace ``destination`` with ``spec`` in one step (stage_plist)."""
-    os.replace(str(stage_plist(spec, destination)), str(destination))
-
-
-def replace_bytes(data: bytes, destination: Path) -> None:
-    """Replace ``destination`` with ``data`` in one step (a private temporary file, then os.replace)."""
-    fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
+def publish(staged: Path, destination: Path) -> None:
+    """``os.replace`` ``staged`` onto ``destination``; the staged file goes either way."""
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, str(destination))
+        os.replace(str(staged), str(destination))
     except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        try:
+            staged.unlink()
+        except OSError:
+            pass
         raise
+
+
+def write_bytes(data: bytes, destination: Path) -> None:
+    """Replace ``destination`` with ``data`` in one step."""
+    publish(stage_plist(data, destination), destination)
+
+
+def write_plist(spec: Dict[str, Any], destination: Path) -> None:
+    """Replace ``destination`` with ``spec`` in one step. ``plistlib`` owns the
+    XML escaping; never format plists with strings."""
+    write_bytes(plistlib.dumps(spec), destination)
+
+
+def read_or_none(path: Path) -> Optional[bytes]:
+    """``path``'s bytes, or None when it cannot be read (gone, a directory, ...)."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 def replaceable(destination: Path) -> bool:
@@ -954,11 +965,12 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
         require_launchd_answers(LABEL)
         warn("%s was loaded by another process during the install; unloading it again" % LABEL)
         boot_out(LABEL)
-        # That process may have left its own plist at destination: write ours again.
-        if destination.read_bytes() != intended:
-            replace_bytes(intended, destination)
+        # That process may have left its own plist at destination, or moved it
+        # away: write ours again.
+        if read_or_none(destination) != intended:
+            write_bytes(intended, destination)
         completed = bootstrap_once(target, destination)
-    if completed.returncode == 0 and destination.read_bytes() != intended:
+    if completed.returncode == 0 and read_or_none(destination) != intended:
         fail("%s was replaced by another process during the install" % destination)
     return completed
 
@@ -987,19 +999,38 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
     the Background session.
     """
     # Checked before anything is unloaded, so a running job stays up:
-    # launchctl answers in both domains, the target domain exists, and the
-    # new plist is staged (a full or read-only disk fails here).
+    # launchctl answers in both domains, the target domain exists, the plist
+    # path can take a file, and the new plist is staged (a full or read-only
+    # disk fails here). ``intended``: the bytes this run means launchd to
+    # load, taken before anything is published (never read back from the path).
     require_launchd_answers(LABEL)
-    if run(["launchctl", "print", target_domain], check=False, capture=True).returncode != 0:
+    try:
+        domain_answer = run(["launchctl", "print", target_domain], check=False, capture=True,
+                            timeout=PROBE_SECONDS).returncode
+    except (subprocess.TimeoutExpired, OSError):
+        fail("launchctl print %s did not answer; %s left as it is" % (target_domain, LABEL))
+    if domain_answer != 0:
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
+    if destination.is_dir():
+        fail("%s is a directory; remove it before installing" % destination)
+    # The installed plist, if it is one for this label: what a rollback may load.
+    previous = read_or_none(destination)
+    try:
+        if previous is not None and plistlib.loads(previous).get("Label") != LABEL:
+            previous = None
+    except Exception:  # noqa: BLE001 - not a plist: nothing to roll back to
+        previous = None
     staged = None
     if spec is not None:
         if not replaceable(destination):
             fail("%s is marked immutable or append-only (chflags); clear the flag before installing" % destination)
+        intended = plistlib.dumps(spec)
         try:
-            staged = stage_plist(spec, destination)
+            staged = stage_plist(intended, destination)
         except OSError as exc:
             fail("cannot write the plist beside %s: %s" % (destination, exc))
+    else:
+        intended = destination.read_bytes()
     try:
         boot_out(LABEL)
     except BaseException:
@@ -1008,24 +1039,26 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         raise
     if staged is not None:
         try:
-            os.replace(str(staged), str(destination))
+            publish(staged, destination)
         except OSError as exc:
-            # The old job is down and its plist unchanged: start it again from that.
-            staged.unlink()
+            # The old job is down: start it again from the installed plist, if
+            # it still is the one for this label that was there before.
             warn("cannot replace %s (%s); starting the job again from the installed plist" % (destination, exc))
-            if bootstrap_once(target_domain, destination).returncode == 0:
-                run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], check=False, capture=True)
+            if previous is not None and read_or_none(destination) == previous:
+                if bootstrap_once(target_domain, destination).returncode == 0:
+                    run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], check=False, capture=True)
             fail("cannot replace %s: %s" % (destination, exc))
         info("launchd job written: %s" % destination)
-    completed = bootstrap_into(target_domain, destination, destination.read_bytes())
+    completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0 and target_domain == gui_domain():
         warn("launchctl bootstrap %s failed (%s); installing into %s"
              % (target_domain, (completed.stdout or "").strip(), user_domain()))
         target_domain = user_domain()
-        spec = plistlib.loads(destination.read_bytes())
+        spec = plistlib.loads(intended)
         spec["LimitLoadToSessionType"] = session_type(target_domain)
-        write_plist(spec, destination)
-        completed = bootstrap_into(target_domain, destination, destination.read_bytes())
+        intended = plistlib.dumps(spec)
+        write_bytes(intended, destination)
+        completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0:
         fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))
     run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)])
