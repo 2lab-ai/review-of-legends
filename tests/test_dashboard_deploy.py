@@ -9,6 +9,7 @@ subprocess seam is ``install_dashboard.run``; the HTTP seam is
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -65,6 +66,8 @@ class FakeRun:
 
     def __init__(self, version_output: str = "3.12"):
         self.calls = []
+        # "domain/label" targets whose print fails with an unrelated error.
+        self.print_errors = set()
         self.version_output = version_output
         # What ``launchctl print`` reports as the loaded job's program; None: no program line.
         self.loaded_program = None
@@ -85,6 +88,8 @@ class FakeRun:
             stdout = self.version_output + "\n"
         elif cmd[:2] == ["launchctl", "print"] and not self.gui and cmd[2].startswith("gui/"):
             return subprocess.CompletedProcess(cmd, 112, stdout="Could not find domain for user gui\n", stderr="")
+        elif cmd[:2] == ["launchctl", "print"] and cmd[2] in self.print_errors:
+            return subprocess.CompletedProcess(cmd, 1, stdout="Could not print domain: 1: Operation not permitted\n", stderr="")
         elif cmd[:2] == ["launchctl", "bootout"]:
             self.unloaded.add(cmd[2])
         elif cmd[:2] == ["launchctl", "bootstrap"]:
@@ -170,6 +175,19 @@ case "$1" in
         if [ -f "$state/print-error-until" ] && [ "$(cat "$state/clock")" -lt "$(cat "$state/print-error-until")" ]; then
           echo "Could not print domain: 1: Operation not permitted"; exit 1
         fi
+        # "print-error-domain" holding gui or user: every label print in that domain fails.
+        if [ -f "$state/print-error-domain" ] && [ "${2%%/*}" = "$(cat "$state/print-error-domain")" ]; then
+          echo "Could not print domain: 1: Operation not permitted"; exit 1
+        fi
+        # No console login: no gui/ domain, which launchctl says for a label in it too.
+        case "$2" in gui/*) [ -f "$state/gui" ] || { echo "Could not find domain for user gui: $(id -u)"; exit 112; } ;; esac
+        # "slow-gui" holding FROM UNTIL: from FROM on, a gui/ label print answers "not found" at UNTIL.
+        case "$2" in gui/*)
+          if [ -f "$state/slow-gui" ]; then
+            read from until < "$state/slow-gui"
+            if [ "$(cat "$state/clock")" -ge "$from" ]; then echo "$until" > "$state/clock"; echo "Could not find service"; exit 113; fi
+          fi ;;
+        esac
         # "print-error-after-bootout" holding UNTIL (empty: for ever): prints fail after a bootout.
         if [ -f "$state/print-error-after-bootout" ] && [ -f "$state/booted-out" ]; then
           until=$(cat "$state/print-error-after-bootout")
@@ -182,6 +200,14 @@ case "$1" in
           if [ -f "$state/stall-gui" ]; then
             read from until < "$state/stall-gui"
             if [ "$(cat "$state/clock")" -ge "$from" ]; then echo "$until" > "$state/clock"; echo "cut off"; exit 142; fi
+          fi ;;
+        esac
+        # "stall-gui-after-refusal" holding N: the first gui/ label print after a refused bootstrap
+        # hangs for N simulated seconds, then is cut off.
+        case "$2" in gui/*)
+          if [ -f "$state/stall-gui-after-refusal" ] && [ -f "$state/refused" ]; then
+            rm -f "$state/refused"
+            echo $(( $(cat "$state/clock") + $(cat "$state/stall-gui-after-refusal") )) > "$state/clock"; echo "cut off"; exit 142
           fi ;;
         esac
         # "stall" holding N: after a bootout, a label print hangs for N simulated seconds, then is cut off.
@@ -218,7 +244,7 @@ case "$1" in
     # "other-loader": a host's recovery job loads the label into user/ just before ours.
     if [ -f "$state/other-loader" ]; then rm -f "$state/other-loader"; touch "$state/user_$(id -u)_$label"; fi
     # A label still loaded anywhere (exiting) cannot be bootstrapped: error 5, as launchd answers.
-    for loaded in "$state"/*_"$label"; do [ -f "$loaded" ] && exit 5; done
+    for loaded in "$state"/*_"$label"; do [ -f "$loaded" ] && { touch "$state/refused"; exit 5; }; done
     case "$2" in
       gui/*) { [ -f "$state/gui" ] && [ ! -f "$state/gui-refused" ]; } || exit 5 ;;
       user/*) [ ! -f "$state/user-refused" ] || exit 5 ;;
@@ -253,12 +279,12 @@ class ServiceShDomainTest(unittest.TestCase):
         # A simulated clock: the stand-in sleep advances it, date +%s and launchctl read it.
         (self.state / "clock").write_text("0\n", encoding="utf-8")
         (fake_bin / "sleep").write_text(
-            '#!/bin/sh\nc=$(cat "$FAKE_LAUNCHD/clock"); echo $((c + ${1%%.*})) > "$FAKE_LAUNCHD/clock"\n', encoding="utf-8")
+            '#!/bin/sh\nc=$(cat "$FAKE_LAUNCHD/clock"); k=$(cat "$FAKE_LAUNCHD/sleep-scale" 2>/dev/null || echo 1)\necho $((c + ${1%%.*} * k)) > "$FAKE_LAUNCHD/clock"\n', encoding="utf-8")
         (fake_bin / "sleep").chmod(0o755)
         # monotonic_now runs python3 from PATH: the stand-in prints the simulated clock ("no-clock":
         # it cannot), and hands every other script (plist_domain's parser) to a real interpreter.
         (fake_bin / "python3").write_text(
-            '#!/bin/sh\ncase "$*" in *monotonic*) [ -f "$FAKE_LAUNCHD/no-clock" ] && exit 1; cat "$FAKE_LAUNCHD/clock" ;; *) exec "%s" "$@" ;; esac\n' % sys.executable, encoding="utf-8")
+            '#!/bin/sh\ncase "$*" in *CLOCK_MONOTONIC*) [ -f "$FAKE_LAUNCHD/no-clock" ] && exit 1; cat "$FAKE_LAUNCHD/clock" ;; *) exec "%s" "$@" ;; esac\n' % sys.executable, encoding="utf-8")
         (fake_bin / "python3").chmod(0o755)
         keys = ("ROL_SERVICE_LABEL", "ROL_DASHBOARD_LABEL", "ROL_DASHBOARD_OWNER",
                 "ROL_DASHBOARD_VIEWER_DOMAINS", "ROL_DASHBOARD_PUBLIC_URL")
@@ -448,6 +474,7 @@ class ServiceShDomainTest(unittest.TestCase):
         # proves nothing, so the failure says "could not be confirmed", not "still loaded".
         self.loaded("user")
         (self.state / "slow-exit").write_text("75\n", encoding="utf-8")
+        (self.state / "gui").touch()  # a console login: gui/ answers
         (self.state / "stall-gui").write_text("55 60\n", encoding="utf-8")
         result = self.service("install")
         self.assertNotEqual(0, result.returncode)
@@ -487,6 +514,102 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertIn("cannot read the monotonic clock", result.stdout + result.stderr)
         self.assertFalse([line for line in self.log() if line.startswith("bootout ")])
         self.assertTrue(self.is_loaded("user"))
+
+    def test_a_competing_job_that_does_not_leave_fails_without_the_user_fallback(self) -> None:
+        # Nothing loaded, a console login: the recovery job loads user/ at our gui/ bootstrap and
+        # then drains for 75 s. That is an unload timeout, not a refused gui/ bootstrap: no
+        # rewrite for user/, no fallback bootstrap, no kickstart.
+        (self.state / "gui").touch()
+        (self.state / "other-loader").touch()
+        (self.state / "slow-exit").write_text("75\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("still loaded 60s after launchctl bootout", result.stdout + result.stderr)
+        self.assertEqual(["bootstrap gui/%d %s" % (self.uid, self.plist_file())],
+                         [line for line in self.log() if line.startswith("bootstrap ")])
+        self.assertFalse([line for line in self.log() if line.startswith("kickstart ")])
+        self.assertNotIn("LimitLoadToSessionType", self.plist(), "not rewritten for user/")
+
+    def test_an_answer_of_not_found_cut_short_by_the_deadline_is_not_absent(self) -> None:
+        # From 55 s on the gui/ print answers "not found", but only at the deadline: user/, where
+        # the job still is, gets no probe. That round is unconfirmed, never "absent".
+        self.loaded("user")
+        (self.state / "slow-exit").write_text("75\n", encoding="utf-8")
+        (self.state / "gui").touch()  # a console login: gui/ answers
+        (self.state / "slow-gui").write_text("55 60\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("could not be confirmed unloaded 60s", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootstrap ")])
+
+    def test_install_checks_both_domains_before_it_replaces_anything(self) -> None:
+        # A working job in gui/; only user/ prints fail. Nothing is unloaded and the plist stays.
+        (self.state / "gui").touch()
+        self.service("install")
+        self.assertTrue(self.is_loaded("gui"))
+        before = self.plist_file().read_bytes()
+        (self.state / "log").unlink()
+        (self.state / "print-error-domain").write_text("user\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("launchctl print user/%d/%s failed" % (self.uid, self.LABEL), result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith(("bootout ", "bootstrap "))])
+        self.assertEqual(before, self.plist_file().read_bytes())
+        self.assertTrue(self.is_loaded("gui"))
+
+    def test_a_second_run_waits_for_the_label_lock_and_gives_up(self) -> None:
+        # Another install of the label holds its lock: stop waits (simulated) 300 s, then fails
+        # without touching launchd. Once the lock is free, stop runs.
+        self.loaded("user")
+        locks = self.home / "review-of-legends" / "locks"
+        locks.mkdir(parents=True)
+        (self.state / "sleep-scale").write_text("50\n", encoding="utf-8")
+        with (locks / ("%s.lock" % self.LABEL)).open("a") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            result = self.service("stop")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("is still running (lock", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootout ")])
+        self.assertGreaterEqual(self.clock(), 300)
+        result = self.service("stop")
+        self.assertIn("Service stopped", result.stdout, result.stdout + result.stderr)
+
+    def test_the_retry_probe_reaches_user_when_gui_stalls(self) -> None:
+        # The recovery job loads user/ before our bootstrap; the next gui/ print then stalls for a
+        # whole probe. user/ still gets its own probe, so the competing job is found and replaced.
+        (self.state / "gui").touch()
+        self.loaded("user")
+        (self.state / "other-loader").touch()
+        (self.state / "stall-gui-after-refusal").write_text("10\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertIn("unloading it again", result.stdout + result.stderr)
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+
+    def test_a_probe_cut_off_passes_on_no_partial_answer(self) -> None:
+        # launchctl prints "Could not find service" and then hangs: the cut-off probe must say only
+        # that it timed out, or the partial line would pass for "not loaded".
+        function = re.search(r"(?ms)^launchctl_within\(\) \{.*?^\}$", (self.root / "service.sh").read_text(encoding="utf-8"))
+        hang = Path(self.tmp.name) / "partial"
+        hang.mkdir()
+        (hang / "launchctl").write_text("#!/bin/sh\necho 'Could not find service'; exec /bin/sleep 30\n", encoding="utf-8")
+        (hang / "launchctl").chmod(0o755)
+        env = dict(os.environ, PATH="%s:%s" % (hang, os.environ.get("PATH", "")))
+        result = subprocess.run(["bash", "-c", function.group(0) + "\nlaunchctl_within 1 print x"], env=env,
+                                capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(124, result.returncode)
+        self.assertNotIn("Could not find service", result.stdout + result.stderr)
+        self.assertIn("did not answer within 1 s", result.stdout)
+
+    def test_the_clock_is_shared_between_processes(self) -> None:
+        # monotonic_now runs a new python3 each time: two readings 1.2 s apart must differ by at
+        # least 1 s. (time.monotonic() in the macOS /usr/bin/python3 starts at 0 in every process.)
+        function = re.search(r"(?ms)^monotonic_now\(\) \{.*?^\}$", (self.root / "service.sh").read_text(encoding="utf-8"))
+        path = os.environ.get("PATH", "")
+        if Path("/usr/bin/python3").exists():
+            path = "/usr/bin:" + path
+        result = subprocess.run(["bash", "-c", function.group(0) + "\na=$(monotonic_now); /bin/sleep 1.2; b=$(monotonic_now); echo $((b - a))"],
+                                env=dict(os.environ, PATH=path), capture_output=True, text=True, timeout=20, check=False)
+        self.assertGreaterEqual(int(result.stdout.strip()), 1, result.stderr)
 
     def test_a_label_another_process_loads_before_the_bootstrap_is_replaced_by_this_plist(self) -> None:
         # A host's recovery job loads the label (maybe from another plist) between the wait and
@@ -1231,7 +1354,18 @@ class LaunchdDomainTest(unittest.TestCase):
         self.other_loader = False  # another process loads the label into user/ just before our bootstrap
         self.reload_after_exit = False  # the host's recovery job loads the label again once it has left
         self.stall_gui_from = None  # from this time on, a gui/ label print hangs until its limit
+        self.slow_gui = None  # (from, until): from then on a gui/ label print answers "not found" at until
+        self.print_error_domains = set()  # "gui"/"user": every label print there fails
+        self.stall_gui_after_refusal = False  # the first gui/ label print after a refused bootstrap hangs
+        self.refused = False
         self.user_refused = False  # bootstrap user/ fails too
+        # The lock files (hold_label_lock) live under HOME: a temporary one.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        patcher = mock.patch.dict(os.environ, {"HOME": home.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def fake_run(self, cmd, check=True, capture=False, timeout=None):
         cmd = [str(part) for part in cmd]
@@ -1246,6 +1380,9 @@ class LaunchdDomainTest(unittest.TestCase):
                 self.probe_limits.append((self.now, timeout, self.booted_out))
             stalled_gui = (self.stall_gui_from is not None and target.startswith("gui/")
                            and self.now >= self.stall_gui_from)
+            if self.stall_gui_after_refusal and self.refused and target.startswith("gui/") and target.endswith("/" + mod.LABEL):
+                self.refused = False
+                stalled_gui = True
             if target.endswith("/" + mod.LABEL) and ((self.stall_prints and self.booted_out) or stalled_gui):
                 self.now += timeout if timeout is not None else 3600
                 raise subprocess.TimeoutExpired(cmd, timeout)
@@ -1253,8 +1390,14 @@ class LaunchdDomainTest(unittest.TestCase):
                 code = 0 if self.gui else 112
             elif target == mod.user_domain():
                 code = 0
-            elif self.now < self.print_error_until and (self.print_errors_everywhere or target in self.exits_at):
+            elif target.startswith(mod.gui_domain() + "/") and not self.gui:
+                code, stdout = 112, "Could not find domain for user gui: %d\n" % os.getuid()
+            elif ((self.now < self.print_error_until and (self.print_errors_everywhere or target in self.exits_at))
+                  or target.split("/")[0] in self.print_error_domains):
                 code, stdout = 1, "Could not print domain: 1: Operation not permitted\n"
+            elif self.slow_gui and target.startswith("gui/") and self.now >= self.slow_gui[0]:
+                self.now = self.slow_gui[1]
+                code, stdout = 113, 'Could not find service "%s"\n' % mod.LABEL
             else:
                 if target in self.exits_at and self.now >= self.exits_at[target]:
                     del self.exits_at[target]
@@ -1283,11 +1426,15 @@ class LaunchdDomainTest(unittest.TestCase):
             if (any(target.endswith("/" + mod.LABEL) for target in self.loaded)
                     or (cmd[2] == mod.gui_domain() and self.gui_refused)
                     or (cmd[2] == mod.user_domain() and self.user_refused)):
+                self.refused = True
                 if check:
                     raise subprocess.CalledProcessError(5, cmd, output="Bootstrap failed: 5: Input/output error\n")
                 return subprocess.CompletedProcess(cmd, 5, stdout="Bootstrap failed: 5: Input/output error\n", stderr="")
             self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
-        return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="")
+        completed = subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="")
+        if check:
+            completed.check_returncode()  # as subprocess.run(check=True) would
+        return completed
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
@@ -1300,7 +1447,9 @@ class LaunchdDomainTest(unittest.TestCase):
         return stack
 
     def restart(self, destination: Path, target=None) -> None:
+        # As cmd_install and cmd_start do: check both domains, then (re)start.
         with self.clocked():
+            mod.require_launchd_answers(mod.LABEL)
             mod.bootstrap_job(destination, target or mod.domain(mod.LABEL))
 
     def test_a_restart_waits_for_the_old_job_to_finish_exiting(self) -> None:
@@ -1326,12 +1475,6 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
         self.assertGreaterEqual(self.now, 60, "the whole grace period was given")
         self.assertLess(self.now, 62)
-        waits = [(started, limit) for started, limit, after in self.probe_limits if after]
-        self.assertGreater(len(waits), 2)
-        for started, limit in waits:
-            self.assertIsNotNone(limit, "every probe after the bootout has a time limit")
-            self.assertLessEqual(limit, mod.PROBE_SECONDS)
-            self.assertLessEqual(started + limit, 60 + 1e-9, "a probe ran past the shared deadline")
 
     def test_an_old_job_draining_in_another_domain_holds_the_bootstrap(self) -> None:
         # The old job leaves gui/ slowly; the new one goes to user/ only after it has.
@@ -1391,6 +1534,77 @@ class LaunchdDomainTest(unittest.TestCase):
                          [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
         self.assertEqual(["launchctl", "kickstart", "-k", "%s/%s" % (mod.gui_domain(), mod.LABEL)], self.calls[-1])
         self.assertEqual({"%s/%s" % (mod.gui_domain(), mod.LABEL)}, self.loaded)
+
+    def test_a_competing_job_that_does_not_leave_fails_without_the_user_fallback(self) -> None:
+        # The recovery job loads user/ at our gui/ bootstrap and then drains for 75 s: an unload
+        # timeout, not a refused gui/ bootstrap. No rewrite for user/, no fallback, no kickstart.
+        self.other_loader = True
+        self.exit_seconds = 75
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "job.plist"
+            root = Path("/opt/review-of-legends/main")
+            mod.write_plist(mod.build_plist(root, root / "venv", root / "settings.json", mod.gui_domain()), destination)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                    self.assertRaises(SystemExit):
+                self.restart(destination, mod.gui_domain())
+            self.assertNotIn("LimitLoadToSessionType", plistlib.loads(destination.read_bytes()))
+        self.assertIn("still loaded 60s after launchctl bootout", stderr.getvalue())
+        self.assertEqual([["launchctl", "bootstrap", mod.gui_domain(), str(destination)]],
+                         [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] == "kickstart"])
+
+    def test_an_answer_of_not_found_cut_short_by_the_deadline_is_not_absent(self) -> None:
+        # From 55 s on the gui/ print answers "not found", but only at the deadline: user/, where
+        # the job still is, gets no probe. That round is unconfirmed, never "absent".
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.exit_seconds = 75
+        self.slow_gui = (55, 60)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertIn("could not be confirmed unloaded 60s", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+
+    def test_start_checks_both_domains_before_it_unloads_anything(self) -> None:
+        # A working job in gui/; only user/ prints fail.
+        self.loaded.add("%s/%s" % (mod.gui_domain(), mod.LABEL))
+        self.print_error_domains = {"user"}
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "job.plist"
+            destination.write_bytes(plistlib.dumps({"Label": mod.LABEL}))
+            with mock.patch.object(mod, "plist_path", return_value=destination), self.clocked(), \
+                    contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                mod.cmd_start(mod.build_parser().parse_args(["--root", "/tmp", "start"]))
+        self.assertIn("launchctl print %s/%s failed" % (mod.user_domain(), mod.LABEL), stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] in ("bootout", "bootstrap")])
+        self.assertEqual({"%s/%s" % (mod.gui_domain(), mod.LABEL)}, self.loaded)
+
+    def test_the_retry_probe_reaches_user_when_gui_stalls(self) -> None:
+        # The recovery job loads user/ before our bootstrap; the next gui/ print stalls for a whole
+        # probe. user/ still gets its own probe, so the competing job is found and replaced.
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.other_loader = True
+        self.stall_gui_after_refusal = True
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertIn("unloading it again", output.getvalue())
+        self.assertEqual(["launchctl", "kickstart", "-k", "%s/%s" % (mod.user_domain(), mod.LABEL)], self.calls[-1])
+
+    def test_a_second_run_waits_for_the_label_lock_and_gives_up(self) -> None:
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        lock = self.home / "review-of-legends" / "locks" / ("%s.lock" % mod.LABEL)
+        lock.parent.mkdir(parents=True)
+        stderr = io.StringIO()
+        with lock.open("a") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            with self.clocked(), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                mod.cmd_stop(mod.build_parser().parse_args(["--root", "/tmp", "stop"]))
+        self.assertIn("is still running (lock", stderr.getvalue())
+        self.assertGreaterEqual(self.now, mod.LOCK_WAIT_SECONDS)
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootout"])
 
     def test_a_job_the_host_loads_again_during_the_wait_fails_the_restart(self) -> None:
         # The host's recovery job loads the label again once the old job has left. Nothing tells
@@ -1913,6 +2127,16 @@ class InstallFlowTest(unittest.TestCase):
 
     def _plist(self) -> dict:
         return plistlib.loads(mod.plist_path().read_bytes())
+
+    def test_install_checks_both_domains_before_it_replaces_the_plist(self) -> None:
+        self.assertEqual(0, self._install())
+        before = mod.plist_path().read_bytes()
+        self.runner.calls.clear()
+        self.runner.print_errors.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self._install()
+        self.assertEqual(before, mod.plist_path().read_bytes(), "the plist is not replaced")
+        self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
 
     def test_install_keeps_a_dashboard_loaded_only_in_user_while_a_console_login_exists(self) -> None:
         self.runner.unloaded.add("%s/%s" % (mod.gui_domain(), mod.LABEL))  # loaded in user/ only

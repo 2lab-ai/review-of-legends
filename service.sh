@@ -130,13 +130,14 @@ loaded_domain() {
     done
 }
 
-# Seconds on a clock that wall-clock adjustments do not move (the daemon's
-# interpreter is always there; time.monotonic is system-wide on macOS). Fails,
+# Seconds on a clock that wall-clock adjustments do not move, the same in
+# every process: CLOCK_MONOTONIC. (time.monotonic() will not do: the macOS
+# /usr/bin/python3 counts it from the interpreter's own start.) Fails,
 # printing nothing, when it cannot be read. -I: no module is imported from the
 # working directory.
 monotonic_now() {
     local now
-    now="$(python3 -I -c 'import time; print(int(time.monotonic()))' 2>/dev/null)" || return 1
+    now="$(python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null)" || return 1
     [[ "$now" =~ ^[0-9]+$ ]] || return 1
     echo "$now"
 }
@@ -151,15 +152,19 @@ deadline_passed() {
 
 # Run launchctl for at most $1 seconds. macOS has no timeout(1): python3's
 # subprocess.run kills launchctl (SIGKILL, which it cannot ignore) at the
-# limit, and a probe cut off that way fails like any other.
+# limit. Its output (stdout and stderr together) is passed on only when it
+# finished: a probe cut off says only that, so a partial "Could not find
+# service" cannot pass for an answer.
 launchctl_within() {
     python3 -I -c '
 import subprocess, sys
 try:
-    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+    done = subprocess.run(sys.argv[2:], timeout=float(sys.argv[1]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 except subprocess.TimeoutExpired:
-    print("launchctl did not answer within %s s" % sys.argv[1], file=sys.stderr)
+    print("launchctl did not answer within %s s" % sys.argv[1])
     sys.exit(124)
+sys.stdout.buffer.write(done.stdout)
+sys.exit(done.returncode)
 ' "$1" launchctl "${@:2}"
 }
 
@@ -196,6 +201,27 @@ label_presence() {
         not_loaded_answer "$out" || answer=unknown
     done
     echo "$answer"
+}
+
+# One install, start, stop or uninstall of label $1 at a time on this host:
+# a second one would unload the first one's job between its bootout and its
+# bootstrap. The lock is the kernel's (flock) on a file per label, held
+# through this shell's fd 9, so it goes when the shell exits, however it
+# exits. A second run waits up to LOCK_WAIT_SECONDS for it.
+LOCK_WAIT_SECONDS=300
+take_label_lock() {
+    local dir="$HOME/review-of-legends/locks" deadline
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    exec 9>>"$dir/$1.lock"
+    deadline=$(( $(monotonic_now || echo 0) + LOCK_WAIT_SECONDS ))
+    until python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; do
+        if deadline_passed "$deadline"; then
+            err "another install, start or stop of $1 is still running (lock $dir/$1.lock)"
+            return 1
+        fi
+        sleep 1
+    done
 }
 
 # Fails, unloading nothing, unless launchctl answers for label $1 in both
@@ -255,7 +281,8 @@ boot_out() {
 # registration did not leave (boot_out has said why).
 bootstrap_plist() {
     launchctl bootstrap "$1" "$PLIST" && return 0
-    [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + PROBE_SECONDS ))")" == loaded ]] || return 1
+    # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
+    [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == loaded ]] || return 1
     warn "$LABEL was loaded by another process during the install; unloading it again"
     boot_out "$LABEL" || return 2
     launchctl bootstrap "$1" "$PLIST" || return 1
@@ -266,18 +293,12 @@ bootstrap_plist() {
 # [Aqua, Background]), else gui/. A plist parser reads it, so a binary plist
 # counts too; one that cannot be parsed fails.
 plist_domain() {
-    local session
-    session="$(python3 -I -c '
+    python3 -I -c '
 import plistlib, sys
 with open(sys.argv[1], "rb") as handle:
     limit = plistlib.load(handle).get("LimitLoadToSessionType")
-print("user" if limit == "Background" or (isinstance(limit, list) and "Background" in limit) else "gui")
-' "$PLIST")" || return 1
-    if [[ "$session" == user ]]; then
-        echo "$USER_DOMAIN"
-    else
-        echo "$GUI_DOMAIN"
-    fi
+print(sys.argv[2] if limit == "Background" or (isinstance(limit, list) and "Background" in limit) else sys.argv[3])
+' "$PLIST" "$USER_DOMAIN" "$GUI_DOMAIN"
 }
 
 is_loaded() {
@@ -542,7 +563,7 @@ cmd_stop() {
     info "Stopping $LABEL..."
     # Only a positive "not found" counts as not loaded: a failed probe goes on
     # to the bootout, whose wait then reports what it could not confirm.
-    if [[ "$(label_presence "$LABEL" "$(( $(monotonic_now) + PROBE_SECONDS ))")" == absent ]]; then
+    if [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == absent ]]; then
         warn "Service is not loaded"
         return 0
     fi
@@ -599,6 +620,10 @@ cmd_logs() {
 cmd_doctor() {
     "$ROOT/bin/code-review-service" doctor
 }
+
+case "$COMMAND" in
+    install|uninstall|start|stop|restart) take_label_lock "$LABEL" || exit 1 ;;
+esac
 
 case "$COMMAND" in
     status) cmd_status ;;
