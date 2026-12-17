@@ -22,7 +22,7 @@ export const VERIFY_SECONDS = 20;
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    loaded: false, change: null, verifying: null, readGeneration: 0,
+    loaded: false, change: null, verifying: null, readGeneration: 0, readAbort: null,
   };
 }
 
@@ -36,10 +36,7 @@ const STALLED_READ = {
 /** `coalescer`: createCoalescer options for `refresher`, the coalesced refresh app.js
  *  schedules on a setting event or a stream resync. `timers`: setTimeout/clearTimeout
  *  for the VERIFY_SECONDS deadline. */
-export function createLimitHandlers({
-  getModel, api, render, handleError, coalescer = {},
-  timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (handle) => clearTimeout(handle) },
-}) {
+export function createLimitHandlers({ getModel, api, render, handleError, coalescer = {}, timers = globalThis }) {
   /** Show a read as in effect. The first one after a save or reset (failed or
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
@@ -82,19 +79,19 @@ export function createLimitHandlers({
   async function loadLimitSettings() {
     const model = getModel();
     // Every read starts at once (a setting event's, or the one after a write's answer,
-    // is never held behind a stalled one), and only the newest applies.
+    // is never held behind a stalled one), and only the newest applies. The one it
+    // replaces is aborted, so stalled reads do not pile up on the connection pool.
     const generation = ++model.readGeneration;
     const current = () => getModel() === model && generation === model.readGeneration;
-    // A read started while a write's answer awaits verification ends that wait (whatever
-    // it finds), but only for that write: a later write, after the deadline freed the
-    // form, is not this read's to release.
-    const verifies = model.verifying;
+    if (model.readAbort) model.readAbort.abort();
+    const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    model.readAbort = abort;
     // The last read's error (and its Reload) stays until this read answers: a retry that
     // stalls too must leave a way to retry.
     model.loading = true;
     render();
     try {
-      const payload = await api.reviewLimits();
+      const payload = await api.reviewLimits({ signal: abort ? abort.signal : null });
       if (current()) {
         const limits = projectLimits(payload);
         if (limits.known) {
@@ -130,8 +127,14 @@ export function createLimitHandlers({
         }
       } : () => {});
     } finally {
-      if (generation === model.readGeneration) model.loading = false;
-      if (verifies !== null && current() && model.verifying === verifies) release(model);
+      if (generation === model.readGeneration) {
+        model.loading = false;
+        model.readAbort = null;
+      }
+      // The newest read ends a write's wait, whatever it found. A later write cannot be
+      // released by it: until its answer it has no `verifying`, and its answer starts a
+      // newer read.
+      if (current() && model.verifying) release(model);
       render();
     }
   }
@@ -223,10 +226,20 @@ export function createLimitHandlers({
     changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
   }
 
+  /** Opening the Settings page: a past change's notice and error are not announced
+   *  again; a read error stays (with Reload). It reads when nothing was read yet, or
+   *  when what is shown could not be confirmed (an error, or a last-known value). */
+  function enterLimitSettings() {
+    const model = getModel();
+    model.notice = null;
+    model.actionError = null;
+    if (!model.loaded || model.error || (model.limits && model.limits.lastKnown)) loadLimitSettings();
+  }
+
   // The coalesced refresh a setting event or a stream resync asks for: once the section
   // was opened, also while its first read runs (the change the event announces may
   // postdate that read) or after it failed (the store may be back).
   const refresher = createCoalescer(() => (getModel().readGeneration > 0 ? loadLimitSettings() : null), coalescer);
 
-  return { loadLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
+  return { loadLimitSettings, enterLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
 }

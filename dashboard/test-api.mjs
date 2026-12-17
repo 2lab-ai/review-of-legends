@@ -37,6 +37,16 @@ describe('request construction', () => {
     assert.equal(calls[2].options.headers['X-Limits-Answer'], undefined, 'reads do not need it');
   });
 
+  it('never shares a review-limits read between callers, and passes its abort signal', async () => {
+    const { calls, fetchImpl } = recorder(() => jsonResponse(200, {}));
+    const api = new ApiClient({ fetchImpl });
+    const controller = new AbortController();
+    await Promise.all([api.reviewLimits({ signal: controller.signal }), api.reviewLimits()]);
+    assert.equal(calls.length, 2, 'the read after a write is its own request');
+    assert.equal(calls[0].options.signal, controller.signal);
+    assert.equal('signal' in calls[1].options, false);
+  });
+
   it('bounds limit and offset on the runs query', async () => {
     const { calls, fetchImpl } = recorder(() => jsonResponse(200, { runs: [], next_offset: null }));
     const api = new ApiClient({ fetchImpl });

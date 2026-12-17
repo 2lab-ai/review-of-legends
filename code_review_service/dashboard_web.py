@@ -2005,10 +2005,6 @@ def create_app(
             "updated_by": None,
         }
 
-    def _stored_value(stored: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        value = stored.get("value") if isinstance(stored, dict) else None
-        return value if isinstance(value, dict) else None
-
     def _attribution(payload: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> None:
         if payload["source"] == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
             payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
@@ -2029,7 +2025,8 @@ def create_app(
                 stored = await run_in_threadpool(store.get_setting, review_limits.SETTING)
             except Exception:  # noqa: BLE001 - any store failure means the same here
                 raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
-        chars, source = review_limits.effective(config or {}, _stored_value(stored))
+        value = stored.get("value") if isinstance(stored, dict) else None
+        chars, source = review_limits.effective(config or {}, value if isinstance(value, dict) else None)
         if config is None and source != review_limits.SOURCE_DASHBOARD:
             # The config cannot be read and no dashboard value decides: no value at all
             # rather than the built-in default passed off as the config's (an older page
@@ -2084,9 +2081,7 @@ def create_app(
         active_store = require_store()
         await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
         # The override is gone; which value is in effect now is for the read after it to say.
-        payload = _limits_base()
-        payload.update(max_diff_chars=None, max_diff_chars_text=None, source=SOURCE_UNKNOWN)
-        return _json(payload)
+        return _json({"max_diff_chars": None, "max_diff_chars_text": None, "source": SOURCE_UNKNOWN})
 
     # ---------------------------------------------------------- agent settings
     # Per-agent prompt, required flag and model (store key ``agent:<id>``). Every

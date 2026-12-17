@@ -56,7 +56,7 @@ export class ApiClient {
     return promise;
   }
 
-  async request(path, { method = 'GET', body = null, csrf = false, headers: extra = {} } = {}) {
+  async request(path, { method = 'GET', body = null, csrf = false, headers: extra = {}, signal = null } = {}) {
     const headers = { Accept: 'application/json', ...extra };
     let payload;
     if (body !== null) {
@@ -78,6 +78,7 @@ export class ApiClient {
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
+        ...(signal ? { signal } : {}),
       });
     } catch (cause) {
       throw new ApiError(0, { message: 'network request failed', body: null, code: 'network' });
@@ -153,9 +154,11 @@ export class ApiClient {
     return this.request('/api/settings/model-policy', { method: 'DELETE', csrf: true });
   }
 
-  /** How many characters of diff the agents read, and where the value comes from. */
-  reviewLimits() {
-    return this.get('/api/settings/review-limits');
+  /** How many characters of diff the agents read, and where the value comes from.
+   *  Not deduplicated like `get`: the read after a write must not be answered by one
+   *  that started before it. `signal` aborts a read a newer one replaced. */
+  reviewLimits({ signal = null } = {}) {
+    return this.request('/api/settings/review-limits', { method: 'GET', signal });
   }
 
   /** Admin: `{ max_diff_chars }`, a whole number in the server's range. */

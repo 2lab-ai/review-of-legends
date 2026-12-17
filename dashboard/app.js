@@ -393,7 +393,9 @@ async function loadUsage() {
 /* -------------------------------------------------------------- coalescers */
 
 // Before the refreshers: the limits section's refresher is the handlers' own (tested there).
-const { loadLimitSettings, refresher: limitsRefresher, editLimitDraft, saveLimits, resetLimits } = createLimitHandlers({
+const {
+  loadLimitSettings, enterLimitSettings, refresher: limitsRefresher, editLimitDraft, saveLimits, resetLimits,
+} = createLimitHandlers({
   getModel: () => state.limits, api, render, handleError,
 });
 
@@ -1257,10 +1259,8 @@ function onRouteChange() {
     state.repositories.actionError = null;
     state.admins.notice = null;
     state.admins.actionError = null;
-    state.limits.notice = null;
-    state.limits.error = null;
-    state.limits.actionError = null;
-    if (!state.limits.loaded) loadLimitSettings();
+    // Keeps a read error (and its Reload), and re-reads what could not be confirmed.
+    enterLimitSettings();
     if (!state.repositories.loaded) loadRepositorySettings();
     if (!state.admins.loaded) loadAdminSettings();
     if (!state.authors.loaded) loadAuthorSettings();

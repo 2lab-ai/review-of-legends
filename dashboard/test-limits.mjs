@@ -22,10 +22,11 @@ const DASHBOARD = {
   updated_at: '2026-12-15T00:00:00+00:00', updated_by: 'admin@company.example',
 };
 /** What a DELETE answers (dashboard_web.py): the removal, and no value in effect. */
-const DELETE_ACK = {
-  min: 10000, max: 2000000, default: 180000, updated_at: null, updated_by: null,
-  max_diff_chars: null, max_diff_chars_text: null, source: 'unknown',
-};
+const DELETE_ACK = { max_diff_chars: null, max_diff_chars_text: null, source: 'unknown' };
+/** What a GET answers when the config cannot be read and no dashboard value is set. */
+const CONFIG_DOWN = () => new ApiError(503, {
+  body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
+});
 const STORE_DOWN = () => new ApiError(503, { body: { error: 'The dashboard store could not be read; try again.' } });
 const NOW = Date.parse('2026-12-15T01:00:00Z');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -471,7 +472,7 @@ describe('review limits handlers', () => {
     assert.doesNotMatch(shown, /180,000/);
   });
 
-  it('a reset whose answer cannot name the limit (config unreadable) does not settle as "back on config"', async () => {
+  it('a reset whose read fails keeps saying it removed the limit, and a later read reports what followed', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
@@ -481,7 +482,7 @@ describe('review limits handlers', () => {
     assert.equal(model.notice, PENDING_NOTICE.reset);
     assert.match(tree().textContent, /Dashboard limit removed. Reading which limit the next review uses/);
     assert.doesNotMatch(model.notice, /\d/);
-    named('reviewLimits')[0].reject(new ApiError(503, { body: { error: 'config max_diff_chars unavailable: bad json' } }));
+    named('reviewLimits')[0].reject(STORE_DOWN());
     await settle();
     assert.equal(model.draft, '450000');
     assert.equal(model.notice, UNVERIFIED_NOTICE.reset, 'the removal is still said');
@@ -589,9 +590,10 @@ describe('review limits handlers', () => {
     await settle();
     assert.match(model.notice, /600,000 characters, set on this dashboard by bob@company\.example/);
     handlers.refresher.schedule(); // Carol saves 600,000 too
-    named('reviewLimits')[1].resolve({ ...bob, updated_by: 'carol@company.example', updated_at: '2026-12-15T00:20:00+00:00' });
+    named('reviewLimits')[1].resolve({ ...bob, updated_by: 'carol@company.example' }); // same value, same time
     await settle();
     assert.equal(model.notice, null, 'the notice named Bob; the Source row now names Carol');
+    assert.match(tree().textContent, /Source\s*set on this dashboard by carol@company\.example/);
   });
 
   it('a refresh that fails marks the value shown as last known, keeps the draft and drops the notice', async () => {
@@ -678,9 +680,7 @@ describe('review limits handlers', () => {
   it('with the config unreadable and nothing set, the first load offers a blank form to set a value', async () => {
     const { named, handlers, tree } = harness();
     handlers.loadLimitSettings();
-    named('reviewLimits')[0].reject(new ApiError(503, {
-      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
-    }));
+    named('reviewLimits')[0].reject(CONFIG_DOWN());
     await settle();
     const section = tree();
     assert.match(section.textContent, /at most\s*not known/);
@@ -759,9 +759,7 @@ describe('review limits handlers', () => {
     await settle();
     // Another admin removed it, and the config cannot be read: no count is known, but there
     // is no override either.
-    named('reviewLimits')[0].reject(new ApiError(503, {
-      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
-    }));
+    named('reviewLimits')[0].reject(CONFIG_DOWN());
     await settle();
     assert.equal(model.change, null, 'settled');
     assert.match(model.notice, /^Your limit was saved, but it is no longer set: no dashboard value is set, and the config could not be read/);
@@ -820,15 +818,18 @@ describe('review limits handlers', () => {
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
     named('deleteReviewLimits')[0].resolve(DELETE_ACK);
     await settle();
-    named('reviewLimits')[0].reject(new ApiError(503, {
-      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
-    }));
+    named('reviewLimits')[0].reject(CONFIG_DOWN());
     await settle();
     assert.equal(model.saving, null, 'the form is free');
     assert.equal(model.draft, '450000');
     assert.equal(findById(tree(), 'limits-input').value, '450000');
     assert.match(model.notice, /^Dashboard limit removed. The config could not be read/);
     assert.doesNotMatch(model.notice, /back on its config value/);
+    // Settled: another admin's later override clears the notice instead of re-judging the reset.
+    handlers.refresher.schedule();
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 700000 });
+    await settle();
+    assert.equal(model.notice, null);
   });
 
   it('a failed save keeps its error through a failed refresh and the reload after it', async () => {
@@ -864,9 +865,7 @@ describe('review limits handlers', () => {
   it('a config that becomes unreadable keeps the config count shown before, as last known', async () => {
     const { named, model, handlers, tree } = harness(CONFIG);
     handlers.loadLimitSettings();
-    named('reviewLimits')[0].reject(new ApiError(503, {
-      body: { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 },
-    }));
+    named('reviewLimits')[0].reject(CONFIG_DOWN());
     await settle();
     const section = tree();
     assert.match(section.textContent, /at most\s*180,000 characters \(last known\)/);
@@ -875,6 +874,36 @@ describe('review limits handlers', () => {
     typeInto(section, '180000');
     assert.equal(findById(section, 'limits-save').disabled, false);
     assert.equal(model.limits.noOverride, true);
+  });
+
+  it('a read that a newer one replaces is aborted, and its answer is ignored', async () => {
+    const { named, model, handlers } = harness(DASHBOARD);
+    handlers.loadLimitSettings();
+    handlers.loadLimitSettings(); // Reload while the first stalls
+    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, true);
+    assert.equal(named('reviewLimits')[1].args[0].signal.aborted, false);
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    named('reviewLimits')[0].reject(new ApiError(0, { message: 'aborted', code: 'network' }));
+    await settle();
+    assert.equal(model.limits.maxDiffCharsText, '500000');
+    assert.equal(model.error, null, 'the aborted read reports nothing');
+  });
+
+  it('coming back to Settings keeps a read error and reads again what could not be confirmed', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.loadLimitSettings(); // a refresh that fails
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    assert.equal(model.limits.lastKnown, true);
+    handlers.enterLimitSettings(); // away and back
+    assert.match(model.error.detail, /store could not be read/, 'Reload is still offered');
+    assert.equal(named('reviewLimits').length, 2, 'and the unconfirmed value is read again');
+    named('reviewLimits')[1].resolve(DASHBOARD);
+    await settle();
+    assert.equal(findById(tree(), 'limits-reset').disabled, false, 'Use config is back once a read confirms');
+    handlers.enterLimitSettings(); // nothing to confirm now
+    assert.equal(named('reviewLimits').length, 2);
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {
