@@ -130,12 +130,6 @@ loaded_domain() {
     done
 }
 
-# launchctl with fd 9 (the label lock, take_label_lock) closed: one left
-# behind by a killed install must not keep the lock.
-launchctl() {
-    command launchctl "$@" 9>&-
-}
-
 # Seconds on a clock that wall-clock adjustments do not move, the same in
 # every process: CLOCK_MONOTONIC. (time.monotonic() will not do: the macOS
 # /usr/bin/python3 counts it from the interpreter's own start.) Fails,
@@ -212,50 +206,74 @@ label_presence() {
 # One install, start, stop or uninstall of label $1 at a time on this host:
 # a second one would unload the first one's job between its bootout and its
 # bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
-# file per label, held through this shell's fd 9 and dropped when the shell
-# exits, however it exits. launchctl and the dashboard installer run with fd 9
-# closed, so a child left behind by a killed install does not keep it. The
-# directory is this user's own and closed to others (LOCK_DIR), so nobody else
-# can swap the file.
+# file per label in LOCK_DIR, a directory of this user's own, closed to
+# others. A python3 holder takes it and keeps it while this shell runs: the
+# EXIT trap ends the holder, and if the shell is killed the holder sees it is
+# no longer its parent and exits. No other process of the install has the
+# lock's descriptor, so nothing a killed install leaves behind keeps the lock.
 LOCK_DIR="$HOME/.review-of-legends-locks"
+LOCK_HOLDER=""
 take_label_lock() {
-    local file="$LOCK_DIR/$1.lock" rc=0
-    if ! python3 -I -c '
-import os, stat, sys
-path = sys.argv[1]
-try:
-    os.mkdir(path, 0o700)
-except FileExistsError:
-    pass
-meta = os.lstat(path)
-if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-    sys.exit("%s must be a directory of this user, closed to others (mode 0700)" % path)
-' "$LOCK_DIR"; then
-        err "cannot use the lock directory $LOCK_DIR"
-        return 1
-    fi
-    if [[ -L "$file" ]] || { [[ -e "$file" ]] && [[ ! -f "$file" ]]; }; then
-        err "$file is not a regular file"
-        return 1
-    fi
-    if ! exec 9>>"$file"; then
-        err "cannot open the lock file $file"
-        return 1
-    fi
+    local status answer i
+    status="$(mktemp "${TMPDIR:-/tmp}/rol-lock.XXXXXX")" || { err "cannot create a temporary file for the lock"; return 1; }
     python3 -I -c '
-import errno, fcntl, sys
+import errno, fcntl, os, stat, sys, time
+directory, label, status = sys.argv[1:4]
+parent = os.getppid()
+def report(text):
+    with open(status + ".new", "w") as handle:
+        handle.write(text)
+    os.replace(status + ".new", status)
+path = os.path.join(directory, label + ".lock")
 try:
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    meta = os.lstat(directory)
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        report("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)" % directory)
+        sys.exit(1)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        report("%s is not a regular file" % path)
+        sys.exit(1)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError as exc:
     if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-        sys.exit(75)
-    sys.exit(str(exc))
-' || rc=$?
-    case $rc in
-        0) ;;
-        75) err "another install, start or stop of $1 is running (lock $file)"; return 1 ;;
-        *) err "cannot lock $file"; return 1 ;;
-    esac
+        report("another install, start or stop of %s is running (lock %s)" % (label, path))
+    else:
+        report("cannot lock %s: %s" % (path, exc))
+    sys.exit(1)
+report("held")
+while os.getppid() == parent:
+    time.sleep(0.2)
+' "$LOCK_DIR" "$1" "$status" </dev/null >/dev/null 2>&1 &
+    LOCK_HOLDER=$!
+    # The holder only opens a file: its answer comes at once (15 s at most).
+    for (( i = 0; i < 300; i++ )); do
+        [[ -s "$status" ]] && break
+        kill -0 "$LOCK_HOLDER" 2>/dev/null || break
+        /bin/sleep 0.05
+    done
+    answer="$(cat "$status" 2>/dev/null || true)"
+    rm -f "$status" "$status.new"
+    if [[ "$answer" != held ]]; then
+        kill "$LOCK_HOLDER" 2>/dev/null || true
+        wait "$LOCK_HOLDER" 2>/dev/null || true
+        LOCK_HOLDER=""
+        err "${answer:-the lock for $1 could not be taken}"
+        return 1
+    fi
+    trap release_label_lock EXIT
+}
+
+release_label_lock() {
+    if [[ -n "$LOCK_HOLDER" ]]; then
+        kill "$LOCK_HOLDER" 2>/dev/null || true
+        wait "$LOCK_HOLDER" 2>/dev/null || true
+        LOCK_HOLDER=""
+    fi
 }
 
 # Fails, unloading nothing, unless launchctl answers for label $1 in both
@@ -313,8 +331,16 @@ boot_out() {
 # plist bootstrapped once more, so the job always runs what this install
 # wrote. Returns 1 when launchd refuses the bootstrap, 2 when the other
 # registration did not leave (boot_out has said why).
+BOOTSTRAP_SECONDS=30
 bootstrap_plist() {
-    launchctl bootstrap "$1" "$PLIST" && return 0
+    local rc=0
+    launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
+    (( rc == 0 )) && return 0
+    # A bootstrap that does not answer may still land: no unload, no fallback.
+    if (( rc == 124 )); then
+        err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
+        return 2
+    fi
     # Did another process load the label meanwhile? Time for one probe per
     # domain: a stalled gui/ print must not leave user/ unasked.
     [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == loaded ]] || return 1
@@ -322,7 +348,13 @@ bootstrap_plist() {
     launchd_answers "$LABEL" || return 2
     warn "$LABEL was loaded by another process during the install; unloading it again"
     boot_out "$LABEL" || return 2
-    launchctl bootstrap "$1" "$PLIST" || return 1
+    rc=0
+    launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
+    if (( rc == 124 )); then
+        err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
+        return 2
+    fi
+    (( rc == 0 )) || return 1
 }
 
 # The domain the installed plist was written for: user/ when it may load in
@@ -367,8 +399,7 @@ dashboard_cmd() {
         err "dashboard installer missing: $DASHBOARD_SCRIPT"
         return 1
     fi
-    # fd 9 closed: the dashboard installer takes its own label's lock.
-    /usr/bin/python3 "$DASHBOARD_SCRIPT" --root "$ROOT" "$@" 9>&-
+    /usr/bin/python3 "$DASHBOARD_SCRIPT" --root "$ROOT" "$@"
 }
 
 generate_plist() {
@@ -497,14 +528,16 @@ cmd_install() {
     local domain rc=0
     domain="$(loaded_domain "$LABEL")"
     [[ -n "$domain" ]] || domain="$(install_domain)"
-    # Staged, and published only once the old job is gone: a failed install
-    # leaves the installed plist as it was.
-    (umask 077 && generate_plist "$domain" > "$PLIST.staged")
-    if ! boot_out "$LABEL"; then
-        rm -f "$PLIST.staged"
+    # Staged in a new private file (mktemp: created exclusively, mode 0600)
+    # and published only once the old job is gone: a failed install leaves
+    # the installed plist as it was.
+    local staged
+    staged="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || { err "cannot stage the plist in $LAUNCH_AGENTS_DIR"; return 1; }
+    if ! generate_plist "$domain" > "$staged" || ! boot_out "$LABEL"; then
+        rm -f "$staged"
         return 1
     fi
-    mv -f "$PLIST.staged" "$PLIST"
+    mv -f "$staged" "$PLIST"
 
     bootstrap_plist "$domain" || rc=$?
     if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then

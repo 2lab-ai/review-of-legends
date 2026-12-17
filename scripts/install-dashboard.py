@@ -453,7 +453,7 @@ def plist_venv(destination: Path) -> Optional[Path]:
     return python.parent.parent if python.parent.name == "bin" else None
 
 
-def plist_domain(destination: Path) -> str:
+def plist_domain(destination: Path, lenient: bool = False) -> str:
     """The domain an installed plist was written for: ``user/`` when it may load
     in the ``Background`` session (session_type writes "Background"; a host may
     keep ``[Aqua, Background]``), else ``gui/``."""
@@ -462,7 +462,11 @@ def plist_domain(destination: Path) -> str:
     except FileNotFoundError:  # no plist yet: the default domain
         return gui_domain()
     except Exception as exc:  # noqa: BLE001 - any parse error means the same thing here
-        fail("%s cannot be read (%s); run install to rewrite it" % (destination, exc.__class__.__name__))
+        if not lenient:
+            fail("%s cannot be read (%s); run install to rewrite it" % (destination, exc.__class__.__name__))
+        # install --no-launchctl only rewrites the file: it may repair it.
+        warn("%s cannot be read (%s); writing it for %s" % (destination, exc.__class__.__name__, gui_domain()))
+        return gui_domain()
     background = limit == "Background" or (isinstance(limit, list) and "Background" in limit)
     return user_domain() if background else gui_domain()
 
@@ -703,18 +707,25 @@ def build_plist(root: Path, venv_dir: Path, settings_file: Path, target_domain: 
     return spec
 
 
-def write_plist(spec: Dict[str, Any], destination: Path) -> None:
-    """``plistlib`` owns the XML escaping; never format plists with strings."""
+def stage_plist(spec: Dict[str, Any], destination: Path) -> Path:
+    """Write ``spec`` to a new private file (mode 0600) beside ``destination``
+    and return it; ``os.replace`` publishes it. ``plistlib`` owns the XML
+    escaping; never format plists with strings."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
     try:
         with os.fdopen(fd, "wb") as handle:
             plistlib.dump(spec, handle)
         os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, str(destination))
     except BaseException:
         os.unlink(tmp_name)
         raise
+    return Path(tmp_name)
+
+
+def write_plist(spec: Dict[str, Any], destination: Path) -> None:
+    """Replace ``destination`` with ``spec`` in one step (stage_plist)."""
+    os.replace(str(stage_plist(spec, destination)), str(destination))
 
 
 def launchctl_state(label: str) -> Optional[str]:
@@ -902,8 +913,10 @@ def bootstrap_into(target: str, destination: Path) -> subprocess.CompletedProces
     refuses because another process loaded the label after the wait (a host's
     own recovery job, say), that registration may come from another plist: it
     is unloaded again and ``destination`` bootstrapped once more, so the job
-    always runs what this install wrote."""
-    completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
+    always runs what this install wrote. A bootstrap that does not answer
+    within BOOTSTRAP_SECONDS fails the install: it may still land, so there is
+    no unload and no fallback after it."""
+    completed = bootstrap_once(target, destination)
     # Did another process load the label meanwhile? Time for one probe per
     # domain: a stalled gui/ print must not leave user/ unasked.
     if completed.returncode != 0 and label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS) == "loaded":
@@ -911,8 +924,20 @@ def bootstrap_into(target: str, destination: Path) -> subprocess.CompletedProces
         require_launchd_answers(LABEL)
         warn("%s was loaded by another process during the install; unloading it again" % LABEL)
         boot_out(LABEL)
-        completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True)
+        completed = bootstrap_once(target, destination)
     return completed
+
+
+#: Longest a ``launchctl bootstrap`` may take before the install gives up.
+BOOTSTRAP_SECONDS = 30
+
+
+def bootstrap_once(target: str, destination: Path) -> subprocess.CompletedProcess:
+    try:
+        return run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True,
+                   timeout=BOOTSTRAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        fail("launchctl bootstrap %s did not answer within %ds" % (target, BOOTSTRAP_SECONDS))
 
 
 def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str, Any]] = None) -> None:
@@ -926,13 +951,26 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
     (launchctl error 5): the job then goes to ``user/``, its plist rewritten for
     the Background session.
     """
-    # Checked before anything is unloaded, so a running job stays up. Callers
-    # have checked that launchctl answers in both domains (require_launchd_answers).
+    # Checked before anything is unloaded, so a running job stays up:
+    # launchctl answers in both domains, the target domain exists, and the
+    # new plist is staged (a full or read-only disk fails here).
+    require_launchd_answers(LABEL)
     if run(["launchctl", "print", target_domain], check=False, capture=True).returncode != 0:
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
-    boot_out(LABEL)
+    staged = None
     if spec is not None:
-        write_plist(spec, destination)
+        try:
+            staged = stage_plist(spec, destination)
+        except OSError as exc:
+            fail("cannot write the plist beside %s: %s" % (destination, exc))
+    try:
+        boot_out(LABEL)
+    except BaseException:
+        if staged is not None:
+            staged.unlink()
+        raise
+    if staged is not None:
+        os.replace(str(staged), str(destination))
         info("launchd job written: %s" % destination)
     completed = bootstrap_into(target_domain, destination)
     if completed.returncode != 0 and target_domain == gui_domain():
@@ -1263,7 +1301,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     live_venv = plist_venv(destination)  # read before the new plist replaces it
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
     # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
-    target = plist_domain(destination) if args.no_launchctl else domain(LABEL)
+    target = plist_domain(destination, lenient=True) if args.no_launchctl else domain(LABEL)
     spec = build_plist(root, venv_dir, settings_file, target)
 
     if args.no_launchctl:
@@ -1271,9 +1309,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         info("launchd job written: %s" % destination)
         info("--no-launchctl: plist written, job not (re)started")
     else:
-        # Checked here, after the slow preparation and right before anything
-        # is replaced: a failed check leaves the job and its plist as they are.
-        require_launchd_answers(LABEL)
+        # bootstrap_job checks launchd right before anything is replaced, after
+        # the slow preparation: a failed check leaves the job and its plist as they are.
         bootstrap_job(destination, target, spec)
         deadline = time.time() + args.timeout
         state = None
@@ -1438,9 +1475,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if not destination.is_file():
         fail("%s not found; run install first" % destination)
     # plist_domain fails on a plist it cannot parse, before anything is unloaded.
-    target = plist_domain(destination)
-    require_launchd_answers(LABEL)
-    bootstrap_job(destination, target)
+    bootstrap_job(destination, plist_domain(destination))
     info("%s started" % LABEL)
     return 0
 
