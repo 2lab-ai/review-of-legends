@@ -3516,24 +3516,31 @@ class ReviewLimitsSettingsTest(AppTestCase):
                     raise sqlite3.OperationalError("database is locked")
                 return super().get_setting(key)
 
+        self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": 250000,
+                                                "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
+                                    encoding="utf-8")
         self.store = Unreadable()
         client = self.make_client()
         identity = self.login(client)
         self.store.locked = True
         read = client.get("/api/settings/review-limits")
         self.assertEqual((read.status_code, read.json()["error"]), (503, dashboard_web.LIMITS_READ_FAILED))
-        for response in (
-            client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                       headers=self.auth_headers(identity)),
-            client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)),
-        ):
-            with self.subTest(method=response.request.method):
-                # Still a failure for a client that cannot tell (no value to mistake for the one in
-                # effect), marked as written so the page keeps the change.
-                self.assertEqual(response.status_code, 503, response.text)
-                self.assertEqual(response.json(), {"error": dashboard_web.LIMITS_READ_BACK_FAILED, "written": True})
-                self.assertNotIn("nothing was changed", response.json()["error"])
-        self.assertEqual(self.store.calls_named("set_setting")[-1][1][:2], ("review_limits", {"max_diff_chars": 400000}))
+        # A write answers with what it did, not with a read after it: it cannot fail once it landed.
+        put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                         headers=self.auth_headers(identity))
+        self.assertEqual(put.status_code, 200, put.text)
+        self.assertEqual((put.json()["max_diff_chars"], put.json()["source"], put.json()["updated_by"]),
+                         (400000, "dashboard", ADMIN_EMAIL))
+        self.store.locked = False
+        fresh = client.get("/api/settings/review-limits").json()
+        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (400000, "dashboard"), "the PUT landed")
+        self.store.locked = True
+        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (250000, "config"))
+        self.store.locked = False
+        fresh = client.get("/api/settings/review-limits").json()
+        self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"), "the DELETE landed")
 
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:
         big = 9223372036854775807

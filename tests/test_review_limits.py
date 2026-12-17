@@ -77,7 +77,8 @@ class AdviceTest(unittest.TestCase):
         self.assertNotIn("Spread a large file", text)
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
-        self.assertIn("If a part is squash-merged, rebase the next part onto the updated base branch", text)
+        self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base "
+                      "(`git rebase --onto <base> <merged part's old tip> <next part>`)", text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))

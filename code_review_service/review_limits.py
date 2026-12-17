@@ -47,9 +47,8 @@ def _config_number(value: Any) -> int:
 def config_max_diff_chars(config: Dict[str, Any]) -> int:
     """The config's limit, or the default when it sets none. ValueError when it
     is set and not a positive whole number: load_config calls this to validate."""
-    if "max_diff_chars" not in config:
-        return DEFAULT_MAX_DIFF_CHARS
-    number = _config_number(config["max_diff_chars"])
+    # An explicit null still fails: only a missing key means the default.
+    number = _config_number(config.get("max_diff_chars", DEFAULT_MAX_DIFF_CHARS))
     if number < 1:
         raise ValueError("config.max_diff_chars must be at least 1")
     return number
@@ -129,8 +128,10 @@ def stacked_pr_advice(
     if found & {"no-patch", "cut-patch"}:
         split.append("Spread a large file's change over several parts too, so GitHub sends that file's whole "
                      "diff in each part.")
-    # A squash commit is not an ancestor of the next part's branch: its diff would hold both parts.
-    split.append("If a part is squash-merged, rebase the next part onto the updated base branch so its diff "
-                 "holds only its own change.")
+    # A squash commit is not an ancestor of the next part's branch: its diff would hold both parts,
+    # and a plain rebase replays the merged part's own commits (which can conflict with the squash).
+    split.append("If a part is squash-merged, move only the next part's own commits onto the updated base "
+                 "(`git rebase --onto <base> <merged part's old tip> <next part>`), so its diff holds only "
+                 "its own change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

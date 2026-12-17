@@ -417,8 +417,10 @@ diff of the files it reviews is 274,012 characters and this review reads up to 1
 file's patch short or not at all, since only what GitHub sent is counted. It always asks for parts
 under that limit. For a file GitHub sends no whole patch for, it also asks to spread that file's
 change over several parts, so GitHub sends the file's whole diff in each. A part that is
-squash-merged is not an ancestor of the next part's branch, so the advice says to rebase the next
-part onto the updated base branch: otherwise its diff holds both parts again.
+squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
+next part's own commits onto the updated base (`git rebase --onto <base> <merged part's old tip>
+<next part>`): otherwise its diff holds both parts again, and a plain rebase replays the merged
+part's commits.
 
 A name that looks generated or like documentation is not proof: the patterns also leave out code
 named `*.min.js` or `*.md`. Such a file is still named on the review, so the people reading it see
@@ -1614,9 +1616,9 @@ admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use 
 to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
 `DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
-the request (503) instead of showing the config's value. When only the read-back after a `PUT` or
-`DELETE` fails, the 503 answer also carries `"written": true`: the page keeps the change typed, marks
-the value it showed as *last known*, and reads again. A stored value out of range is
+the `GET` (503) instead of showing the config's value; the page then marks the value it showed as
+*last known* and keeps what the admin typed. A `PUT` or `DELETE` answers with what that write did, not
+with a read after it, and the page reads once more after every change. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.

@@ -188,10 +188,8 @@ UNREADABLE_REPOSITORIES = (
     "changed. Repair or delete the 'repositories' row in the dashboard store, then try again."
 )
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
-#: The review limits: a read that failed, and a write whose read-back failed (it did change
-#: something; the 503 answer carries "written": true).
+#: The review limits could not be read (nothing was written: a write answers from itself).
 LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
-LIMITS_READ_BACK_FAILED = "The change was saved, but the store could not be read back; reload to see the current limit."
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
     "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
     "(a failing review still dismisses earlier approvals)."
@@ -1990,10 +1988,16 @@ def create_app(
     # sets a value or hands it back to config/reviewer.json (DELETE). The daemon
     # reads it at the start of every review attempt.
     #
-    # A store that cannot be read fails the request (503): the config's value is
-    # not what is in effect when the store holds one. The ``*_text`` fields carry
-    # the exact digits of a value JavaScript numbers cannot hold (past 2**53).
-    async def _limits_payload(active_store: Any) -> Dict[str, Any]:
+    # A store that cannot be read fails the GET (503): the config's value is not
+    # what is in effect when the store holds one. A PUT or DELETE answers with
+    # what that write did (the row set_setting returned, or no row), never with a
+    # read after it: a write that landed cannot then fail, and the page reads
+    # again after every change, which picks up another admin's newer value. The
+    # ``*_text`` fields carry the exact digits of a value JavaScript numbers
+    # cannot hold (past 2**53).
+    read_store = object()  # _limits_payload's default: read the stored row
+
+    async def _limits_payload(active_store: Any, stored: Any = read_store) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
             "max": review_limits.MAX_MAX_DIFF_CHARS,
@@ -2008,12 +2012,13 @@ def create_app(
         config_chars = review_limits.config_max_diff_chars(config)
         payload["config_max_diff_chars"] = config_chars
         payload["config_max_diff_chars_text"] = str(config_chars)
-        stored = None
-        if active_store is not None:
-            try:
-                stored = await run_in_threadpool(active_store.get_setting, review_limits.SETTING)
-            except Exception:  # noqa: BLE001 - any store failure means the same here
-                raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
+        if stored is read_store:
+            stored = None
+            if active_store is not None:
+                try:
+                    stored = await run_in_threadpool(active_store.get_setting, review_limits.SETTING)
+                except Exception:  # noqa: BLE001 - any store failure means the same here
+                    raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None
         chars, source = review_limits.effective(config, value if isinstance(value, dict) else None)
         payload["max_diff_chars"] = chars
@@ -2023,17 +2028,6 @@ def create_app(
             payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
             payload["updated_by"] = sanitize_text(stored.get("updated_by"), 254) or None
         return payload
-
-    async def _limits_after_write(active_store: Any) -> Response:
-        """The answer to a PUT or DELETE that landed. A read-back that fails is
-        still a 503 (a client that cannot tell shows an error, never a value),
-        marked ``"written": true`` so the page keeps the change instead of a guess."""
-        try:
-            return _json(await _limits_payload(active_store))
-        except HTTPException as exc:
-            if exc.status_code != 503:
-                raise
-            return _json({"error": LIMITS_READ_BACK_FAILED, "written": True}, status_code=503)
 
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
@@ -2053,17 +2047,17 @@ def create_app(
         except ValueError as exc:
             raise _bad_request(sanitize_text(str(exc), 300)) from None
         try:
-            await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
+            row = await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
         except ValueError:
             raise _bad_request("the review limits were rejected by the store") from None
-        return await _limits_after_write(active_store)
+        return _json(await _limits_payload(active_store, stored=row))
 
     async def delete_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
         active_store = require_store()
         await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
-        return await _limits_after_write(active_store)
+        return _json(await _limits_payload(active_store, stored=None))
 
     # ---------------------------------------------------------- agent settings
     # Per-agent prompt, required flag and model (store key ``agent:<id>``). Every

@@ -18,11 +18,6 @@ export function emptyLimitsModel() {
   };
 }
 
-/** A 503 that says the write landed and only its read-back failed (dashboard_web.py). */
-function writtenButUnread(error) {
-  return !!error && error.status === 503 && !!error.body && error.body.written === true;
-}
-
 export function createLimitHandlers({ getModel, api, render, handleError }) {
   /** Show `limits` as in effect; a save or reset still on screen is judged again
    *  against it, so its notice and the field never contradict the value shown. */
@@ -35,7 +30,9 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     if (model.notice) model.notice = outcome.notice;
   }
 
-  /** The value on screen predates a change the server could not confirm. */
+  /** The value on screen could not be confirmed (a read failed, or an answer could not
+   *  be read): it stays, marked last known, so it never disables Save as "Saved"; the
+   *  typed draft stays too. */
   function markLastKnown(model) {
     if (model.limits) model.limits = { ...model.limits, lastKnown: true };
   }
@@ -49,26 +46,35 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     model.error = null;
     render();
     let again = false;
+    // Not when a save/reset answer was applied meanwhile: this read is older (and
+    // its failure says nothing about that answer); another read follows.
+    const current = () => getModel() === model && model.sync.canApplyRead();
+    // Keep what is on screen and the draft, marked last known; a notice about the
+    // value in effect no longer holds. The error says what went wrong, with Reload.
+    const unconfirmed = (error) => {
+      markLastKnown(model);
+      model.notice = null;
+      model.error = error;
+    };
     try {
       const payload = await api.reviewLimits();
-      // Not when a save/reset answer was applied meanwhile: this read is older.
-      if (getModel() === model && model.sync.canApplyRead()) {
+      if (current()) {
         const limits = projectLimits(payload);
         if (limits.known) {
           showInEffect(model, limits);
         } else {
-          // Keep what is on screen (and the draft); say what went wrong, with Reload.
-          model.error = {
+          unconfirmed({
             title: 'The review limit in effect could not be read',
             detail: limits.error,
             recovery: 'Reload to read it again.',
             retryable: true,
-          };
+          });
         }
       }
     } catch (error) {
+      const applies = current();
       handleError(error, (described) => {
-        model.error = described;
+        if (applies) unconfirmed(described);
       });
     } finally {
       model.loading = false;
@@ -95,18 +101,20 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null });
   }
 
-  /** `outcome(limits)` is saveOutcome/resetOutcome bound to this change. */
+  /** `outcome(limits)` is saveOutcome/resetOutcome bound to this change. It judges
+   *  reads only once the change has answered: a read before that cannot settle it. */
   async function changeLimits(saving, request, outcome) {
     const model = getModel();
     if (model.saving) return;
     model.saving = saving;
     model.error = null;
     model.notice = null;
-    model.change = outcome;
+    model.change = null;
     render();
     let readNow = false;
     try {
       const limits = projectLimits(await request());
+      model.change = outcome;
       if (limits.known) showInEffect(model, limits);
       else markLastKnown(model);
       model.notice = outcome(limits).notice;
@@ -114,17 +122,10 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       // read once more, after the read in flight if there is one.
       readNow = model.sync.applyMutation();
     } catch (error) {
-      if (writtenButUnread(error)) {
-        // The change landed; which value is in effect is unknown until a read succeeds.
-        markLastKnown(model);
-        model.notice = outcome(null).notice;
-        readNow = model.sync.applyMutation();
-      } else {
-        model.change = null;
-        handleError(error, (described) => {
-          model.error = described;
-        });
-      }
+      // The draft stays for another try.
+      handleError(error, (described) => {
+        model.error = described;
+      });
     } finally {
       model.saving = null;
       render();
