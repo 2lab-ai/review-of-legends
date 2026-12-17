@@ -19,11 +19,6 @@ export function emptyLimitsModel() {
   };
 }
 
-/** The 503 a read answers when the config cannot be read and no dashboard value decides
- *  (dashboard_web.py): no value in effect, but a dashboard value can still be set. */
-function configUnreadable(error) {
-  return !!error && error.status === 503 && !!error.body && error.body.source === 'unknown';
-}
 
 /** `coalescer`: createCoalescer options for `refresher`, the coalesced refresh app.js
  *  schedules on a setting event or a stream resync. */
@@ -93,9 +88,12 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       // A stale read's failure still reaches session handling (401), not the model.
       handleError(error, current() ? (described) => {
         unconfirmed(described);
-        // Nothing read yet and nothing in effect to show: a blank form (Use config off),
-        // since a dashboard value decides without the config.
-        if (!model.limits && configUnreadable(error)) model.limits = projectLimits(error.body);
+        // The 503 for a config that cannot be read with no dashboard value set
+        // (dashboard_web.py): nothing read yet and nothing in effect to show, so a blank
+        // form (Use config off), since a dashboard value decides without the config.
+        if (!model.limits && error.status === 503 && error.body && error.body.source === 'unknown') {
+          model.limits = projectLimits(error.body);
+        }
       } : () => {});
     } finally {
       model.loading = false;
@@ -104,13 +102,6 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       render();
     }
     if (again && getModel() === model) loadLimitSettings();
-  }
-
-  /** The coalesced refresh a setting event or a stream resync asks for: once the
-   *  section was opened, also while its first read runs (the change the event
-   *  announces may postdate that read) or after it failed (the store may be back). */
-  function refreshLimitSettings() {
-    return getModel().requested ? loadLimitSettings() : null;
   }
 
   function editLimitDraft(value) {
@@ -189,7 +180,10 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
   }
 
-  const refresher = createCoalescer(() => refreshLimitSettings(), coalescer);
+  // The coalesced refresh a setting event or a stream resync asks for: once the section
+  // was opened, also while its first read runs (the change the event announces may
+  // postdate that read) or after it failed (the store may be back).
+  const refresher = createCoalescer(() => (getModel().requested ? loadLimitSettings() : null), coalescer);
 
-  return { loadLimitSettings, refreshLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
+  return { loadLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
 }

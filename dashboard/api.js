@@ -31,6 +31,11 @@ function shaQuery(name, sha) {
   return typeof sha === 'string' && sha !== '' ? `?${name}=${encodeURIComponent(sha)}` : '';
 }
 
+/** Sent with a review-limits PUT/DELETE: this page takes the answer as an acknowledgement
+ *  and reads the limits in effect after it (limits-handlers.js). The server refuses a
+ *  write without it, from a page that predates that (dashboard_web.py). */
+const LIMITS_ANSWER = { 'X-Limits-Answer': 'write' };
+
 export class ApiClient {
   constructor({ fetchImpl, basePath = '' } = {}) {
     this.fetchImpl = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -51,8 +56,8 @@ export class ApiClient {
     return promise;
   }
 
-  async request(path, { method = 'GET', body = null, csrf = false } = {}) {
-    const headers = { Accept: 'application/json' };
+  async request(path, { method = 'GET', body = null, csrf = false, headers: extra = {} } = {}) {
+    const headers = { Accept: 'application/json', ...extra };
     let payload;
     if (body !== null) {
       headers['Content-Type'] = 'application/json';
@@ -155,12 +160,12 @@ export class ApiClient {
 
   /** Admin: `{ max_diff_chars }`, a whole number in the server's range. */
   putReviewLimits(limits) {
-    return this.request('/api/settings/review-limits', { method: 'PUT', body: limits, csrf: true });
+    return this.request('/api/settings/review-limits', { method: 'PUT', body: limits, csrf: true, headers: LIMITS_ANSWER });
   }
 
   /** Admin: hand the value back to config/reviewer.json. */
   deleteReviewLimits() {
-    return this.request('/api/settings/review-limits', { method: 'DELETE', csrf: true });
+    return this.request('/api/settings/review-limits', { method: 'DELETE', csrf: true, headers: LIMITS_ANSWER });
   }
 
   agentSettings() {

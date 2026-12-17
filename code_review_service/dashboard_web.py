@@ -192,6 +192,11 @@ STORE_READ_FAILED = "The dashboard store could not be read, so nothing was chang
 LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
 #: The limits' source when the config cannot be read and no dashboard override decides.
 SOURCE_UNKNOWN = "unknown"
+#: A review-limits PUT/DELETE answers with what the write did, not a read after it; a page
+#: from before that change takes the answer as the value in effect and never reads again.
+#: The current page sends this header (value "write"); a write without it asks for a reload.
+LIMITS_ANSWER_HEADER = "x-limits-answer"
+LIMITS_PAGE_OUTDATED = "This page is out of date: reload it before changing the review limits."
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
     "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
     "(a failing review still dismisses earlier approvals)."
@@ -2053,9 +2058,14 @@ def create_app(
             payload["updated_by"] = None
         return _json(payload)
 
+    def require_limits_answer(request: Request) -> None:
+        if request.headers.get(LIMITS_ANSWER_HEADER) != "write":
+            raise HTTPException(status_code=409, detail=LIMITS_PAGE_OUTDATED)
+
     async def put_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
+        require_limits_answer(request)
         active_store = require_store()
         body = await _read_json_object(request)
         try:
@@ -2071,6 +2081,7 @@ def create_app(
     async def delete_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
+        require_limits_answer(request)
         active_store = require_store()
         await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
         return _json(await _limits_payload(None))

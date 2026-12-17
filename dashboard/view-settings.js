@@ -391,16 +391,14 @@ export function renderLimitSettings({
   if (model.notice) body.push(el('div', { class: 'notice', role: 'status', id: 'limits-notice' }, [el('span', { text: model.notice })]));
   if (limits) {
     if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));
+    const count = (digits, missing) => (digits
+      ? `${formatChars(digits)}${limits.lastKnown ? ' (last known)' : ''}` : missing);
     body.push(el('div', { class: 'fields' }, [
       // Last known: a change since could not be read back (limits-handlers.js).
-      field('Diff the agents read, at most', limits.maxDiffCharsText
-        ? `${formatChars(limits.maxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`
-        : 'not known', { mono: true }),
+      field('Diff the agents read, at most', count(limits.maxDiffCharsText, 'not known'), { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
-        ? field('Config default', limits.configMaxDiffCharsText
-          ? `${formatChars(limits.configMaxDiffCharsText)}${limits.lastKnown ? ' (last known)' : ''}`
-          : 'could not be read', { mono: true })
+        ? field('Config default', count(limits.configMaxDiffCharsText, 'could not be read'), { mono: true })
         : null,
     ].filter(Boolean)));
   }

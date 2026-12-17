@@ -3427,6 +3427,10 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.oauth.token = {"access_token": "at", "userinfo": dict(VIEWER_USERINFO)}
         return self.login(client)
 
+    def limits_headers(self, identity: dict[str, Any]) -> dict[str, str]:
+        """A write from the current page: it takes the answer as an acknowledgement."""
+        return {**self.auth_headers(identity), "X-Limits-Answer": "write"}
+
     def write_limit_config(self, max_diff_chars: Any) -> None:
         self.config_path.write_text(json.dumps({"repositories": ["owner/repo"], "gh_bin": "gh", "max_diff_chars": max_diff_chars,
                                                 "agents": [{"id": "correctness"}, {"id": "security"}, {"id": "tests"}]}),
@@ -3455,7 +3459,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         client = self.make_client()
         identity = self.login(client)
         response = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                              headers=self.auth_headers(identity))
+                              headers=self.limits_headers(identity))
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
         self.assertEqual((payload["max_diff_chars"], payload["source"]), (400000, "dashboard"))
@@ -3464,9 +3468,25 @@ class ReviewLimitsSettingsTest(AppTestCase):
         call = self.store.calls_named("set_setting")[-1]
         self.assertEqual(call[1][:2], ("review_limits", {"max_diff_chars": 400000}))
         self.assertEqual(client.get("/api/settings/review-limits").json()["source"], "dashboard")
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (180000, "default"))
+
+    def test_a_page_from_before_acknowledgement_answers_must_reload_to_write(self) -> None:
+        # An older page takes a PUT answer as the value in effect and never reads again: it may
+        # not write until it is reloaded.
+        client = self.make_client()
+        identity = self.login(client)
+        for response in (
+            client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                       headers=self.auth_headers(identity)),
+            client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)),
+        ):
+            with self.subTest(method=response.request.method):
+                self.assertEqual((response.status_code, response.json()["error"]),
+                                 (409, dashboard_web.LIMITS_PAGE_OUTDATED))
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+        self.assertEqual(self.store.calls_named("delete_setting"), [])
 
     def test_put_rejects_a_bad_value_without_writing(self) -> None:
         client = self.make_client()
@@ -3475,14 +3495,14 @@ class ReviewLimitsSettingsTest(AppTestCase):
                      {"max_diff_chars": 400000, "max_lines": 1}, {}):
             with self.subTest(body=body):
                 response = client.put("/api/settings/review-limits", content=json.dumps(body),
-                                      headers=self.auth_headers(identity))
+                                      headers=self.limits_headers(identity))
                 self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(self.store.calls_named("set_setting"), [])
 
     def test_put_and_delete_need_csrf_and_origin(self) -> None:
         client = self.make_client()
         identity = self.login(client)
-        headers = self.auth_headers(identity)
+        headers = self.limits_headers(identity)
         no_csrf = {k: v for k, v in headers.items() if k != "X-CSRF-Token"}
         body = json.dumps({"max_diff_chars": 400000})
         self.assertEqual(client.put("/api/settings/review-limits", content=body, headers=no_csrf).status_code, 403)
@@ -3499,9 +3519,9 @@ class ReviewLimitsSettingsTest(AppTestCase):
         client = self.make_client()
         identity = self.login(client)
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity))
+                         headers=self.limits_headers(identity))
         self.assertEqual((put.json()["max_diff_chars"], put.json()["source"]), (400000, "dashboard"))
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (250000, "config"))
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"))
@@ -3525,7 +3545,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual((read.status_code, read.json()["error"]), (503, dashboard_web.LIMITS_READ_FAILED))
         # A write answers with what it did, not with a read after it: it cannot fail once it landed.
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity))
+                         headers=self.limits_headers(identity))
         self.assertEqual(put.status_code, 200, put.text)
         self.assertEqual((put.json()["max_diff_chars"], put.json()["source"], put.json()["updated_by"]),
                          (400000, "dashboard", ADMIN_EMAIL))
@@ -3533,7 +3553,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (400000, "dashboard"), "the PUT landed")
         self.store.locked = True
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity))
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (250000, "config"))
         self.store.locked = False
@@ -3559,11 +3579,11 @@ class ReviewLimitsSettingsTest(AppTestCase):
         client = self.make_client()
         identity = self.login(client)
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity)).json()
+                         headers=self.limits_headers(identity)).json()
         self.assertEqual((put["max_diff_chars"], put["source"], put["updated_by"]), (400000, "dashboard", ADMIN_EMAIL))
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["updated_by"]), (600000, "other@company.example"))
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).json()
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity)).json()
         self.assertEqual((deleted["max_diff_chars"], deleted["source"]), (250000, "config"))
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (700000, "dashboard"))
@@ -3576,12 +3596,12 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(read.status_code, 503, read.text)
         self.assertIn("config max_diff_chars unavailable", read.json()["error"])
         # A reset lands; its answer says the value in effect is not known, not "180,000, default".
-        deleted = client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).json()
+        deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity)).json()
         self.assertEqual((deleted["max_diff_chars"], deleted["source"], deleted["config_max_diff_chars"]),
                          (None, "unknown", None))
         # A dashboard override still decides, even without the config.
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity)).json()
+                         headers=self.limits_headers(identity)).json()
         self.assertEqual((put["max_diff_chars"], put["source"], put["config_max_diff_chars"]), (400000, "dashboard", None))
         read = client.get("/api/settings/review-limits").json()
         self.assertEqual((read["max_diff_chars"], read["source"]), (400000, "dashboard"))
@@ -3597,15 +3617,22 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual({key: read.json()[key] for key in ("source", "min", "max")},
                          {"source": "unknown", "min": 10000, "max": 2000000})
         self.assertIn("config max_diff_chars unavailable", read.json()["error"])
+        for key in ("max_diff_chars", "max_diff_chars_text", "default"):
+            self.assertNotIn(key, read.json(), "no count a page could show as in effect")
 
     def test_a_config_value_past_2_to_the_53_is_sent_with_its_exact_digits(self) -> None:
         big = 9223372036854775807
         self.write_limit_config(big)
         client = self.make_client()
-        self.login(client)
+        identity = self.login(client)
         payload = client.get("/api/settings/review-limits").json()
         self.assertEqual((payload["max_diff_chars_text"], payload["source"]), (str(big), "config"))
         self.assertEqual(payload["config_max_diff_chars_text"], str(big))
+        # Beside a dashboard override, each field keeps its own digits.
+        client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                   headers=self.limits_headers(identity))
+        payload = client.get("/api/settings/review-limits").json()
+        self.assertEqual((payload["max_diff_chars_text"], payload["config_max_diff_chars_text"]), ("400000", str(big)))
 
     def test_a_signed_out_client_reads_nothing(self) -> None:
         self.assertEqual(self.make_client().get("/api/settings/review-limits").status_code, 401)
@@ -3613,7 +3640,7 @@ class ReviewLimitsSettingsTest(AppTestCase):
     def test_a_viewer_reads_but_cannot_change_it(self) -> None:
         admin = self.make_client()
         admin.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                  headers=self.auth_headers(self.login(admin)))
+                  headers=self.limits_headers(self.login(admin)))
         client = self.make_client()
         identity = self.viewer_login(client)
         seen = client.get("/api/settings/review-limits")
@@ -3622,9 +3649,9 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertIsNone(seen.json()["updated_by"], "who changed it is not shown to a viewer")
         self.store.calls.clear()
         put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
-                         headers=self.auth_headers(identity))
+                         headers=self.limits_headers(identity))
         self.assertEqual(put.status_code, 403, put.text)
-        self.assertEqual(client.delete("/api/settings/review-limits", headers=self.auth_headers(identity)).status_code, 403)
+        self.assertEqual(client.delete("/api/settings/review-limits", headers=self.limits_headers(identity)).status_code, 403)
         self.assertEqual(self.store.calls_named("set_setting"), [])
         self.assertEqual(self.store.calls_named("delete_setting"), [])
 

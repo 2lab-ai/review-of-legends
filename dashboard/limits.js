@@ -35,7 +35,9 @@ export function projectLimits(payload) {
   const inEffect = count(raw.max_diff_chars, raw.max_diff_chars_text);
   // Shown and compared only when `known`: no invented value or source otherwise.
   return {
-    known: SOURCES.includes(raw.source) && inEffect !== null,
+    // A config or default value that comes with an error is a fallback (an older server's
+    // answer when its store could not be read), not the value in effect.
+    known: SOURCES.includes(raw.source) && inEffect !== null && !(raw.source !== 'dashboard' && text(raw.error)),
     lastKnown: false,
     maxDiffCharsText: inEffect,
     source: raw.source,
@@ -62,7 +64,11 @@ export function describeLimitSource(limits, now = Date.now()) {
     return `set on this dashboard${who}${when}`;
   }
   if (limits.source === 'config') return 'from config/reviewer.json (max_diff_chars)';
-  if (limits.source === 'unknown') return 'config/reviewer.json could not be read, and no dashboard value is set';
+  if (limits.source === 'unknown') {
+    // Last known: a change since (a save from the blank form) may have set one.
+    return limits.lastKnown ? 'could not be confirmed'
+      : 'config/reviewer.json could not be read, and no dashboard value is set';
+  }
   return 'the built-in default (config/reviewer.json sets none)';
 }
 

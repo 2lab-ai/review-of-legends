@@ -1622,7 +1622,11 @@ the `GET` (503) instead of showing the config's value; the page then marks the v
 *last known* and keeps what the admin typed; **Use config** waits for a successful read, since a
 last-known override may have been replaced already. A `PUT` or `DELETE` answers with what that write
 did, not with a read after it; the page takes that answer as an acknowledgement and keeps the form
-busy until the read that follows says which limit is in effect. A stored value out of range is
+busy until the read that follows says which limit is in effect. It sends `X-Limits-Answer: write`
+with both; a write without it (a page loaded before this behaviour, which would take the answer as
+the value in effect) gets 409 and a request to reload. When the config cannot be read and no
+dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page
+offers a blank form: a dashboard value decides without the config. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.

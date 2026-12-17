@@ -23,6 +23,20 @@ function recorder(handler) {
 }
 
 describe('request construction', () => {
+  it('marks review-limits writes as taking the answer as an acknowledgement', async () => {
+    const { calls, fetchImpl } = recorder(() => jsonResponse(200, {}));
+    const api = new ApiClient({ fetchImpl });
+    api.csrfToken = 'token';
+    await api.putReviewLimits({ max_diff_chars: 400000 });
+    await api.deleteReviewLimits();
+    for (const call of calls) {
+      assert.equal(call.options.headers['X-Limits-Answer'], 'write');
+      assert.equal(call.options.headers['X-CSRF-Token'], 'token');
+    }
+    await api.reviewLimits();
+    assert.equal(calls[2].options.headers['X-Limits-Answer'], undefined, 'reads do not need it');
+  });
+
   it('bounds limit and offset on the runs query', async () => {
     const { calls, fetchImpl } = recorder(() => jsonResponse(200, { runs: [], next_offset: null }));
     const api = new ApiClient({ fetchImpl });
