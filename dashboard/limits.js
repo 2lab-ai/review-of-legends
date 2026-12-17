@@ -70,9 +70,11 @@ export function limitDraft(model) {
   return model.draft ?? (model.limits ? model.limits.maxDiffCharsText : '');
 }
 
-/** Whether the field shows a last-known value the admin did not type: Save stays off. */
-export function untouchedLastKnown(model) {
-  return model.draft === null && !!model.limits && model.limits.lastKnown;
+/** Whether Save stays off over a last-known value: the field filled it in by itself, or
+ *  the draft is a save that landed and was not read back (limits-handlers.js). Typing a
+ *  value (even the same number) or a successful read lifts it. */
+export function saveBlocked(model) {
+  return !!model.limits && model.limits.lastKnown && (model.draft === null || !!model.resendBlocked);
 }
 
 /** The typed draft, checked as the server will: a whole number in range.

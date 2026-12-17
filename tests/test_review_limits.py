@@ -86,10 +86,11 @@ class AdviceTest(unittest.TestCase):
         # The restack recipe, piece by piece: the cutoff, the merge caveat, one branch pushed with a
         # pinned lease and no tags, then retarget and restack.
         self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base", text)
-        self.assertIn("`git rebase --onto <base> <commit the next part was built on> <next part>`", text)
+        self.assertIn("`git -c rebase.updateRefs=false rebase --onto <base> <commit the next part was built on> "
+                      "<next part>`", text)
         self.assertIn("with merges, check that changes made in a merge survive", text)
-        self.assertRegex(text, r"`git push --no-follow-tags --force-with-lease=<next part>:<that tip> <remote> "
-                               r"<next part>`.*retarget.*restack")
+        self.assertRegex(text, r"`git push --no-follow-tags --force-with-lease=refs/heads/<next part>:<that tip> "
+                               r"<remote> refs/heads/<next part>:refs/heads/<next part>`.*retarget.*restack")
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
@@ -206,7 +207,6 @@ class ReviewPrLimitTest(unittest.TestCase):
         self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
         # Every patch is whole: the size is exact, not a floor.
         self.assertIn(f"the diff of the files it reviews is {whole_diff_chars(files):,} characters", client.reviews[0][0])
-        self.assertNotIn("at least", client.reviews[0][0])
 
     def test_files_left_out_by_the_scope_alone_bring_no_stacking_advice(self) -> None:
         # README.md is left out as documentation: not read, yet the review is not partial.

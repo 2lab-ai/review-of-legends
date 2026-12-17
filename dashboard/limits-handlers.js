@@ -4,23 +4,18 @@
 import { createAdminListSync } from './admins.js';
 import {
   PENDING_NOTICE, UNCONFIRMED_PENDING_NOTICE, UNVERIFIED_NOTICE, limitDraft, parseLimitDraft, projectLimits, resetOutcome,
-  saveOutcome, untouchedLastKnown,
+  saveBlocked, saveOutcome,
 } from './limits.js';
 import { syncLimitForm } from './view-settings.js';
 
-/** A fresh model: `limits` is the last read of the limits in effect (limits.js
- *  projectLimits), `draft` what the admin typed (null: the field follows the value in
- *  effect), `saving` is 'save' or 'reset' while a change is in flight and until the
- *  read after its answer settles or fails, and `change` is the last save or reset once
- *  answered: `judge(limits)` (limits.js saveOutcome/resetOutcome) for the first read
- *  that succeeds after it, and `unverified`, what to say while none has (a write that
- *  landed), until that read or the admin typing again retires it.
- *  `requested`: a read was asked for (the section was opened), even one that failed.
- *  `sync` orders reads against save/reset answers the way the admin list does (admins.js). */
+/** `draft: null` follows the server; `requested` includes failed reads. `saving` lasts
+ *  through the read after a write's answer; `change` survives a failed read until a
+ *  successful read or an edit; `resendBlocked`: the draft is a save that landed and was
+ *  not read back. `sync` orders reads against write answers via admins.js. */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, notice: null, loaded: false, change: null,
-    requested: false, sync: createAdminListSync(),
+    resendBlocked: false, requested: false, sync: createAdminListSync(),
   };
 }
 
@@ -34,6 +29,7 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     const shown = model.limits;
     model.limits = limits;
     model.loaded = true;
+    model.resendBlocked = false;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -110,6 +106,7 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
     model.draft = value;
     model.notice = null;
     model.change = null;
+    model.resendBlocked = false;
     if (!model.limits) return;
     syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null });
   }
@@ -131,12 +128,17 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
       // effect comes from the read that follows, which settles the change. Until it
       // does, the form stays busy, the value on screen (from before this write) is
       // last known, and the notice names no value.
-      const ack = outcome(projectLimits(await request()), false);
+      const answer = projectLimits(await request());
+      // Landed: the answer shows this write, or says the value in effect is "unknown",
+      // which the server answers only after a write when the config cannot be read.
+      const landed = outcome(answer, false).confirmed || answer.source === 'unknown';
       model.change = {
-        judge: (limits) => outcome(limits, ack.confirmed),
-        unverified: ack.confirmed ? UNVERIFIED_NOTICE[saving] : null,
+        judge: (limits) => outcome(limits, landed),
+        unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
       };
-      model.notice = ack.confirmed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
+      // Until a read says otherwise, Save does not resend a draft that already landed.
+      model.resendBlocked = landed && saving === 'save';
+      model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
       if (model.limits) model.limits = { ...model.limits, lastKnown: true };
       readNow = model.sync.applyMutation();
     } catch (error) {
@@ -154,9 +156,9 @@ export function createLimitHandlers({ getModel, api, render, handleError }) {
 
   function saveLimits() {
     const model = getModel();
-    // A last-known value the field shows by itself is not the admin's: saving it could
-    // overwrite a newer one. Typed (even the same number), it is.
-    if (!model.limits || model.saving || untouchedLastKnown(model)) return;
+    // A last-known value the field shows by itself, or a save that landed and was not
+    // read back, could overwrite a newer value: Reload or a new edit first.
+    if (!model.limits || model.saving || saveBlocked(model)) return;
     // Judged now, not at render: typing changes the draft without a render, and
     // syncLimitForm already shows a bad draft's error and disables Save.
     const parsed = parseLimitDraft(limitDraft(model), model.limits);
