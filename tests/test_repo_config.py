@@ -522,15 +522,14 @@ class RepositoryFileTest(unittest.TestCase):
         self.assertEqual(reads, [65537], "never the whole body")
 
     def test_the_merge_base_comes_from_a_compare_page_without_files(self) -> None:
-        # Page 2 of a one-commit comparison is empty (no commits, no files) and still names the merge base.
-        # An answer without merge_base_commit gives no merge base: the caller then reviews the files.
-        for status, expected, commits in (("ahead", "b" * 40, []), ("diverged", "m" * 40, [{"sha": "c" * 40}]),
-                                          ("incomplete", "", [])):
-            body = {"status": status, "base_commit": {"sha": "b" * 40}, "commits": commits}
+        # Page 2 of a one-commit comparison is empty and still names the merge base; an answer
+        # without one gives "" (the caller then reviews the files). base_commit is a decoy.
+        for expected in ("b" * 40, "m" * 40, ""):
+            body = {"base_commit": {"sha": "f" * 40}}
             if expected:
                 body["merge_base_commit"] = {"sha": expected}
             response = _Response(json.dumps(body).encode("utf-8"))
-            with self.subTest(status=status), \
+            with self.subTest(merge_base=expected[:1]), \
                     mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
                 self.assertEqual(expected, self._client().merge_base("b" * 40, "h" * 40))
             urlopen.assert_called_once()

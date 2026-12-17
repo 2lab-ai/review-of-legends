@@ -35,12 +35,13 @@ class FakeGh:
 
     def __init__(self, login: str = "approver-bot", reviews: Optional[List[Dict[str, Any]]] = None,
                  fail: Optional[Dict[str, str]] = None, rules: Optional[List[Dict[str, Any]]] = None,
-                 reviews_after_post: Optional[List[Dict[str, Any]]] = None) -> None:
+                 reviews_after_post: Optional[List[Dict[str, Any]]] = None, listing_lags: bool = False) -> None:
         self.login = login
         self.reviews = reviews or []
         self.fail = fail or {}
         self.rules = rules or []
         self.reviews_after_post = reviews_after_post
+        self.listing_lags = listing_lags  # a dismissed review is still listed as APPROVED
         self.post_tried = False
         self.calls: List[Dict[str, Any]] = []
 
@@ -69,7 +70,7 @@ class FakeGh:
         if "--method" in args and "PUT" in args:
             # A dismissed review is listed as DISMISSED from then on, as GitHub does.
             for review in self.reviews:
-                if path.endswith("/reviews/%s/dismissals" % review.get("id")):
+                if path.endswith("/reviews/%s/dismissals" % review.get("id")) and not self.listing_lags:
                     review["state"] = "DISMISSED"
             return subprocess.CompletedProcess(argv, 0, "{}", "")
         if path.endswith("/pulls?per_page=1"):
@@ -515,7 +516,65 @@ class SettleTest(unittest.TestCase):
         with mock.patch.object(approver.time, "sleep") as sleep:
             note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}), holds)
         sleep.assert_not_called()
-        self.assertIn("could not be dismissed", note)
+        self.assertIn("may still stand", note)
+        # Reviews that cannot be listed are the same: an approval may still stand.
+        fake = FakeGh(fail={"reviews?per_page=100": "Bad Gateway (HTTP 502)"})
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                     mock.Mock(side_effect=self.unavailable()))
+        sleep.assert_not_called()
+        self.assertIn("could not be read (HTTP 503)", note)
+        self.assertIn("may still stand (the pull request's reviews could not be listed (HTTP 502))", note)
+
+    def test_a_dismissed_review_still_listed_as_approved_does_not_count(self) -> None:
+        # GitHub lists the review this settlement dismissed as APPROVED for a while: the retry
+        # does not take it for a standing approval, and approves again.
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}],
+                      listing_lags=True)
+        with mock.patch.object(approver.time, "sleep"):
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                     mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertIn("Approved by approver-bot", note)
+        self.assertEqual([post["commit_id"] for post in self.approvals(fake)], [HEAD])
+
+    def test_a_recovered_scope_still_goes_through_the_approval_gate(self) -> None:
+        self.key()
+        fake = self.approved_at_head()
+
+        def on_wait(seconds):
+            self.gate = "the branch keeps approvals after a push"
+
+        with mock.patch.object(approver.time, "sleep", side_effect=on_wait):
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
+                                     mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertIn("Not approved: the branch keeps approvals after a push.", note)
+        self.assertEqual(self.approvals(fake), [])
+
+    def test_a_rate_limit_on_a_retried_scope_read_ends_the_retries(self) -> None:
+        self.key()
+        fake = FakeGh()
+        limited = svc.ServiceError("GitHub API GET failed: 429 slow down")
+        limited.status_code = 429  # type: ignore[attr-defined]
+        holds = mock.Mock(side_effect=[self.unavailable(), limited, True])
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle_scope(fake, dict(self.pr, base={"ref": "main", "sha": "e" * 40}), holds)
+        sleep.assert_called_once()
+        self.assertEqual(holds.call_count, 2)
+        self.assertIn("(HTTP 429)", note)
+        self.assertEqual(self.approvals(fake), [])
+
+    def test_an_unnamed_base_is_read_again_before_a_filled_file_s_base_is_judged(self) -> None:
+        # The review read a file from the diff of base d; GitHub's first answer names no base.
+        # That is unknown, not moved: read again, the base is d, and the head is approved.
+        self.key()
+        fake = self.approved_at_head()
+        current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(dict(self.pr, base={"ref": "main", "sha": "d" * 40}))))
+        with mock.patch.object(approver.time, "sleep") as sleep:
+            note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
+        sleep.assert_called_once()
+        self.assertIn("Approved by approver-bot", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
 
     def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
         self.key()

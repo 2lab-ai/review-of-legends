@@ -3609,10 +3609,9 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         return None, ""
     # repository_file stops reading past REPO_CONFIG_MAX_BYTES and raises: that note comes from above.
     try:
-        block = review_scope.parse_repo_config(text)
+        return review_scope.parse_repo_config(text), ""
     except ValueError as exc:
         return None, f"`{path}` at the base commit was not used: {code_span(str(exc)[:300])}"
-    return block, ""
 
 
 def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None, config: dict[str, Any]) -> bool:
