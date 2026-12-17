@@ -738,11 +738,19 @@ def _settle(
         return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                "Not approved: the pull request's base moved since this review read a file "
                                "from the diff of the old base.")
-    if scope_base and scope_holds is not None and current_base and current_base != scope_base:
+    if scope_base and scope_holds is not None and current_base != scope_base:
+        # Unknown is not the same scope: no approval. Only a scope read and found
+        # different takes back an earlier approval of this head; a base or file that
+        # cannot be read now (a 5xx, a rate limit) leaves it to the next review.
+        if not current_base:
+            log(f"{prefix}: WARNING the pull request's base commit could not be read; not approved")
+            return ("Not approved: the pull request's base commit could not be read, so the repository's "
+                    "review scope there is not known to be the one this review used.")
         try:
             holds = scope_holds(current_base)
-        except Exception:  # noqa: BLE001 - unknown is not the same scope
-            holds = False
+        except Exception as exc:  # noqa: BLE001 - unknown: withhold, but do not take back
+            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc}")
+            return "Not approved: the repository's review scope at the pull request's new base could not be read."
         if not holds:
             return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
                                    "Not approved: the pull request's base moved since this review, and the "

@@ -268,6 +268,45 @@ class SettleTest(unittest.TestCase):
         )
         self.assertIn("Approved by approver-bot", same)
 
+    def settle_scope(self, fake: FakeGh, current: Dict[str, Any], holds) -> str:
+        return approver.settle(
+            config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
+            pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
+            stored=None, current_pr=lambda: current, current_files=lambda: self.listed,
+            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
+            log=self.logs.append, runner=fake, scope_base="d" * 40, scope_holds=holds,
+        )
+
+    def test_an_unknown_base_is_not_the_scope_the_review_used(self) -> None:
+        # GitHub's pull request lists no base sha: the scope check is not skipped, and the
+        # scope is not read at an empty ref.
+        self.key()
+        fake = FakeGh()
+        asked = []
+        note = self.settle_scope(fake, dict(self.pr, base={"ref": "main"}), lambda base: asked.append(base) or True)
+        self.assertEqual(asked, [])
+        self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
+        self.assertIn("not known to be the one this review used", note)
+
+    def test_a_scope_that_cannot_be_read_now_withholds_but_keeps_an_earlier_approval(self) -> None:
+        # A forced re-review of an approved head after the base moved, while the file read
+        # returns 503: no approval, and the earlier one is not dismissed for a passing failure.
+        self.key()
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+
+        def unreadable(base):
+            raise svc.ServiceError("GitHub API GET failed: 503")
+
+        note = self.settle_scope(fake, moved, unreadable)
+        self.assertEqual(fake.dismissed(), [])
+        self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
+        self.assertIn("could not be read", note)
+        # A scope read and found different does take it back.
+        fake = FakeGh(reviews=[{"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        self.assertIn("not the one this review used", self.settle_scope(fake, moved, lambda base: False))
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+
     def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
         self.key()
         fake = FakeGh()

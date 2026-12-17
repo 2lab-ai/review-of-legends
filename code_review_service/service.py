@@ -2231,6 +2231,13 @@ class GitHubClient:
             "GET", f"repos/{self.repo}/compare/{base}...{head}", accept="application/vnd.github.v3.diff"
         ) or b"")
 
+    def merge_base(self, base_sha: str, head_sha: str) -> str:
+        """The merge base of ``base_sha`` and ``head_sha``: the old side of a pull request's patches."""
+        base, head = urllib.parse.quote(base_sha, safe=""), urllib.parse.quote(head_sha, safe="")
+        # One commit per page: only the merge base is read, not the commit list.
+        compared = self.request("GET", f"repos/{self.repo}/compare/{base}...{head}?per_page=1") or {}
+        return str((compared.get("merge_base_commit") or {}).get("sha") or "")
+
     def repository_file(self, path: str, ref: str) -> str | None:
         """One file's text at ``ref``, or None when the repository has no such file there."""
         query = urllib.parse.urlencode({"ref": ref})
@@ -3569,12 +3576,14 @@ def commentable_added_lines(files: list[dict[str, Any]]) -> dict[str, set[int]]:
 
 
 def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] | None, str]:
-    """The repository's ``.github/rol.config`` scope keys at the base commit, and the review's line about it.
+    """The repository's ``.github/rol.config`` scope keys at the base commit, and why it was not used.
 
-    ``(None, "")`` when the file is not there. A file that cannot be read or does
-    not validate is not used: ``(None, why)``, and the review says so. Read at
-    the base commit, never the head, so a pull request cannot change its own
-    review (review_scope.parse_repo_config).
+    ``(block, "")`` for a file that validates, ``(None, "")`` when the file is
+    not there. A file that cannot be read or does not validate is not used:
+    ``(None, why)``, and the review says so. A passing failure (a 5xx, a rate
+    limit, a network error, a body cut short, a base commit GitHub cannot find)
+    raises instead. Read at the base commit, never the head, so a pull request
+    cannot change its own review (review_scope.parse_repo_config).
     """
     path = review_scope.REPO_CONFIG_PATH
     if not base_sha:
@@ -3585,7 +3594,11 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         status = getattr(exc, "status_code", None)
         throttled = status == 429 or (status == 403 and "rate limit" in str(exc).lower())
         cut = isinstance(exc, (OSError, http.client.HTTPException))  # a body cut short, a socket error
-        if getattr(exc, "transport_error", False) or throttled or cut or (isinstance(status, int) and status >= 500):
+        # The base commit itself is missing (a force-push GitHub has not caught up with):
+        # the next watch lists the pull request again with its current base.
+        missing_commit = status == 404 and "No commit found" in str(exc)
+        if (getattr(exc, "transport_error", False) or throttled or cut or missing_commit
+                or (isinstance(status, int) and status >= 500)):
             # A passing failure: the attempt fails and is retried, instead of posting a
             # review with another scope than the repository asked for.
             raise
@@ -3593,25 +3606,54 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         return None, f"`{path}` at the base commit could not be read, so it was not used: {code_span(_redacted_detail(str(exc))[:200])}"
     if text is None:
         return None, ""
-    if len(text.encode("utf-8")) > review_scope.REPO_CONFIG_MAX_BYTES:
-        return None, f"`{path}` at the base commit is larger than {review_scope.REPO_CONFIG_MAX_BYTES:,} bytes, so it was not used"
+    # repository_file stops reading past REPO_CONFIG_MAX_BYTES and raises: that note comes from above.
     try:
         block = review_scope.parse_repo_config(text)
     except ValueError as exc:
         return None, f"`{path}` at the base commit was not used: {code_span(str(exc)[:300])}"
-    return block, f"`{path}` at the base commit: {review_scope.describe_repo_config(block)}"
+    return block, ""
 
 
-def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None) -> bool:
-    """Whether ``.github/rol.config`` at ``base_sha`` gives the scope keys ``used`` (None: no file).
+def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None, config: dict[str, Any]) -> bool:
+    """Whether ``.github/rol.config`` at ``base_sha`` gives the same scope in effect as ``used`` did (None: no file).
 
-    A file that cannot be read or is not used there is not the same: unknown is
-    not the same scope.
+    The scope in effect is compared (review_scope.settings_for, with the
+    service's ``config``), not the file's text: a key the config overrides, or
+    a glob added twice, changes nothing. A file that cannot be read or is not
+    used there is not the same: unknown is not the same scope.
     """
     block, note = read_repository_config(client, base_sha)
     if block is None and note:
         return False
-    return block == used
+    return review_scope.settings_for(config, client.repo, block) == review_scope.settings_for(config, client.repo, used)
+
+
+def patches_start_at_base(
+    client: Any, files: list[dict[str, Any]], settings: review_scope.ScopeSettings, base_sha: str, head_sha: str,
+    number: Any,
+) -> bool:
+    """Whether a generator's notice in GitHub's patches can be trusted to leave an existing file out.
+
+    The patches are three-dot: their old side is the merge base of the base and
+    head, which is the base commit only when the branch is up to date with it.
+    Asked only when a file would be left out by its notice alone
+    (review_scope.generated_by_header_only); an unknown merge base is not the
+    base, so such files are then reviewed.
+    """
+    if not any(review_scope.generated_by_header_only(file_info, settings) for file_info in files):
+        return True
+    if not (base_sha and head_sha):
+        return False
+    try:
+        merge_base = client.merge_base(base_sha, head_sha)
+    except Exception as exc:  # noqa: BLE001 - reviewing more is the safe side
+        log(f"{client.repo} pr #{number}: WARNING the merge base could not be read ({exc}); "
+            "reviewing files a generator's notice alone would leave out")
+        return False
+    if merge_base != base_sha:
+        log(f"{client.repo} pr #{number}: the branch forked at {merge_base[:12] or 'an unknown commit'}, not the "
+            f"base {base_sha[:12]}: reviewing files a generator's notice alone would leave out")
+    return merge_base == base_sha
 
 
 def fill_missing_patches(
@@ -3750,11 +3792,13 @@ def render_prompt(
     if comments_excluded:
         file_list += (
             "\n\nThis repository's reviews leave comments out: do not report on comment text, its wording or "
-            "typos, or on comments that are missing or out of date. Anything a tool or compiler reads or runs "
-            "from a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
+            "typos, or on comments that are missing or out of date. What a compiler, linter or build tool acts "
+            "on in a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
             "//go:build, pragmas), doctests, magic comments, and a comment that changes what the code around it "
-            "is (a line splice, a Unicode escape, a commented-out or uncommented block). A security problem in a "
-            "comment is still reported: a credential, a secret or personal data written in one."
+            "is (a line splice, a Unicode escape, a commented-out or uncommented block). Documentation prose "
+            "(Javadoc, docstrings, XML doc comments) stays out even when a tool publishes it; only its tags with "
+            "an effect (@deprecated, @internal) are code. A security problem in a comment is still reported: a "
+            "credential, a secret or personal data written in one."
         )
     title = pr.get("title", "")
     body = pr.get("body") or ""
@@ -7233,24 +7277,22 @@ def review_pr(
         recorder.stage("fetching", llm=llm_record(policy, []))
 
         log(f"{client.repo} pr #{number}: fetching changed files")
+        base_sha = str((pr.get("base") or {}).get("sha") or "")
         try:
             # ``files`` stays every file of the PR (lists, renames, thread
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
             listed_files = client.list_files(number)
-            files = fill_missing_patches(
-                client, listed_files, str((pr.get("base") or {}).get("sha") or ""), str(head_sha), number
-            )
+            files = fill_missing_patches(client, listed_files, base_sha, str(head_sha), number)
             # A file read from the diff of base...head, not from GitHub's list: the
             # approval must also hold that base (the list does not show its change).
-            filled_base = str((pr.get("base") or {}).get("sha") or "") if any(
-                a is not b for a, b in zip(files, listed_files)) else ""
+            filled_base = base_sha if any(a is not b for a, b in zip(files, listed_files)) else ""
             # The repository's own scope keys, at the base commit (never the head).
-            repo_config, repo_config_note = read_repository_config(
-                client, str((pr.get("base") or {}).get("sha") or "")
-            )
+            repo_config, repo_config_note = read_repository_config(client, base_sha)
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
             scope = review_scope.select_files(files, scope_settings)
+            if not patches_start_at_base(client, files, scope_settings, base_sha, str(head_sha), number):
+                scope = review_scope.select_files(files, scope_settings, trust_header=False)
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.
             diff_anchors = anchors.DiffAnchors(list(scope.reviewed))
@@ -7290,9 +7332,8 @@ def review_pr(
             scope_kwargs["comments_excluded"] = True
         reused: dict[str, dict[str, Any]] = {}
         if reuse_results is not None:
-            reused_base = str((pr.get("base") or {}).get("sha") or "")
             reused, why_not = reused_agent_results(
-                reuse_results, agents, str(head_sha), reused_base, diff_sha, language=review_language
+                reuse_results, agents, str(head_sha), base_sha, diff_sha, language=review_language
             )
             if reused:
                 rerun = [agent["id"] for agent in agents if agent["id"] not in reused]
@@ -7306,7 +7347,6 @@ def review_pr(
         run_dir = make_review_run_dir(work_dir, number, str(head_sha), repo=client.repo)
         source_dir = run_dir / "source"
         repo = client.repo
-        base_sha = str(pr.get("base", {}).get("sha", "") or "")
         log(f"{repo} pr #{number}: cloning source into {source_dir}")
         # The directory name is the execution identity the retained log also
         # carries (dashboard_history parses this very log line), so a startup
@@ -7975,8 +8015,8 @@ def review_pr(
                 reviewed_base=filled_base,
                 # The scope came from the repository's file at the review's base: a moved base
                 # approves only where that file still says the same.
-                scope_base=str((pr.get("base") or {}).get("sha") or ""),
-                scope_holds=lambda base: same_repository_config(client, base, repo_config),
+                scope_base=base_sha,
+                scope_holds=lambda base: same_repository_config(client, base, repo_config, config),
                 stored=approve_stored,
                 stored_readable=approve_readable,
                 current_pr=lambda: client.get_pr(number),

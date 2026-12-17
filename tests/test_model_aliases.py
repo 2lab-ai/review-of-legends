@@ -300,8 +300,11 @@ class FetchModelCatalogTest(unittest.TestCase):
         # 101 levels in a member a duplicate key replaces: past the limit, below old decoders' recursion limit.
         for body in (catalog(101), b'{"models": ' + b"[" * 100 + b"]" * 100 + b', "models": []}'):
             with self.subTest(body=body[:40]), CatalogServer(body) as server:
-                with self.assertRaisesRegex(ValueError, "nested too deeply"):
-                    svc.fetch_model_catalog_ids(server.url)
+                # Refused before the decoder runs: on 3.14+ it would build values of any depth.
+                with mock.patch.object(svc.json, "loads", wraps=json.loads) as loads:
+                    with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                        svc.fetch_model_catalog_ids(server.url)
+                loads.assert_not_called()
 
     def test_a_worker_that_connects_after_the_deadline_closes_its_own_socket(self) -> None:
         import threading
