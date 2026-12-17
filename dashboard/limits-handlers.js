@@ -12,20 +12,21 @@ import { syncLimitForm } from './view-settings.js';
  *  as failed, with Reload; after a save or reset, the form is busy at most this long. */
 export const READ_SECONDS = 20;
 
-/** `draft: null` follows the server. `saving` lasts through the read after a write's
- *  answer, at most READ_SECONDS from that answer: `verifying` is that write's change (with
- *  its own deadline `timer`), freed by the newest read when it ends or by that deadline.
- *  `change` survives a failed read until a successful read or an edit. Only the newest
- *  read applies (`readGeneration`, which also says a read was ever asked for). At most
- *  one ordinary read (Reload, a setting event, opening the page) runs at a time
- *  (`ordinaryRead`; one asked for meanwhile runs once after it, `readAgain`); the read
- *  after a write's answer never waits for it. So a tab runs at most two reads, each for
- *  at most READ_SECONDS. `error` is a read's (with Reload; it stays until a read
- *  answers), `actionError` a failed save's or reset's (until the next one). */
+/** `draft: null` follows the server. One read is in flight at a time (`loading`;
+ *  `readAbort` is the latest read's controller, kept after it ends: only that read
+ *  applies, and it says a read was ever asked for). An ordinary read (Reload, a setting
+ *  event, opening the page) asked for meanwhile runs once after it (`readAgain`); the read
+ *  after a write's answer does not wait: it aborts the one in flight and covers the
+ *  reads asked for before it. Every read is given up after READ_SECONDS. `saving` lasts
+ *  through the read after a write's answer, at most READ_SECONDS from that answer:
+ *  `verifying` is that write's change (with its own deadline `timer`). `change` survives
+ *  a failed read until a successful read (one with no follow-up queued) or an edit.
+ *  `error` is a read's (with Reload; it stays until a read answers), `actionError` a
+ *  failed save's or reset's (until the next one). */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    change: null, verifying: null, readGeneration: 0, ordinaryRead: false, readAgain: false, readAbort: null,
+    change: null, verifying: null, readAgain: false, readAbort: null,
   };
 }
 
@@ -43,11 +44,14 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   /** Show a read as in effect. The first one after a save or reset (failed or
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
-   *  change, so a later read (another admin's write) can never settle it again. After
-   *  that, a read showing another write drops the notice instead of re-judging it. */
+   *  change, so a later read (another admin's write) can never settle it again. A read
+   *  with a follow-up queued (a setting event since it began) leaves that to the
+   *  follow-up, which may show a newer write. After settling, a read showing another
+   *  write drops the notice instead of re-judging it. */
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
+    if (model.change && model.readAgain) return;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -78,27 +82,24 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.saving = null;
   }
 
-  /** An ordinary read: at once when none runs, else once after the one that does. */
+  /** An ordinary read: at once when none is in flight, else once after the one that is. */
   function loadLimitSettings() {
     const model = getModel();
-    if (model.ordinaryRead) {
+    if (model.loading) {
       model.readAgain = true;
       return undefined;
     }
-    return read(model, { ordinary: true });
+    return read(model);
   }
 
-  async function read(model, { ordinary }) {
-    const generation = ++model.readGeneration;
-    const current = () => getModel() === model && generation === model.readGeneration;
-    if (ordinary) model.ordinaryRead = true;
-    // The read this one replaces (an ordinary one behind which the read after a write did
-    // not wait, or the read after a write that an event's read takes over) is aborted:
-    // its answer would not apply, and the tab keeps one request in flight.
-    if (model.readAbort) model.readAbort.abort('superseded');
-    // Every read ends within READ_SECONDS: past it, it is aborted and fails.
+  async function read(model) {
+    // Only for the read after a write's answer is one still in flight (it predates the
+    // answer): it is aborted, and only this read applies.
+    if (model.loading && model.readAbort) model.readAbort.abort('superseded');
     const abort = new AbortController();
     model.readAbort = abort;
+    const current = () => getModel() === model && model.readAbort === abort;
+    // Every read ends within READ_SECONDS: past it, it is aborted and fails.
     const deadline = timers.setTimeout(() => abort.abort('timeout'), READ_SECONDS * 1000);
     // The last read's error (and its Reload) stays until this read answers: a retry that
     // stalls too must leave a way to retry.
@@ -123,44 +124,39 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     } catch (error) {
       if (abort.signal.aborted && abort.signal.reason === 'timeout') {
         if (current()) unconfirmed(model, STALLED_READ);
-        return;
+      } else {
+        // A stale read's failure still reaches session handling (401), not the model.
+        handleError(error, current() ? (described) => {
+          if (error.status === 503 && error.body && error.body.source === 'unknown') {
+            // The config cannot be read, and the store has no dashboard value
+            // (dashboard_web.py): a read all the same. It settles a pending change and
+            // offers the form (Use config off; a dashboard value decides without the
+            // config); only the count in effect stays unknown: a config or default count
+            // shown before stays, marked last known (not saved blind), else the field is
+            // blank (a dashboard count is known to be gone). Its diagnostic is the error.
+            const previous = model.limits && model.limits.source !== 'dashboard' && model.limits.maxDiffCharsText;
+            showInEffect(model, {
+              ...projectLimits(error.body), error: null, noOverride: true,
+              ...(previous ? { maxDiffCharsText: previous, lastKnown: true } : {}),
+            });
+            model.error = described;
+          } else {
+            unconfirmed(model, described);
+          }
+        } : () => {});
       }
-      // A stale read's failure still reaches session handling (401), not the model.
-      handleError(error, current() ? (described) => {
-        if (error.status === 503 && error.body && error.body.source === 'unknown') {
-          // The config cannot be read, and the store has no dashboard value
-          // (dashboard_web.py): a read all the same. It settles a pending change and
-          // offers the form (Use config off; a dashboard value decides without the
-          // config); only the count in effect stays unknown: a config or default count
-          // shown before stays, marked last known (not saved blind), else the field is
-          // blank (a dashboard count is known to be gone). Its diagnostic is the error.
-          const previous = model.limits && model.limits.source !== 'dashboard' && model.limits.maxDiffCharsText;
-          showInEffect(model, {
-            ...projectLimits(error.body), error: null, noOverride: true,
-            ...(previous ? { maxDiffCharsText: previous, lastKnown: true } : {}),
-          });
-          model.error = described;
-        } else {
-          unconfirmed(model, described);
-        }
-      } : () => {});
     } finally {
       timers.clearTimeout(deadline);
-      if (generation === model.readGeneration) {
+      if (current()) {
         model.loading = false;
-        model.readAbort = null;
+        // The read ends a write's wait, whatever it found, unless a follow-up is queued
+        // (which settles it instead; the write's own deadline still bounds the wait).
+        if (model.verifying && !model.readAgain) release(model);
       }
-      // The newest read ends a write's wait, whatever it found. A later write cannot be
-      // released by it: until its answer it has no `verifying`, and its answer starts a
-      // newer read.
-      if (current() && model.verifying) release(model);
       render();
-      if (ordinary) {
-        model.ordinaryRead = false;
-        if (model.readAgain && getModel() === model) {
-          model.readAgain = false;
-          loadLimitSettings();
-        }
+      if (current() && model.readAgain) {
+        model.readAgain = false;
+        loadLimitSettings();
       }
     }
   }
@@ -225,11 +221,14 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     }, READ_SECONDS * 1000);
     model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
     if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
-    // At once, even while an ordinary read runs: reads in flight are older than this
-    // answer, and this newer read (which renders) retires them. It ends within
-    // READ_SECONDS, which bounds how long the form stays busy.
-    if (getModel() === model) read(model, { ordinary: false });
-    else render();
+    // At once, even while an ordinary read runs: that read is older than this answer, and
+    // this one (which renders) aborts it and covers every read asked for before it.
+    if (getModel() === model) {
+      model.readAgain = false;
+      read(model);
+    } else {
+      render();
+    }
   }
 
   function saveLimits() {
@@ -266,10 +265,8 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   // The coalesced refresh a setting event or a stream resync asks for: once the section
   // was opened, also while its first read runs (the change the event announces may
   // postdate that read) or after it failed (the store may be back).
-  // The task does not wait for its read: a second event while that read stalls starts a
-  // newer read at once (which aborts it) instead of queueing behind it.
   const refresher = createCoalescer(() => {
-    if (getModel().readGeneration > 0) loadLimitSettings();
+    if (getModel().readAbort) loadLimitSettings();
   }, coalescer);
 
   return { loadLimitSettings, enterLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };

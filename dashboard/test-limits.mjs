@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { setImmediate as settle } from 'node:timers/promises';
 
+import { ApiClient } from './api.js';
 import { createDomShim, findById } from './dom-shim.js';
 import { ApiError, describeApiError } from './errors.js';
 import { createLimitHandlers, emptyLimitsModel } from './limits-handlers.js';
@@ -337,7 +338,7 @@ describe('review limits handlers', () => {
   });
 
   it('drops a read that started before a save answered; the read after it settles the save', async () => {
-    const { named, model, handlers, timersPending, tree } = harness(DASHBOARD);
+    const { named, model, handlers, timersPending, tree } = harness(DASHBOARD, { abortRejects: false });
     handlers.loadLimitSettings();
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
@@ -348,7 +349,7 @@ describe('review limits handlers', () => {
     assert.doesNotMatch(tree().textContent, /The next review attempt reads up to/);
     assert.match(tree().textContent, /at most\s*400,000 characters \(last known\)/);
     assert.equal(named('reviewLimits').length, 2, 'the read after the save does not wait for the older one');
-    assert.equal(timersPending(), 2, 'each read runs against its own deadline');
+    assert.equal(timersPending(), 3, 'each read has its deadline, and so does the write');
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // the read after the save
     await settle();
     assert.equal(model.saving, null, 'settled without waiting for the older read');
@@ -356,11 +357,12 @@ describe('review limits handlers', () => {
     assert.match(model.notice, /^Limit saved/);
     assert.equal(model.draft, null, 'confirmed: the field follows the server');
     assert.equal(limitDraft(model), '500000');
-    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 450000 }); // started before the save: older
+    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, true, 'the older read was aborted');
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 450000 }); // its late answer arrives all the same
     await settle();
     assert.equal(model.limits.maxDiffCharsText, '500000', 'the older read is not applied');
     assert.equal(named('reviewLimits').length, 2);
-    assert.equal(timersPending(), 0, 'deadlines are cleared once the reads answer');
+    assert.equal(timersPending(), 0, 'deadlines are cleared once the reads end');
   });
 
   it('a save answer does not replace a newer value this tab already read', async () => {
@@ -938,44 +940,110 @@ describe('review limits handlers', () => {
     assert.doesNotMatch(model.notice, /another value/);
   });
 
-  it('a read that takes over the verification aborts it, and the write\'s 20 s still bound the wait', async () => {
+  it('the write\'s own setting event waits behind its verification read; the write\'s 20 s bound the wait', async () => {
     const { named, model, handlers, advance, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
     advance(19000);
-    handlers.refresher.schedule(); // a setting event 19 s after the answer
+    handlers.refresher.schedule(); // the save's own setting event, 19 s after the answer
     await settle();
-    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, true, 'the verification read it replaces is aborted');
-    advance(1000); // 20 s after the answer: the wait ends, the event's read goes on
+    assert.equal(named('reviewLimits').length, 1, 'queued: the verification read is not displaced');
+    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, false);
+    advance(1000); // 20 s after the answer: the wait ends; the queued read runs
     await settle();
     assert.equal(model.saving, null);
     assert.equal(model.notice, UNVERIFIED_NOTICE.save);
+    assert.equal(named('reviewLimits').length, 2);
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
     assert.match(model.notice, /^Limit saved. The next review attempt/, 'and it still settles the save');
   });
-
   it('a stale answer delivered while the next save is verifying changes nothing', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD, { abortRejects: false });
     typeAndSubmit(tree(), '500000'); // save A
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    handlers.refresher.schedule(); // a newer read settles A while A's verification read is pending
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    assert.equal(model.saving, null);
+    assert.equal(model.saving, null, 'A is settled');
+    handlers.loadLimitSettings(); // a Reload, in flight when save B answers
     typeAndSubmit(tree(), '550000'); // save B
     named('putReviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
     await settle();
-    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 300000 }); // A's original read, at last
+    assert.equal(named('reviewLimits')[1].args[0].signal.aborted, true, 'B\'s answer aborts the older read');
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 300000 }); // its late answer, before B's read
     await settle();
     assert.equal(model.saving, 'save', 'B is still verifying');
-    assert.equal(model.limits.maxDiffCharsText, '500000', 'A\'s late answer is not shown');
+    assert.equal(model.limits.maxDiffCharsText, '500000', 'the late answer is not shown');
     named('reviewLimits')[2].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
     await settle();
     assert.equal(model.saving, null);
     assert.equal(model.limits.maxDiffCharsText, '550000');
+  });
+  it('a read with a follow-up queued leaves settling the save to it, which shows the newer write', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    handlers.refresher.schedule(); // another admin writes 600,000 after the verification read's snapshot
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.draft, '500000', 'not settled yet: the queued read decides');
+    assert.equal(model.notice, PENDING_NOTICE.save);
+    assert.equal(model.saving, 'save');
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
+    await settle();
+    assert.equal(model.saving, null);
+    assert.equal(model.draft, '500000', 'kept for another try');
+    assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
+  });
+
+  it('a reload asked for before a save answered is covered by the read after it', async () => {
+    const { named, handlers, tree } = harness(DASHBOARD);
+    handlers.loadLimitSettings();
+    handlers.loadLimitSettings(); // queued behind the first
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(named('reviewLimits').length, 2);
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(named('reviewLimits').length, 2, 'no third read: the read after the save covered the queued one');
+  });
+
+  it('through the real ApiClient, a config-down 503 offers the blank form and an override can be saved', async () => {
+    // The server's own answers, through fetch: the 503 body must keep its source and range.
+    const sent = [];
+    const fetchImpl = async (url, options) => {
+      sent.push({ url, options });
+      if (options.method === 'GET') {
+        return { status: 503, ok: false, text: async () => JSON.stringify(
+          { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 }) };
+      }
+      return { status: 200, ok: true, text: async () => JSON.stringify(
+        { max_diff_chars: 400000, max_diff_chars_text: '400000', source: 'dashboard', updated_at: null, updated_by: null }) };
+    };
+    const api = new ApiClient({ fetchImpl });
+    api.csrfToken = 'token';
+    const model = emptyLimitsModel();
+    let tree = null;
+    const handlers = createLimitHandlers({
+      getModel: () => model, api, render: () => {
+        tree = renderLimitSettings({ model, now: NOW, onDraft: handlers.editLimitDraft, onSave: handlers.saveLimits,
+          onReset: handlers.resetLimits, onReload: handlers.loadLimitSettings });
+      },
+      handleError: (error, assign) => assign(describeApiError(error)),
+      timers: { setTimeout: () => 0, clearTimeout: () => {} },
+    });
+    await handlers.loadLimitSettings();
+    assert.match(tree.textContent, /at most\s*not known/);
+    assert.equal(findById(tree, 'limits-input').value, '');
+    typeAndSubmit(tree, '400000');
+    await settle();
+    const put = sent.find((request) => request.options.method === 'PUT');
+    assert.equal(put.options.body, JSON.stringify({ max_diff_chars: 400000 }));
+    assert.equal(put.options.headers['X-Limits-Answer'], 'write');
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {
@@ -993,12 +1061,13 @@ describe('review limits handlers', () => {
   });
 
   it('a stale read that fails after a save answered is ignored; the fresh read settles the save', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
+    const { named, model, handlers, tree } = harness(DASHBOARD, { abortRejects: false });
     handlers.loadLimitSettings(); // in flight when the save answers
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    named('reviewLimits')[0].reject(STORE_DOWN()); // the older read fails
+    assert.equal(named('reviewLimits')[0].args[0].signal.aborted, true, 'the answer aborts the older read');
+    named('reviewLimits')[0].reject(STORE_DOWN()); // its late failure arrives all the same
     await settle();
     assert.equal(model.error, null);
     assert.equal(model.notice, PENDING_NOTICE.save);

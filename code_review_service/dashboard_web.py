@@ -1996,15 +1996,6 @@ def create_app(
     # the start of every review attempt. A store that cannot be read fails the GET
     # (503): it cannot tell whether an override is in effect. The ``*_text`` fields
     # keep the digits of a value JavaScript numbers cannot hold.
-    def _limits_base() -> Dict[str, Any]:
-        return {
-            "min": review_limits.MIN_MAX_DIFF_CHARS,
-            "max": review_limits.MAX_MAX_DIFF_CHARS,
-            "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
-            "updated_at": None,
-            "updated_by": None,
-        }
-
     def _attribution(payload: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> None:
         if payload["source"] == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
             payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
@@ -2034,7 +2025,13 @@ def create_app(
             # offer a blank form: a dashboard value decides without the config.
             return _json({"error": config_error, "source": SOURCE_UNKNOWN, "min": review_limits.MIN_MAX_DIFF_CHARS,
                           "max": review_limits.MAX_MAX_DIFF_CHARS}, status_code=503)
-        payload = _limits_base()
+        payload: Dict[str, Any] = {
+            "min": review_limits.MIN_MAX_DIFF_CHARS,
+            "max": review_limits.MAX_MAX_DIFF_CHARS,
+            "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
+            "updated_at": None,
+            "updated_by": None,
+        }
         if config_error:
             payload["error"] = config_error
         config_chars = None if config is None else review_limits.config_max_diff_chars(config)
@@ -2068,9 +2065,9 @@ def create_app(
         except ValueError:
             raise _bad_request("the review limits were rejected by the store") from None
         # What this write did, and nothing read after it (not even the config).
-        payload = _limits_base()
         chars = value["max_diff_chars"]
-        payload.update(max_diff_chars=chars, max_diff_chars_text=str(chars), source=review_limits.SOURCE_DASHBOARD)
+        payload: Dict[str, Any] = {"max_diff_chars": chars, "max_diff_chars_text": str(chars),
+                                   "source": review_limits.SOURCE_DASHBOARD, "updated_at": None, "updated_by": None}
         _attribution(payload, row)
         return _json(payload)
 
