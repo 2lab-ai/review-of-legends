@@ -374,8 +374,9 @@ a JSON object at `.github/rol.config`:
     of the pull request, so every check runs on what GitHub says then, and a scope found the same
     approves again. A review it dismissed does not count as standing, should GitHub still list it
     as approved, nor as proof that a new approval with an unknown outcome landed.
-  - A retry does not take an unknown scope back again, but a mismatch it finds (scope, diff, base)
-    takes back any approval of the head that still stands, one GitHub listed late included. The
+  - Every try lists the reviews again: whatever it finds (a scope still unknown, or a mismatch in
+    scope, diff or base) takes back any approval of the head that still stands, one GitHub listed
+    late included, and skips the ones already taken back. The
     auto-approve switch is read again before each retry; a try that fails after sending an approval
     is not repeated; a rate limit (429, or a 403 naming a rate limit or abuse detection) ends the
     retries. A scope still unknown after the last try leaves the head unapproved (retrigger the

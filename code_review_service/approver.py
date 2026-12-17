@@ -703,19 +703,22 @@ def settle(
             runner, prefix, reviewed_base, scope_base, scope_holds, wrote=wrote, dismissed=dismissed,
         )
 
+    def suffix() -> str:
+        return (f" Dismissed {len(dismissed)} earlier approval(s) of this head while its review scope could not "
+                "be checked.") if dismissed else ""
+
     try:
         try:
             return attempt()
         except _ScopeUnknown as unknown:
-            note, dismissed = str(unknown), unknown.dismissed
-        suffix = (f" Dismissed {len(dismissed)} earlier approval(s) of this head while its review scope could not "
-                  "be checked.") if dismissed else ""
+            note, dismissed = str(unknown), list(unknown.dismissed)
         for delay in SCOPE_RETRY_DELAYS:
             time.sleep(delay)
             try:
-                return attempt(dismissed) + suffix
+                return attempt(dismissed) + suffix()
             except _ScopeUnknown as unknown:
                 note = str(unknown)
+                dismissed.extend(unknown.dismissed)
             except Exception as exc:  # noqa: BLE001 - nothing stands: try again, unless a write may have landed
                 log(f"{prefix}: WARNING settling the approval again failed ({_failure(exc)})")
                 if wrote["approval"]:
@@ -724,14 +727,14 @@ def settle(
                     status = _status(exc)
                     if isinstance(exc, ApproverError) and status is not None and status < 500 and status not in (408, 429):
                         return (f"The review scope was confirmed on a retry, but GitHub refused the approval of "
-                                f"{head_sha[:12]} (HTTP {status}): no approval was posted." + suffix)
+                                f"{head_sha[:12]} (HTTP {status}): no approval was posted." + suffix())
                     return (f"The review scope was confirmed on a retry, but the approval of {head_sha[:12]} could "
                             f"not be confirmed ({_failure(exc)}): check the pull request's reviews before "
-                            "retriggering." + suffix)
+                            "retriggering." + suffix())
                 if is_rate_limited(exc):
-                    return f"{note} Trying again failed ({_failure(exc)})." + suffix
+                    return f"{note} Trying again failed ({_failure(exc)})." + suffix()
                 note = f"{note} Trying again failed ({_failure(exc)})."
-        return note + suffix
+        return note + suffix()
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
@@ -769,12 +772,11 @@ def _settle(
     dismissed: Optional[List[int]] = None,
 ) -> str:
     """settle, one try. A scope that cannot be checked takes the head's approval back, then raises
-    _ScopeUnknown to try again, unless the dismissal failed or GitHub rate-limits. A retry
-    (``dismissed``: the review ids the first try dismissed) does not take an unknown scope back
-    again, and does not count those reviews as approvals, should GitHub still list them so; a
-    mismatch it finds (scope, diff, base) still takes back what stands. ``wrote["approval"]`` is
-    set before an approval POST, so a try that fails after it is not repeated."""
-    retry = dismissed is not None
+    _ScopeUnknown to try again, unless the dismissal failed or GitHub rate-limits. On a retry
+    (``dismissed``: the review ids taken back so far) every take-back skips those reviews, and they
+    do not count as approvals should GitHub still list them so, while an approval GitHub lists only
+    now is taken back like any other. ``wrote["approval"]`` is set before an approval POST, so a try
+    that fails after it is not repeated."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
         return ""
@@ -802,8 +804,9 @@ def _settle(
         """Unknown is not the same scope: take this head's approval back now (nothing would
         check it again), then try again unless the dismissal failed or GitHub rate-limits."""
         note = f"Not approved: {why}; retrigger the review to approve it."
-        ids, failure = ([], "") if retry else _dismiss_head(
-            gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
+        # Skips what earlier tries took back; an approval GitHub lists only now is taken back too.
+        ids, failure = _dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note,
+                                     skip=dismissed or [])
         if failure or rate_limited:
             return _dismissal_note(note, login, ids, failure)
         raise _ScopeUnknown(note, ids)
