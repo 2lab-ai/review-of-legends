@@ -3593,7 +3593,7 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         text = client.repository_file(path, base_sha)
     except Exception as exc:  # noqa: BLE001 - the file is optional; the review goes on without it
         status = getattr(exc, "status_code", None)
-        throttled = status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+        throttled = approver.is_rate_limited(exc)
         cut = isinstance(exc, (OSError, http.client.HTTPException))  # a body cut short, a socket error
         # The base commit itself is missing (a force-push GitHub has not caught up with):
         # the next watch lists the pull request again with its current base.
@@ -3795,7 +3795,8 @@ def render_prompt(
             "\n\nThis repository's reviews leave comments out: do not report on comment text, its wording or "
             "typos, or on comments that are missing or out of date. What a compiler, linter or build tool acts "
             "on in a comment is code, and you review it as code: directives (eslint-disable, @ts-ignore, NOLINT, "
-            "//go:build, pragmas), doctests, magic comments, and a comment that changes what the code around it "
+            "//go:build, pragmas), security-scanner suppressions (nosec, trivy:ignore, NOSONAR, gitleaks:allow, "
+            "checkov:skip), doctests, magic comments, and a comment that changes what the code around it "
             "is (a line splice, a Unicode escape, a commented-out or uncommented block). So is comment or "
             "docstring text the program reads at run time: a usage string a CLI parser reads (docopt), a "
             "docstring used as an LLM tool description or prompt, text a framework parses into routes, schemas or "
