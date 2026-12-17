@@ -388,8 +388,9 @@ export function renderLimitSettings({
     el('p', { class: 'prose prose--quiet', text: LIMITS_NOTE }),
   ];
   if (model.error) body.push(errorNotice(model.error, onReload));
-  // A failed save or reset: its own notice, which a read neither clears nor replaces.
-  if (model.actionError) body.push(errorNotice(model.actionError, null));
+  // A failed save or reset: its own notice, which a read neither clears nor replaces. Its
+  // Reload only reads (the write may have landed with its answer lost); it sends nothing.
+  if (model.actionError) body.push(errorNotice(model.actionError, onReload));
   if (model.notice) body.push(el('div', { class: 'notice', role: 'status', id: 'limits-notice' }, [el('span', { text: model.notice })]));
   if (limits) {
     if (limits.error) body.push(el('p', { class: 'notice', role: 'status', text: limits.error }));

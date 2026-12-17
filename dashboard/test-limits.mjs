@@ -39,7 +39,7 @@ beforeEach(() => {
 afterEach(() => { globalThis.document = previousDocument; });
 
 function render(payload, { readOnly = false, draft = null, saving = null, onSave = () => {}, onReset = () => {} } = {}) {
-  const model = { ...emptyLimitsModel(), limits: projectLimits(payload), draft, saving, loaded: true };
+  const model = { ...emptyLimitsModel(), limits: projectLimits(payload), draft, saving };
   return renderLimitSettings({ model, readOnly, now: NOW, onDraft: () => {}, onSave, onReset, onReload: () => {} });
 }
 
@@ -210,17 +210,14 @@ describe('review limits section', () => {
 /** The real handlers on a model, an api whose every call waits for the test to answer it,
  *  the session error handling of app.js (errors.js), and a render that rebuilds the
  *  section as app.js does. */
-function harness(initial = null) {
+function harness(initial = null, { clockCoalescer = false } = {}) {
   const calls = [];
   const api = {};
   for (const method of ['reviewLimits', 'putReviewLimits', 'deleteReviewLimits']) {
     api[method] = (...args) => new Promise((resolve, reject) => { calls.push({ method, args, resolve, reject }); });
   }
   const model = emptyLimitsModel();
-  if (initial) {
-    model.limits = projectLimits(initial);
-    model.loaded = true;
-  }
+  if (initial) model.limits = projectLimits(initial);
   let tree = null;
   // As app.js: every error reaches session handling; a signed-out one assigns nothing.
   const sessionErrors = [];
@@ -230,8 +227,13 @@ function harness(initial = null) {
   let now = 0;
   const handlers = createLimitHandlers({
     getModel: () => model, api, render,
-    // The refresher's timer runs at once.
-    coalescer: { setTimeoutImpl: (fn) => { fn(); return 1; }, clearTimeoutImpl: () => {} },
+    // The refresher's timer runs at once, or (clockCoalescer) on the test's clock.
+    coalescer: clockCoalescer
+      ? {
+        setTimeoutImpl: (fn, ms) => { nextTimer += 1; pending.set(nextTimer, { fn, at: now + ms }); return nextTimer; },
+        clearTimeoutImpl: (handle) => { pending.delete(handle); },
+      }
+      : { setTimeoutImpl: (fn) => { fn(); return 1; }, clearTimeoutImpl: () => {} },
     timers: {
       setTimeout: (fn, ms) => { nextTimer += 1; pending.set(nextTimer, { fn, at: now + ms }); return nextTimer; },
       clearTimeout: (handle) => { pending.delete(handle); },
@@ -333,6 +335,10 @@ describe('review limits handlers', () => {
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
     assert.equal(model.notice, PENDING_NOTICE.save, 'acknowledged, not yet "in effect"');
+    // On screen: still reading which limit applies, the earlier count marked last known.
+    assert.match(tree().textContent, /Reading which limit the next review uses/);
+    assert.doesNotMatch(tree().textContent, /The next review attempt reads up to/);
+    assert.match(tree().textContent, /at most\s*400,000 characters \(last known\)/);
     assert.equal(timersPending(), 1, 'the verification deadline runs');
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 450000 }); // started before the save: older
     await settle();
@@ -405,7 +411,7 @@ describe('review limits handlers', () => {
     assert.equal(button.textContent, 'Save limit');
     submit(tree());
     assert.equal(named('putReviewLimits').length, 1);
-    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 500000 }]);
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 500000 }, { acknowledgement: true }]);
     // A second submit while the save is in flight sends nothing.
     handlers.saveLimits();
     assert.equal(named('putReviewLimits').length, 1);
@@ -510,7 +516,7 @@ describe('review limits handlers', () => {
     assert.equal(save.textContent, 'Save limit');
     assert.equal(save.disabled, false);
     submit(section);
-    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }, { acknowledgement: true }]);
     named('putReviewLimits')[0].reject(STORE_DOWN());
     await settle();
     handlers.loadLimitSettings(); // Reload
@@ -577,7 +583,7 @@ describe('review limits handlers', () => {
     typeInto(section, '500000');
     assert.equal(findById(section, 'limits-save').disabled, false);
     submit(section);
-    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 500000 }]);
+    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 500000 }, { acknowledgement: true }]);
   });
 
   it('a settled notice goes when another admin writes, even the same value', async () => {
@@ -624,7 +630,7 @@ describe('review limits handlers', () => {
     assert.equal(findById(section, 'limits-notice').hidden, true, 'the reload warning goes with the edit, in place');
     assert.equal(findById(section, 'limits-save').disabled, false);
     submit(section);
-    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 450000 }]);
+    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 450000 }, { acknowledgement: true }]);
   });
 
   it('a landed save whose outcome a read showed can be sent again after a later failed read', async () => {
@@ -639,7 +645,7 @@ describe('review limits handlers', () => {
     await settle();
     // The admin saw what became of it: sending the kept draft again is a decision, not a replay.
     submit(tree());
-    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 500000 }]);
+    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 500000 }, { acknowledgement: true }]);
   });
 
   it('a refresh that shows the same write keeps the settled notice', async () => {
@@ -688,7 +694,7 @@ describe('review limits handlers', () => {
     assert.equal(findById(section, 'limits-input').value, '');
     assert.equal(findById(section, 'limits-reset'), null, 'nothing to hand back');
     typeAndSubmit(section, '400000');
-    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }]);
+    assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 400000 }, { acknowledgement: true }]);
     // Saved: from the answer on, the page no longer says no dashboard value is set.
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, config_max_diff_chars: null });
     await settle();
@@ -762,7 +768,7 @@ describe('review limits handlers', () => {
     named('reviewLimits')[0].reject(CONFIG_DOWN());
     await settle();
     assert.equal(model.change, null, 'settled');
-    assert.match(model.notice, /^Your limit was saved, but it is no longer set: no dashboard value is set, and the config could not be read/);
+    assert.match(model.notice, /^Your limit was saved, but it is no longer set; in effect: no dashboard value is set, and the config could not be read/);
     assert.match(tree().textContent, /at most\s*not known/);
     assert.equal(model.draft, '500000');
     assert.equal(findById(tree(), 'limits-save').disabled, false, 'the kept draft can be sent again');
@@ -797,19 +803,6 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.saving, null);
     assert.match(model.notice, /^Limit saved. The next review attempt/);
-  });
-
-  it('a failed save keeps its error when a background read succeeds afterwards', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
-    handlers.loadLimitSettings(); // a background refresh
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
-    await settle();
-    assert.match(model.actionError.title, /Cannot reach/);
-    named('reviewLimits')[0].resolve(DASHBOARD);
-    await settle();
-    assert.match(model.actionError.title, /Cannot reach/, 'the read does not clear the write\'s error');
-    assert.equal(model.draft, '500000');
   });
 
   it('a reset confirmed by a read that cannot name the config value keeps the typed draft', async () => {
@@ -848,6 +841,7 @@ describe('review limits handlers', () => {
     assert.equal(model.error, null);
     assert.match(model.actionError.detail, /invalid CSRF token/, 'still says why the draft was not saved');
     assert.match(tree().textContent, /invalid CSRF token/);
+    assert.equal(model.draft, '500000', 'and keeps the draft');
   });
 
   it('Reload stays on screen while a retry after a stalled verification is pending', async () => {
@@ -904,6 +898,47 @@ describe('review limits handlers', () => {
     assert.equal(findById(tree(), 'limits-reset').disabled, false, 'Use config is back once a read confirms');
     handlers.enterLimitSettings(); // nothing to confirm now
     assert.equal(named('reviewLimits').length, 2);
+  });
+
+  it('a second setting event while the first one\'s read stalls reads at once, and the newer value stays', async () => {
+    const { named, model, handlers, advance } = harness(DASHBOARD, { clockCoalescer: true });
+    handlers.loadLimitSettings();
+    named('reviewLimits')[0].resolve(DASHBOARD);
+    await settle();
+    handlers.refresher.schedule(); // event 1
+    advance(350);
+    await settle();
+    assert.equal(named('reviewLimits').length, 2);
+    handlers.refresher.schedule(); // event 2, in its own window, while event 1's read stalls
+    advance(350);
+    await settle();
+    assert.equal(named('reviewLimits').length, 3, 'not queued behind the stalled read');
+    named('reviewLimits')[2].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
+    await settle();
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // event 1's read answers last
+    await settle();
+    assert.equal(model.limits.maxDiffCharsText, '600000');
+  });
+
+  it('a failed save offers a Reload that only reads', async () => {
+    const { named, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    clickReload(tree()); // the save may have landed with its answer lost
+    assert.equal(named('reviewLimits').length, 1);
+    assert.equal(named('putReviewLimits').length, 1, 'nothing written again');
+  });
+
+  it('a save the override for which was removed since says so, even when the number is the same', async () => {
+    const { named, model, tree } = harness({ ...CONFIG, max_diff_chars: 400000, config_max_diff_chars: 400000 });
+    typeAndSubmit(tree(), '400000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 400000 });
+    await settle();
+    named('reviewLimits')[0].resolve({ ...CONFIG, max_diff_chars: 400000, config_max_diff_chars: 400000 });
+    await settle();
+    assert.match(model.notice, /^Your limit was saved, but it is no longer set; in effect: 400,000 characters, from config\/reviewer\.json/);
+    assert.doesNotMatch(model.notice, /another value/);
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {

@@ -132,10 +132,10 @@ def stacked_pr_advice(
     # and a plain rebase replays the merged part's own commits. What has to happen is said in words,
     # not as git commands: the safe form of each command depends on the author's own git setup
     # (push mappings, leases, submodules, updateRefs), which a review comment cannot see.
-    split.append("If a part is squash-merged, move only the next part's own commits (those after the commit "
-                 "it was built on) onto the updated base; a rebase drops merge commits, so check that changes "
-                 "made in a merge survive. Then update that pull request's branch, retarget the pull request "
-                 "to that base, and restack the parts after it the same way, so each diff holds only its own "
-                 "change.")
+    split.append("If a part is squash-merged, move only the next part's own commits onto the updated base, "
+                 "leaving out every commit the squash already includes (also ones merged in from the earlier "
+                 "part); a rebase drops merge commits, so check that changes made in a merge survive. Then "
+                 "update that pull request's branch, retarget the pull request to that base, and restack the "
+                 "parts after it the same way, so each diff holds only its own change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

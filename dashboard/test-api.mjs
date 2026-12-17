@@ -27,14 +27,19 @@ describe('request construction', () => {
     const { calls, fetchImpl } = recorder(() => jsonResponse(200, {}));
     const api = new ApiClient({ fetchImpl });
     api.csrfToken = 'token';
-    await api.putReviewLimits({ max_diff_chars: 400000 });
-    await api.deleteReviewLimits();
+    await api.putReviewLimits({ max_diff_chars: 400000 }, { acknowledgement: true });
+    await api.deleteReviewLimits({ acknowledgement: true });
     for (const call of calls) {
       assert.equal(call.options.headers['X-Limits-Answer'], 'write');
       assert.equal(call.options.headers['X-CSRF-Token'], 'token');
     }
+    // Only a caller that opts in: an older one, unaware, gets the server's 409.
+    await api.putReviewLimits({ max_diff_chars: 400000 });
+    await api.deleteReviewLimits();
+    assert.equal(calls[2].options.headers['X-Limits-Answer'], undefined);
+    assert.equal(calls[3].options.headers['X-Limits-Answer'], undefined);
     await api.reviewLimits();
-    assert.equal(calls[2].options.headers['X-Limits-Answer'], undefined, 'reads do not need it');
+    assert.equal(calls[4].options.headers['X-Limits-Answer'], undefined, 'reads do not need it');
   });
 
   it('never shares a review-limits read between callers, and passes its abort signal', async () => {
@@ -44,7 +49,6 @@ describe('request construction', () => {
     await Promise.all([api.reviewLimits({ signal: controller.signal }), api.reviewLimits()]);
     assert.equal(calls.length, 2, 'the read after a write is its own request');
     assert.equal(calls[0].options.signal, controller.signal);
-    assert.equal('signal' in calls[1].options, false);
   });
 
   it('bounds limit and offset on the runs query', async () => {

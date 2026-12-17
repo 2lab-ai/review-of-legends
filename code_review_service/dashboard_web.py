@@ -197,6 +197,11 @@ SOURCE_UNKNOWN = "unknown"
 #: The current page sends this header (value "write"); a write without it asks for a reload.
 LIMITS_ANSWER_HEADER = "x-limits-answer"
 LIMITS_PAGE_OUTDATED = "This page is out of date: reload it before changing the review limits."
+#: How many review-limits store reads may run at once. A page aborts a read it replaced,
+#: but the store call already running in the thread pool goes on; past this bound a GET
+#: answers 503 at once instead of piling more onto a slow store and the shared pool.
+LIMITS_READ_CONCURRENCY = 2
+LIMITS_READ_BUSY = "The dashboard store is slow to answer; try again in a moment."
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
     "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
     "(a failing review still dismisses earlier approvals)."
@@ -1996,6 +2001,32 @@ def create_app(
     # the start of every review attempt. A store that cannot be read fails the GET
     # (503): it cannot tell whether an override is in effect. The ``*_text`` fields
     # keep the digits of a value JavaScript numbers cannot hold.
+    limits_reads = threading.BoundedSemaphore(LIMITS_READ_CONCURRENCY) if LIMITS_READ_CONCURRENCY > 0 else None
+
+    async def _read_limits_row(active_store: Any) -> Optional[Dict[str, Any]]:
+        """The stored review-limits row, read within LIMITS_READ_CONCURRENCY. The permit is
+        released once: by the store call when it ends (a request cancelled meanwhile does
+        not stop the thread), or here when that call never ran."""
+        if limits_reads is None or not limits_reads.acquire(blocking=False):
+            raise HTTPException(status_code=503, detail=LIMITS_READ_BUSY)
+        once = threading.Lock()
+
+        def release() -> None:
+            if once.acquire(blocking=False):
+                limits_reads.release()
+
+        def read() -> Optional[Dict[str, Any]]:
+            try:
+                return active_store.get_setting(review_limits.SETTING)
+            finally:
+                release()
+
+        try:
+            return await run_in_threadpool(read)
+        except BaseException:
+            release()  # a no-op once the store call has released it
+            raise
+
     def _limits_base() -> Dict[str, Any]:
         return {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
@@ -2022,7 +2053,9 @@ def create_app(
         stored = None
         if store is not None:
             try:
-                stored = await run_in_threadpool(store.get_setting, review_limits.SETTING)
+                stored = await _read_limits_row(store)
+            except HTTPException:
+                raise
             except Exception:  # noqa: BLE001 - any store failure means the same here
                 raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None

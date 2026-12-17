@@ -85,12 +85,13 @@ class AdviceTest(unittest.TestCase):
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
         # The restack, in words: only the next part's own commits, the merge caveat, then update the
         # branch, retarget and restack; no git command whose safe form depends on the author's setup.
-        self.assertIn("If a part is squash-merged, move only the next part's own commits (those after the commit "
-                      "it was built on) onto the updated base", text)
+        self.assertIn("If a part is squash-merged, move only the next part's own commits onto the updated base, "
+                      "leaving out every commit the squash already includes", text)
         self.assertIn("a rebase drops merge commits, so check that changes made in a merge survive", text)
         self.assertRegex(text, r"update that pull request's branch, retarget the pull request to that base, "
                                r"and restack the parts after it")
-        self.assertNotIn("git push", text)
+        for command in ("git push", "git rebase"):
+            self.assertNotIn(command, text)
 
     def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
         text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))

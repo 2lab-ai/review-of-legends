@@ -31,9 +31,10 @@ function shaQuery(name, sha) {
   return typeof sha === 'string' && sha !== '' ? `?${name}=${encodeURIComponent(sha)}` : '';
 }
 
-/** Sent with a review-limits PUT/DELETE: this page takes the answer as an acknowledgement
- *  and reads the limits in effect after it (limits-handlers.js). The server refuses a
- *  write without it, from a page that predates that (dashboard_web.py). */
+/** Sent with a review-limits PUT/DELETE whose caller takes the answer as an
+ *  acknowledgement and reads the limits in effect after it (limits-handlers.js asks
+ *  for it). The server refuses a write without it: a caller that predates that would
+ *  take the answer as the value in effect (dashboard_web.py). */
 const LIMITS_ANSWER = { 'X-Limits-Answer': 'write' };
 
 export class ApiClient {
@@ -78,7 +79,7 @@ export class ApiClient {
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
-        ...(signal ? { signal } : {}),
+        signal,
       });
     } catch (cause) {
       throw new ApiError(0, { message: 'network request failed', body: null, code: 'network' });
@@ -161,14 +162,17 @@ export class ApiClient {
     return this.request('/api/settings/review-limits', { method: 'GET', signal });
   }
 
-  /** Admin: `{ max_diff_chars }`, a whole number in the server's range. */
-  putReviewLimits(limits) {
-    return this.request('/api/settings/review-limits', { method: 'PUT', body: limits, csrf: true, headers: LIMITS_ANSWER });
+  /** Admin: `{ max_diff_chars }`, a whole number in the server's range. `acknowledgement`:
+   *  the caller takes the answer as an acknowledgement (LIMITS_ANSWER); it must opt in. */
+  putReviewLimits(limits, { acknowledgement = false } = {}) {
+    return this.request('/api/settings/review-limits',
+      { method: 'PUT', body: limits, csrf: true, headers: acknowledgement ? LIMITS_ANSWER : {} });
   }
 
-  /** Admin: hand the value back to config/reviewer.json. */
-  deleteReviewLimits() {
-    return this.request('/api/settings/review-limits', { method: 'DELETE', csrf: true, headers: LIMITS_ANSWER });
+  /** Admin: hand the value back to config/reviewer.json (`acknowledgement` as for a PUT). */
+  deleteReviewLimits({ acknowledgement = false } = {}) {
+    return this.request('/api/settings/review-limits',
+      { method: 'DELETE', csrf: true, headers: acknowledgement ? LIMITS_ANSWER : {} });
   }
 
   agentSettings() {

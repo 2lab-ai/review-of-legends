@@ -418,8 +418,9 @@ file's patch short or not at all, since only what GitHub sent is counted. It alw
 under that limit. For a file GitHub sends no whole patch for, it also asks to spread that file's
 change over several parts, so GitHub sends the file's whole diff in each. A part that is
 squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
-next part's own commits (those after the commit it was built on) onto the updated base, check that
-changes made in a merge survive (a rebase drops merge commits), update that pull request's branch,
+next part's own commits onto the updated base, leaving out every commit the squash already includes
+(also ones merged in from the earlier part), check that changes made in a merge survive (a rebase
+drops merge commits), update that pull request's branch,
 retarget it to that base, and restack the parts after it: otherwise its diff holds both parts again.
 It says this in words, not as git commands: the safe form of each command depends on the author's
 own git setup, which a review comment cannot see.
@@ -1624,7 +1625,8 @@ last-known override may have been replaced already. A `PUT` or `DELETE` answers 
 did (a `DELETE` with `source` `unknown`), reading neither the store nor the config after it; the
 page takes that answer as an acknowledgement, starts a read at once, and keeps the form busy until
 that read says which limit is in effect (at most 20 seconds; then it asks for a reload and does not
-send the write again). A `GET` reads the config before the store. It sends `X-Limits-Answer: write`
+send the write again). A `GET` reads the config before the store; at most two of its store reads run
+at once, and past that it answers 503 at once. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as
 the value in effect) gets 409 and a request to reload. When the config cannot be read and no
 dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page

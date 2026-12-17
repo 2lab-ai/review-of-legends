@@ -133,9 +133,10 @@ function inEffect(limits) {
 }
 
 function replacedSince(limits) {
-  return limits.source === 'unknown'
-    ? `it is no longer set: ${inEffect(limits)}.`
-    : `another value is in effect now: ${inEffect(limits)}.`;
+  // Not on the dashboard any more (removed since): the number may even be the same.
+  return limits.source === 'dashboard'
+    ? `another value is in effect now: ${inEffect(limits)}.`
+    : `it is no longer set; in effect: ${inEffect(limits)}.`;
 }
 
 /** What a save did, judged against `limits` (a known answer or read; limits-handlers.js

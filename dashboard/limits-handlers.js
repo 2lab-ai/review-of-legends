@@ -22,7 +22,7 @@ export const VERIFY_SECONDS = 20;
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    loaded: false, change: null, verifying: null, readGeneration: 0, readAbort: null,
+    change: null, verifying: null, readGeneration: 0, readAbort: null,
   };
 }
 
@@ -45,7 +45,6 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
-    model.loaded = true;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -71,7 +70,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
 
   /** The wait after a write's answer is over (its read ended, or took too long). */
   function release(model) {
-    if (model.verifying && model.verifying.timer !== null) timers.clearTimeout(model.verifying.timer);
+    if (model.verifying) timers.clearTimeout(model.verifying.timer); // a no-op once it fired
     model.verifying = null;
     model.saving = null;
   }
@@ -158,51 +157,49 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.notice = null;
     model.change = null;
     render();
-    let answered = false;
+    let answer;
     try {
-      // The answer acknowledges this write, and only that: another admin may have
-      // written since (and this tab may already have read it), so which value is in
-      // effect comes from the read that follows, which settles the change. Until it
-      // does, the form stays busy, the value on screen (from before this write) is
-      // last known, and the notice names no value.
-      const answer = projectLimits(await request());
-      // Landed: the answer shows this write, or, for a reset, says "unknown" (a DELETE
-      // leaves the value in effect to the read after it; a PUT always names its own value,
-      // so "unknown" there proves nothing).
-      const landed = (saving === 'reset' && answer.source === 'unknown')
-        || (answer.known && outcome(answer, false).confirmed);
-      const change = {
-        timer: null,
-        judge: (limits) => outcome(limits, landed),
-        unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
-        // Any answered save may have been written: until a read shows what is in effect
-        // (or the admin edits), its draft is not sent again.
-        blocksResend: saving === 'save',
-      };
-      model.change = change;
-      model.verifying = change;
-      model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
-      if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
-      answered = true;
-      change.timer = timers.setTimeout(() => {
-        change.timer = null;
-        if (getModel() !== model || model.verifying !== change) return;
-        release(model);
-        unconfirmed(model, STALLED_READ);
-        render();
-      }, VERIFY_SECONDS * 1000);
+      answer = projectLimits(await request());
     } catch (error) {
       // The draft stays for another try; reads (failing or not) leave this error alone.
       handleError(error, (described) => {
         model.actionError = described;
       });
-    } finally {
-      // Answered: the read that follows frees the form. Failed: nothing changed.
-      if (!answered) model.saving = null;
+      model.saving = null;
       render();
+      return;
     }
-    // At once: reads in flight are older than this answer, and this newer read retires them.
-    if (answered && getModel() === model) loadLimitSettings();
+    // The answer acknowledges this write, and only that: another admin may have written
+    // since (and this tab may already have read it), so which value is in effect comes
+    // from the read that follows, which settles the change. Until it does, the form stays
+    // busy, the value on screen (from before this write) is last known, and the notice
+    // names no value.
+    // Landed: the answer shows this write, or, for a reset, says "unknown" (a DELETE
+    // leaves the value in effect to the read after it; a PUT always names its own value,
+    // so "unknown" there proves nothing).
+    const landed = (saving === 'reset' && answer.source === 'unknown')
+      || (answer.known && outcome(answer, false).confirmed);
+    const change = {
+      judge: (limits) => outcome(limits, landed),
+      unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
+      // Any answered save may have been written: until a read shows what is in effect
+      // (or the admin edits), its draft is not sent again.
+      blocksResend: saving === 'save',
+    };
+    model.change = change;
+    model.verifying = change;
+    model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
+    if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
+    change.timer = timers.setTimeout(() => {
+      if (getModel() !== model || model.verifying !== change) return;
+      release(model);
+      unconfirmed(model, STALLED_READ);
+      render();
+    }, VERIFY_SECONDS * 1000);
+    // At once: reads in flight are older than this answer, and this newer read (which
+    // renders) retires them.
+    if (getModel() === model) loadLimitSettings();
+    else render();
   }
 
   function saveLimits() {
@@ -214,7 +211,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     // syncLimitForm already shows a bad draft's error and disables Save.
     const parsed = parseLimitDraft(limitDraft(model), model.limits);
     if (!parsed.ok || parsed.unchanged) return;
-    changeLimits('save', () => api.putReviewLimits({ max_diff_chars: parsed.value }),
+    changeLimits('save', () => api.putReviewLimits({ max_diff_chars: parsed.value }, { acknowledgement: true }),
       (limits, landed) => saveOutcome(limits, parsed.value, landed));
   }
 
@@ -223,7 +220,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     // A last-known override may be gone already, replaced by one this tab never saw:
     // only a fresh read says what a reset would remove (Save stays available).
     if (!model.limits || model.limits.lastKnown) return;
-    changeLimits('reset', () => api.deleteReviewLimits(), resetOutcome);
+    changeLimits('reset', () => api.deleteReviewLimits({ acknowledgement: true }), resetOutcome);
   }
 
   /** Opening the Settings page: a past change's notice and error are not announced
@@ -233,13 +230,17 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     const model = getModel();
     model.notice = null;
     model.actionError = null;
-    if (!model.loaded || model.error || (model.limits && model.limits.lastKnown)) loadLimitSettings();
+    if (!model.limits || model.error || model.limits.lastKnown) loadLimitSettings();
   }
 
   // The coalesced refresh a setting event or a stream resync asks for: once the section
   // was opened, also while its first read runs (the change the event announces may
   // postdate that read) or after it failed (the store may be back).
-  const refresher = createCoalescer(() => (getModel().readGeneration > 0 ? loadLimitSettings() : null), coalescer);
+  // The task does not wait for its read: a second event while that read stalls starts a
+  // newer read at once (which aborts it) instead of queueing behind it.
+  const refresher = createCoalescer(() => {
+    if (getModel().readGeneration > 0) loadLimitSettings();
+  }, coalescer);
 
   return { loadLimitSettings, enterLimitSettings, refresher, editLimitDraft, saveLimits, resetLimits };
 }
