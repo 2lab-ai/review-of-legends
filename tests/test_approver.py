@@ -283,10 +283,7 @@ class SettleTest(unittest.TestCase):
             current_pr = mock.Mock(side_effect=itertools.chain(current, itertools.repeat(current[-1])))
         else:
             current_pr = mock.Mock(return_value=current)
-        if listings:
-            current_files = mock.Mock(side_effect=itertools.chain(listings, itertools.repeat(listings[-1])))
-        else:
-            current_files = mock.Mock(return_value=self.listed)
+        current_files = mock.Mock(return_value=self.listed, side_effect=listings)
         return approver.settle(
             config=self.config, config_dir=self.dir, repo="o/r", number=7, head_sha=HEAD, base_ref="main",
             pr_author="dev", reasons=[], files_total=3, reviewed_diff=approver.diff_identity(self.files),
@@ -339,7 +336,13 @@ class SettleTest(unittest.TestCase):
         fake = self.approved_at_head()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
         flaky = mock.Mock(side_effect=[self.unavailable(), True])
-        with mock.patch.object(approver.time, "sleep") as sleep:
+
+        def on_wait(seconds):
+            # Taken back before the wait, and nothing approved yet.
+            self.assertEqual([review["state"] for review in fake.reviews], ["DISMISSED"])
+            self.assertEqual(self.approvals(fake), [])
+
+        with mock.patch.object(approver.time, "sleep", side_effect=on_wait) as sleep:
             note = self.settle_scope(fake, moved, flaky)
         self.assertEqual(flaky.call_count, 2)
         sleep.assert_called_once_with(approver.SCOPE_RETRY_DELAYS[0])
@@ -353,20 +356,6 @@ class SettleTest(unittest.TestCase):
             self.assertIn("Approved by approver-bot", self.settle_scope(fake, moved, flaky))
         self.assertEqual(fake.dismissed(), [])
         self.assertEqual([post["commit_id"] for post in self.approvals(fake)], [HEAD], "a first approval is posted")
-
-    def test_the_approval_is_taken_back_before_the_first_wait(self) -> None:
-        self.key()
-        fake = self.approved_at_head()
-        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        flaky = mock.Mock(side_effect=[self.unavailable(), True])
-        at_wait = []
-
-        def sleep(seconds):
-            at_wait.append(([review["state"] for review in fake.reviews], len(self.approvals(fake))))
-
-        with mock.patch.object(approver.time, "sleep", side_effect=sleep):
-            self.settle_scope(fake, moved, flaky)
-        self.assertEqual(at_wait, [(["DISMISSED"], 0)], "dismissed, and nothing approved, when the wait began")
 
     def test_a_retry_dismisses_nothing(self) -> None:
         # While this settlement waits, another one approves the head at the new base. This one then
@@ -402,17 +391,27 @@ class SettleTest(unittest.TestCase):
         self.assertIn("(HTTP 503)", note)
         self.assertNotIn("secret", note)
         self.assertNotIn("<a", note)
+        self.assertFalse([line for line in self.logs if "secret" in line or "<a" in line], "nor in the log")
+        # The same for a retry that fails: its log line names the status only.
+        with mock.patch.object(approver.time, "sleep"):
+            self.settle_scope(FakeGh(), [moved, leaky, moved], mock.Mock(side_effect=[self.unavailable(), True]))
+        self.assertTrue([line for line in self.logs if "settling the approval again failed (HTTP 503)" in line])
+        self.assertFalse([line for line in self.logs if "secret" in line or "<a" in line])
 
     def test_a_retry_whose_approval_post_failed_is_not_repeated(self) -> None:
-        # The scope holds on the retry, and the approval POST fails: it is not sent a second time.
+        # The scope holds on the retry, and the approval POST fails: refused (422) or with an
+        # unknown outcome (502, not listed yet), it is not sent a second time.
         self.key()
-        fake = FakeGh(fail={"POST": "Unprocessable Entity (HTTP 422)"})
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        with mock.patch.object(approver.time, "sleep") as sleep:
-            note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), True]))
-        self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
-        sleep.assert_called_once()
-        self.assertIn("Trying again failed (HTTP 422)", note)
+        for failure, said in (("Unprocessable Entity (HTTP 422)", "could not be confirmed (HTTP 422): check the pull request's reviews"),
+                              ("Bad Gateway (HTTP 502)", "has an unknown outcome")):
+            with self.subTest(failure=failure):
+                fake = FakeGh(fail={"POST": failure})
+                with mock.patch.object(approver.time, "sleep") as sleep:
+                    note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), True]))
+                self.assertEqual(1, sum(1 for call in fake.calls if "POST" in call["args"]))
+                sleep.assert_called_once()
+                self.assertIn(said, note)
 
     def test_a_retry_starts_settlement_over_from_a_fresh_read(self) -> None:
         # The read at e fails; during the wait the base moves to f. The retry does not read e

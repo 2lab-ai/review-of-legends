@@ -587,15 +587,20 @@ def _dismiss_head(
     return dismissed, ""
 
 
+def _dismissal_note(note: str, login: str, dismissed: int, failure: str) -> str:
+    """``note`` with what dismissing the approver's approvals of the head did."""
+    if failure:
+        return f"{note} An earlier approval by {login} could not be dismissed ({failure}): dismiss it by hand."
+    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head." if dismissed else note
+
+
 def _take_back_head(
     gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
     log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str,
 ) -> str:
     """``note``, after dismissing the approver's approvals of ``head_sha``: they cover a diff that was not reviewed."""
-    dismissed, failure = _dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
-    if failure:
-        return f"{note} An earlier approval by {login} could not be dismissed ({failure}): dismiss it by hand."
-    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head." if dismissed else note
+    return _dismissal_note(note, login, *_dismiss_head(gh_bin, token, repo, number, head_sha, login, log, prefix,
+                                                       kwargs, note))
 
 
 #: Waits before settlement starts again when the review scope at a moved base
@@ -630,7 +635,6 @@ class _ScopeUnknown(Exception):
 
     def __init__(self, note: str, dismissed: int) -> None:
         super().__init__(note)
-        self.note = note
         self.dismissed = dismissed
 
 
@@ -702,7 +706,7 @@ def settle(
         try:
             return attempt(retry=False)
         except _ScopeUnknown as unknown:
-            note, dismissed = unknown.note, unknown.dismissed
+            note, dismissed = str(unknown), unknown.dismissed
         # Fail closed first: the head's approval is already taken back. Settlement then starts
         # over after a wait, from a fresh read of the pull request (every check runs again on
         # what GitHub says then), and a scope found the same approves again. A retry dismisses
@@ -712,10 +716,16 @@ def settle(
             try:
                 return attempt(retry=True) + dismissed_note(dismissed)
             except _ScopeUnknown as unknown:
-                note = unknown.note
+                note = str(unknown)
             except Exception as exc:  # noqa: BLE001 - nothing stands: try again, unless a write may have landed
-                log(f"{prefix}: WARNING settling the approval again failed: {exc!r}")
-                if wrote["approval"] or is_rate_limited(exc):
+                log(f"{prefix}: WARNING settling the approval again failed ({_failure(exc)})")
+                if wrote["approval"]:
+                    # Every check passed, scope included, and the approval POST went out: whether it
+                    # landed is unknown, so it is not sent again.
+                    return (f"The review scope was confirmed on a retry, but the approval of {head_sha[:12]} could "
+                            f"not be confirmed ({_failure(exc)}): check the pull request's reviews before "
+                            "retriggering." + dismissed_note(dismissed))
+                if is_rate_limited(exc):
                     return f"{note} Trying again failed ({_failure(exc)})." + dismissed_note(dismissed)
                 note = f"{note} Trying again failed ({_failure(exc)})."
         return note + dismissed_note(dismissed)
@@ -786,10 +796,8 @@ def _settle(
         note = f"Not approved: {why}; retrigger the review to approve it."
         dismissed, failure = (0, "") if retry else _dismiss_head(
             gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs, note)
-        if failure:
-            return f"{note} An earlier approval by {login} could not be dismissed ({failure}): dismiss it by hand."
-        if rate_limited:
-            return note + (f" Dismissed {dismissed} earlier approval(s) by {login} of this head." if dismissed else "")
+        if failure or rate_limited:
+            return _dismissal_note(note, login, dismissed, failure)
         raise _ScopeUnknown(note, dismissed)
 
     current = current_pr()
@@ -842,7 +850,7 @@ def _settle(
         try:
             holds = scope_holds(current_base)
         except Exception as exc:  # noqa: BLE001 - unknown: tried again, then taken as changed
-            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read: {exc!r}")
+            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read ({_failure(exc)})")
             return scope_unknown(f"the repository's review scope at the new base {current_base[:12]} could not be "
                                  f"read ({_failure(exc)})", is_rate_limited(exc))
         if not holds:

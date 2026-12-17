@@ -3629,26 +3629,24 @@ def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | No
     return review_scope.settings_for(config, client.repo, block) == review_scope.settings_for(config, client.repo, used)
 
 
-def patches_start_at_base(
-    client: Any, scope: review_scope.Scope, files: list[dict[str, Any]], settings: review_scope.ScopeSettings,
-    base_sha: str, head_sha: str, number: Any,
-) -> bool:
+def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
     """Whether a generator's notice in GitHub's patches can be trusted to leave an existing file out.
 
     The patches are three-dot: their old side is the merge base of the base and
     head, which is the base commit only when the branch is up to date with it.
-    Asked only when ``scope`` left a file out by its notice alone
-    (review_scope.has_header_only_exclusions); an unknown merge base is not the
-    base, so such files are then reviewed.
+    An unknown merge base is not the base, so such files are then reviewed; a
+    rate limit fails the attempt instead (the review could not be posted under
+    it either), and the poll loop retries it.
     """
-    if not review_scope.has_header_only_exclusions(scope, files, settings):
-        return True
     if not (base_sha and head_sha):
         return False
     try:
         merge_base = client.merge_base(base_sha, head_sha)
     except Exception as exc:  # noqa: BLE001 - reviewing more is the safe side
-        log(f"{client.repo} pr #{number}: WARNING the merge base could not be read ({exc}); "
+        if approver.is_rate_limited(exc):
+            raise
+        log(f"{client.repo} pr #{number}: WARNING the merge base could not be read "
+            f"({_redacted_detail(str(exc))[:200]}); "
             "reviewing files a generator's notice alone would leave out")
         return False
     if merge_base != base_sha:
@@ -7296,7 +7294,10 @@ def review_pr(
             repo_config, repo_config_note = read_repository_config(client, base_sha)
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
             scope = review_scope.select_files(files, scope_settings)
-            if not patches_start_at_base(client, scope, files, scope_settings, base_sha, str(head_sha), number):
+            # Only a file left out by a generator's notice alone needs the merge base.
+            if review_scope.has_header_only_exclusions(scope, files, scope_settings) and not patches_start_at_base(
+                client, base_sha, str(head_sha), number
+            ):
                 scope = review_scope.select_files(files, scope_settings, trust_header=False)
             allowed_lines = commentable_added_lines(list(scope.reviewed))
             # Quotes are matched only in files the agents read.

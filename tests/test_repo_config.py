@@ -371,6 +371,14 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         # A compare answer without a merge base is not the base either.
         unnamed = _Client(files, rol_config=rol, merge_base="")
         self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
+        # A rate limit on the compare call fails the attempt: the review could not be posted under it.
+        limited = svc.ServiceError("GitHub API GET failed: 403 API rate limit exceeded")
+        limited.status_code = 403  # type: ignore[attr-defined]
+        throttled = _Client(files, rol_config=rol)
+        throttled.merge_base.side_effect = limited
+        with self.assertRaises(svc.ServiceError):
+            self.run_review(throttled)
+        self.assertEqual(throttled.reviews, [])
         # An unknown merge base is not the base either.
         unknown = _Client(files)
         unknown.merge_base.side_effect = svc.ServiceError("GitHub API GET failed: 502")
@@ -399,6 +407,12 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         self.assertFalse(holds(new_base), "the file the new base adds changes the scope")
         client.repository_file.assert_called_with(".github/rol.config", new_base)
         self.assertTrue(holds("f" * 40), "no file there either: the same scope")
+        # The service config overrides exclude_comments for this repository: a new base that only
+        # flips that key keeps the scope in effect, through the same callback.
+        override = {"review_scope": {"repositories": {"acme-corp/app": {"exclude_comments": False}}}}
+        with mock.patch.object(svc.approver, "settle", return_value="") as settle:
+            self.run_review(client, extra=override)
+        self.assertTrue(settle.call_args.kwargs["scope_holds"](new_base))
 
 
 class SameRepositoryConfigTest(unittest.TestCase):
