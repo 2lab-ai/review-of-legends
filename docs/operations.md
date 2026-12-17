@@ -421,6 +421,8 @@ squash-merged is not an ancestor of the next part's branch, so the advice says t
 next part's own commits onto the updated base (`git rebase --onto <base> <commit the next part was
 built on> <next part>`), retarget its pull request to that base, and restack the parts after it:
 otherwise its diff holds both parts again, and a plain rebase replays the merged part's commits.
+The recipe is for a branch without merge commits: `git rebase` drops merges, so a change made only
+in a merge must be checked by hand.
 
 A name that looks generated or like documentation is not proof: the patterns also leave out code
 named `*.min.js` or `*.md`. Such a file is still named on the review, so the people reading it see

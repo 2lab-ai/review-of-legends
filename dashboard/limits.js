@@ -29,17 +29,17 @@ function text(value) {
 
 /** The server's answer (GET /api/settings/review-limits), with every field checked.
  *  Counts are digit strings (`maxDiffCharsText`), compared as such. `known` is false
- *  when the answer does not name the value in effect and its source; the other fields
- *  then fall back. `lastKnown` (set by limits-handlers.js) marks a value shown from
+ *  when the answer does not name the value in effect and its source. `lastKnown` (set by limits-handlers.js) marks a value shown from
  *  before a read or change the page could not confirm. */
 export function projectLimits(payload) {
   const raw = payload && typeof payload === 'object' ? payload : {};
   const inEffect = count(raw.max_diff_chars, raw.max_diff_chars_text);
+  // Shown and compared only when `known`: no invented value or source otherwise.
   return {
     known: SOURCES.includes(raw.source) && inEffect !== null,
     lastKnown: false,
-    maxDiffCharsText: inEffect || DEFAULT_MAX_DIFF_CHARS,
-    source: SOURCES.includes(raw.source) ? raw.source : 'default',
+    maxDiffCharsText: inEffect,
+    source: raw.source,
     configMaxDiffCharsText: count(raw.config_max_diff_chars, raw.config_max_diff_chars_text) || DEFAULT_MAX_DIFF_CHARS,
     min: wholeNumber(raw.min, 10000),
     max: wholeNumber(raw.max, 2000000),
@@ -87,6 +87,13 @@ export function parseLimitDraft(draft, limits) {
   const unchanged = !limits.lastKnown && limits.source === 'dashboard' && String(value) === limits.maxDiffCharsText;
   return { ok: true, value, error: null, unchanged };
 }
+
+/** What a save or reset says once the server acknowledged it, before the read after it
+ *  says which limit is in effect (another admin may have written since). */
+export const PENDING_NOTICE = {
+  save: 'Limit saved. Reading which limit the next review uses...',
+  reset: 'Dashboard limit removed. Reading which limit the next review uses...',
+};
 
 const NOT_UNDERSTOOD = 'The server\'s answer could not be read, so the change is not confirmed. Reload to check.';
 

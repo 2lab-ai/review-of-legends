@@ -132,9 +132,11 @@ def stacked_pr_advice(
     # and a plain rebase replays the merged part's own commits (which can conflict with the squash).
     # The cutoff is the commit the next part was built on (after an earlier restack, not the merged
     # part's tip at merge time), and GitHub keeps comparing against the old base until it is retargeted.
+    # git rebase drops merge commits: a change made only in a merge would be lost silently.
     split.append("If a part is squash-merged, move only the next part's own commits onto the updated base "
-                 "(`git rebase --onto <base> <commit the next part was built on> <next part>`), retarget its "
-                 "pull request to that base, and restack the parts after it the same way, so each diff holds "
-                 "only its own change.")
+                 "(`git rebase --onto <base> <commit the next part was built on> <next part>`, for a branch "
+                 "without merge commits; with merges, check that changes made in a merge survive), retarget "
+                 "its pull request to that base, and restack the parts after it the same way, so each diff "
+                 "holds only its own change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

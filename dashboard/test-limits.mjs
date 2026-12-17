@@ -10,7 +10,7 @@ import { createDomShim, findById } from './dom-shim.js';
 import { ApiError, describeApiError } from './errors.js';
 import { createLimitHandlers, emptyLimitsModel } from './limits-handlers.js';
 import {
-  describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
+  PENDING_NOTICE, describeLimitSource, formatChars, limitDraft, parseLimitDraft, projectLimits, resetOutcome, saveOutcome,
 } from './limits.js';
 import { isSettingEvent } from './runs.js';
 import { renderLimitSettings, syncLimitForm } from './view-settings.js';
@@ -48,10 +48,9 @@ describe('review limits projection', () => {
     assert.equal(projected.updatedBy, 'admin@company.example');
     const broken = projectLimits({ max_diff_chars: 'lots', source: 'elsewhere', min: -1 });
     assert.equal(broken.known, false);
-    assert.equal(broken.maxDiffCharsText, '180000');
-    assert.equal(broken.source, 'default');
+    assert.equal(broken.maxDiffCharsText, null, 'no invented value');
     assert.equal(broken.min, 10000);
-    assert.equal(projectLimits(null).maxDiffCharsText, '180000');
+    assert.equal(projectLimits(null).known, false);
   });
 
   it('marks an answer without a value in effect as not known', () => {
@@ -313,8 +312,8 @@ describe('review limits handlers', () => {
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    assert.match(model.notice, /^Limit saved/);
-    named('reviewLimits')[0].resolve(DASHBOARD); // started before the save: older
+    assert.equal(model.notice, PENDING_NOTICE.save, 'acknowledged, not yet "in effect"');
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 450000 }); // started before the save: older
     await settle();
     assert.equal(model.limits.maxDiffCharsText, '400000', 'the older read is not applied');
     assert.equal(named('reviewLimits').length, 2, 'exactly one fresh read follows');
@@ -374,14 +373,11 @@ describe('review limits handlers', () => {
   it('typing then submitting saves the typed value (no render in between)', () => {
     const { named, handlers, tree } = harness(DASHBOARD);
     const section = tree();
-    const input = findById(section, 'limits-input');
-    input.value = '500,000';
-    input.dispatchEvent(new Event('input'));
+    typeAndSubmit(section, '500,000');
+    // The input event patched this section's button before the submit.
     const button = findById(section, 'limits-save');
     assert.equal(button.disabled, false);
     assert.equal(button.textContent, 'Save limit');
-    const form = section.childNodes.find((node) => node.tagName === 'FORM');
-    form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault() {} }));
     assert.equal(named('putReviewLimits').length, 1);
     assert.deepEqual(named('putReviewLimits')[0].args, [{ max_diff_chars: 500000 }]);
     // A second submit while the save is in flight sends nothing.
@@ -389,12 +385,58 @@ describe('review limits handlers', () => {
     assert.equal(named('putReviewLimits').length, 1);
   });
 
+  it('keeps the form busy from the answer until the read after it, so nothing acts on the old value', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve(CONFIG);
+    await settle();
+    assert.equal(model.saving, 'reset');
+    assert.equal(model.notice, PENDING_NOTICE.reset);
+    assert.equal(findById(tree(), 'limits-reset').disabled, true, 'a second reset cannot hit an override not yet shown');
+    assert.equal(findById(tree(), 'limits-save').disabled, true);
+    handlers.resetLimits();
+    handlers.saveLimits();
+    assert.equal(named('deleteReviewLimits').length + named('putReviewLimits').length, 1);
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 700000 }); // another admin's override
+    await settle();
+    assert.equal(model.saving, null);
+    assert.match(findById(tree(), 'limits-reset').textContent, /Use config/);
+    assert.equal(findById(tree(), 'limits-reset').disabled, false);
+  });
+
+  it('after a failed read, a later read still reports what became of the save', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    assert.equal(model.notice, null);
+    handlers.loadLimitSettings(); // Reload
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
+    await settle();
+    assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
+  });
+
+  it('an edit made before the read after a save is kept when that read confirms the save', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    handlers.editLimitDraft('550000');
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.draft, '550000');
+    typeAndSubmit(tree(), '550000');
+    assert.deepEqual(named('putReviewLimits')[1].args, [{ max_diff_chars: 550000 }]);
+  });
+
   it('a refresh that fails marks the value shown as last known, keeps the draft and drops the notice', async () => {
     const { named, model, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '450000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 450000 });
     await settle();
-    assert.match(model.notice, /^Limit saved/);
+    assert.equal(model.notice, PENDING_NOTICE.save);
     named('reviewLimits')[0].reject(STORE_DOWN()); // the read after the save fails
     await settle();
     assert.equal(model.limits.lastKnown, true);
