@@ -1792,8 +1792,10 @@ in) cannot bootstrap into `gui/<uid>` even while a console login exists
 (`Bootstrap failed: 5: Input/output error`); the install then puts the job in `user/<uid>`. A
 `user/` plist carries `LimitLoadToSessionType` `Background`, which launchd requires there. Every
 install, stop and uninstall first unloads the job from both domains, so it is loaded once, and waits
-(up to 60 seconds) until launchd no longer lists it: `launchctl bootout` returns while the job is
-still exiting, and a `bootstrap` of the same label before then fails with error 5. A restart checks
+(up to 60 seconds of wall-clock time) until launchd no longer lists it: `launchctl bootout` returns
+while the job is still exiting, and a `bootstrap` of the same label before then fails with error 5.
+Only launchctl's own "not found" ends the wait; a `launchctl print` that fails another way keeps it
+waiting, and at the deadline the install fails without bootstrapping. A restart checks
 that its target domain exists before it unloads anything. The drain below counts the
 daemon as running when it runs in either domain, and a deployment's verify step should look for it
 in both.

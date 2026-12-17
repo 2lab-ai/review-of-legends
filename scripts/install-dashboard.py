@@ -188,7 +188,9 @@ def fail(message: str) -> "NoReturn":  # type: ignore[valid-type]
     raise SystemExit(1)
 
 
-def run(cmd: Sequence[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+def run(
+    cmd: Sequence[str], check: bool = True, capture: bool = False, timeout: Optional[float] = None
+) -> subprocess.CompletedProcess:
     """Thin ``subprocess.run`` wrapper so tests can patch one seam."""
     return subprocess.run(
         list(cmd),
@@ -196,6 +198,7 @@ def run(cmd: Sequence[str], check: bool = True, capture: bool = False) -> subpro
         text=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
+        timeout=timeout,
     )
 
 
@@ -768,20 +771,48 @@ def _daemon_status_in(candidate: str) -> str:
 BOOTOUT_WAIT_SECONDS = 60
 
 
+def label_presence(label: str, timeout: Optional[float] = None) -> str:
+    """Whether launchd lists ``label``: "loaded" in either domain, "absent" when
+    launchctl positively says it is in neither (NOT_LOADED_MARKERS), else
+    "unknown": a probe that failed another way, or ran past ``timeout``
+    seconds, proves nothing."""
+    answer = "absent"
+    for candidate in (gui_domain(), user_domain()):
+        try:
+            completed = run(
+                ["launchctl", "print", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            answer = "unknown"
+            continue
+        if completed.returncode == 0:
+            return "loaded"
+        if not any(marker in (completed.stdout or "").lower() for marker in NOT_LOADED_MARKERS):
+            answer = "unknown"
+    return answer
+
+
 def boot_out(label: str) -> None:
-    """Unload ``label`` from both domains, and wait until it is gone.
+    """Unload ``label`` from both domains, and wait until launchd no longer lists it.
 
     Both domains, not only the ones ``launchctl print`` names: a failed print
     must not leave a running job loaded. ``launchctl bootout`` returns while
     the job is still exiting; bootstrapping the label before it is gone fails
-    with "Bootstrap failed: 5: Input/output error".
+    with "Bootstrap failed: 5: Input/output error". Only a positive "not
+    loaded" ends the wait, and every probe is bounded by what is left of it.
     """
     for candidate in (gui_domain(), user_domain()):
         run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True)
     deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
-    while loaded_domains(label):
+    while True:
+        presence = label_presence(label, timeout=max(deadline - time.monotonic(), 1.0))
+        if presence == "absent":
+            return
         if time.monotonic() >= deadline:
-            fail("%s is still loaded %ds after launchctl bootout" % (label, BOOTOUT_WAIT_SECONDS))
+            if presence == "loaded":
+                fail("%s is still loaded %ds after launchctl bootout" % (label, BOOTOUT_WAIT_SECONDS))
+            fail("%s could not be confirmed unloaded %ds after launchctl bootout (launchctl print failed)"
+                 % (label, BOOTOUT_WAIT_SECONDS))
         time.sleep(1)
 
 

@@ -130,24 +130,61 @@ loaded_domain() {
     done
 }
 
-# Unload label $1 from every domain it is loaded in, and wait until it is gone.
+# Run launchctl for at most $1 seconds. macOS has no timeout(1); perl's alarm
+# is in the base system. A probe cut off by the alarm fails like any other.
+launchctl_within() {
+    local seconds="$1"
+    shift
+    if [[ -x /usr/bin/perl ]]; then
+        /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' "$seconds" launchctl "$@"
+    else
+        launchctl "$@"
+    fi
+}
+
+# Whether label $1 is listed by launchd: "loaded" in either domain, "absent"
+# when launchctl positively says it is in neither (no such service, or no such
+# domain on a host without a console login), else "unknown": a probe that
+# failed another way, or ran past $2 seconds, proves nothing.
+label_presence() {
+    local candidate out answer=absent
+    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
+        if out="$(launchctl_within "${2:-60}" print "$candidate/$1" 2>&1)"; then
+            echo loaded
+            return 0
+        fi
+        case "$out" in
+            *"Could not find service"*|*"Could not find domain"*) ;;
+            *) answer=unknown ;;
+        esac
+    done
+    echo "$answer"
+}
+
+# Unload label $1 from both domains, and wait until launchd no longer lists it.
 # launchctl bootout returns while the job is still exiting (its SIGTERM
 # handler runs for seconds); bootstrapping the label before then fails with
 # "Bootstrap failed: 5: Input/output error". launchd kills a job that has not
 # exited 20 seconds after SIGTERM (ExitTimeOut), so 60 seconds is generous.
+# The deadline is wall-clock time: slow launchctl probes count toward it.
 BOOTOUT_WAIT_SECONDS=60
 boot_out() {
-    local candidate waited=0
+    local candidate deadline presence
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         launchctl bootout "$candidate/$1" >/dev/null 2>&1 || true
     done
-    while [[ -n "$(loaded_domain "$1")" ]]; do
-        if (( waited >= BOOTOUT_WAIT_SECONDS )); then
-            err "$1 is still loaded ${waited}s after launchctl bootout"
+    deadline=$(( $(date +%s) + BOOTOUT_WAIT_SECONDS ))
+    # Each probe gets what is left of the wait (at least a second).
+    while presence="$(label_presence "$1" $(( deadline - $(date +%s) > 1 ? deadline - $(date +%s) : 1 )))"; [[ "$presence" != absent ]]; do
+        if (( $(date +%s) >= deadline )); then
+            if [[ "$presence" == loaded ]]; then
+                err "$1 is still loaded ${BOOTOUT_WAIT_SECONDS}s after launchctl bootout"
+            else
+                err "$1 could not be confirmed unloaded ${BOOTOUT_WAIT_SECONDS}s after launchctl bootout (launchctl print failed)"
+            fi
             return 1
         fi
         sleep 1
-        waited=$((waited + 1))
     done
 }
 
@@ -417,7 +454,7 @@ cmd_stop() {
         warn "Service is not loaded"
         return 0
     fi
-    if boot_out "$LABEL" && ! is_loaded; then
+    if boot_out "$LABEL"; then
         ok "Service stopped"
     else
         err "Failed to stop service"

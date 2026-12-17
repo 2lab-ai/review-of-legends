@@ -73,7 +73,7 @@ class FakeRun:
         # "domain/label" targets booted out and not bootstrapped since: launchctl print says not loaded.
         self.unloaded = set()
 
-    def __call__(self, cmd, check=True, capture=False):
+    def __call__(self, cmd, check=True, capture=False, timeout=None):
         cmd = [str(part) for part in cmd]
         self.calls.append(cmd)
         stdout = ""
@@ -167,9 +167,12 @@ case "$1" in
   print)
     case "$2" in
       gui/*/*|user/*/*)
-        if [ -f "$state/$key.exiting" ]; then
-          left=$(cat "$state/$key.exiting"); left=$((left - 1))
-          if [ "$left" -le 0 ]; then rm -f "$state/$key.exiting" "$state/$key"; else echo "$left" > "$state/$key.exiting"; fi
+        if [ -f "$state/print-error-until" ] && [ "$(cat "$state/clock")" -lt "$(cat "$state/print-error-until")" ]; then
+          echo "Could not print domain: 1: Operation not permitted"; exit 1
+        fi
+        if [ -f "$state/$key.exit-at" ]; then
+          at=$(cat "$state/$key.exit-at")
+          if [ "$at" != never ] && [ "$(cat "$state/clock")" -ge "$at" ]; then rm -f "$state/$key.exit-at" "$state/$key"; fi
         fi
         if [ -f "$state/$key" ]; then printf '\tstate = running\n\tpid = 42\n'; exit 0; fi
         echo "Could not find service"; exit 113 ;;
@@ -177,8 +180,14 @@ case "$1" in
       *) exit 0 ;;
     esac ;;
   bootout)
-    # With "slow-exit" holding N, the job stays loaded for N more prints (its SIGTERM handler).
-    if [ -f "$state/$key" ] && [ -f "$state/slow-exit" ]; then cp "$state/slow-exit" "$state/$key.exiting"; else rm -f "$state/$key"; fi
+    # With "slow-exit" holding N, the job keeps running its SIGTERM handler for N simulated
+    # seconds ("never": it never leaves). Only the stand-in sleep moves the clock.
+    if [ -f "$state/$key" ] && [ -f "$state/slow-exit" ]; then
+      n=$(cat "$state/slow-exit")
+      if [ "$n" = never ]; then echo never > "$state/$key.exit-at"; else echo $(( $(cat "$state/clock") + n )) > "$state/$key.exit-at"; fi
+    else
+      rm -f "$state/$key"
+    fi
     exit 0 ;;
   bootstrap)
     label=$(basename "$3" .plist)
@@ -211,8 +220,13 @@ class ServiceShDomainTest(unittest.TestCase):
         fake_bin.mkdir()
         (fake_bin / "launchctl").write_text(FAKE_LAUNCHCTL, encoding="utf-8")
         (fake_bin / "launchctl").chmod(0o755)
-        (fake_bin / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        # A simulated clock: the stand-in sleep advances it, date +%s and launchctl read it.
+        (self.state / "clock").write_text("0\n", encoding="utf-8")
+        (fake_bin / "sleep").write_text(
+            '#!/bin/sh\nc=$(cat "$FAKE_LAUNCHD/clock"); echo $((c + ${1%%.*})) > "$FAKE_LAUNCHD/clock"\n', encoding="utf-8")
         (fake_bin / "sleep").chmod(0o755)
+        (fake_bin / "date").write_text('#!/bin/sh\ncat "$FAKE_LAUNCHD/clock"\n', encoding="utf-8")
+        (fake_bin / "date").chmod(0o755)
         keys = ("ROL_SERVICE_LABEL", "ROL_DASHBOARD_LABEL", "ROL_DASHBOARD_OWNER",
                 "ROL_DASHBOARD_VIEWER_DOMAINS", "ROL_DASHBOARD_PUBLIC_URL")
         self.env = {k: v for k, v in os.environ.items() if k not in keys}
@@ -227,8 +241,10 @@ class ServiceShDomainTest(unittest.TestCase):
         return (self.state / ("%s_%d_%s" % (domain, self.uid, self.LABEL))).exists()
 
     def service(self, command: str) -> subprocess.CompletedProcess:
+        # A wait that polls without sleeping never moves the simulated clock: the timeout turns
+        # that into a failure instead of a hung test.
         return subprocess.run(["bash", str(self.root / "service.sh"), command], env=self.env,
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, text=True, check=False, timeout=60)
 
     def log(self) -> list:
         path = self.state / "log"
@@ -297,15 +313,41 @@ class ServiceShDomainTest(unittest.TestCase):
         self.service("start")
         self.assertTrue(any(line.startswith("bootstrap gui/%d " % self.uid) for line in self.log()))
 
+    def clock(self) -> int:
+        return int((self.state / "clock").read_text(encoding="utf-8"))
+
     def test_install_waits_for_the_old_daemon_to_finish_exiting(self) -> None:
-        # The deploys that failed with "Bootstrap failed: 5": bootout returned while the daemon was still exiting.
+        # The deploys that failed with "Bootstrap failed: 5": bootout returned while the daemon was
+        # still running its SIGTERM handler (8 s, as measured on a host).
         self.loaded("user")
-        (self.state / "slow-exit").write_text("3\n", encoding="utf-8")
+        (self.state / "slow-exit").write_text("8\n", encoding="utf-8")
         result = self.service("install")
         self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
         self.assertTrue(self.is_loaded("user"))
         self.assertEqual(1, sum(1 for line in self.log() if line.startswith("bootstrap ")),
                          "one bootstrap, after the daemon left")
+        self.assertGreaterEqual(self.clock(), 8, "the wait sleeps until the daemon is gone")
+
+    def test_install_stops_without_bootstrap_when_the_old_daemon_never_leaves(self) -> None:
+        self.loaded("user")
+        (self.state / "slow-exit").write_text("never\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("still loaded 60s after launchctl bootout", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootstrap ")],
+                         "no bootstrap: it would fail with 5 and hide the timeout")
+        self.assertGreaterEqual(self.clock(), 60)
+        self.assertLess(self.clock(), 63)
+
+    def test_install_keeps_waiting_through_a_failed_print(self) -> None:
+        # launchctl print fails for another reason while the daemon drains: that is not "unloaded".
+        self.loaded("user")
+        (self.state / "slow-exit").write_text("2\n", encoding="utf-8")
+        (self.state / "print-error-until").write_text("6\n", encoding="utf-8")
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        self.assertGreaterEqual(self.clock(), 6)
+        self.assertEqual(1, sum(1 for line in self.log() if line.startswith("bootstrap ")))
 
     def test_stop_finds_the_job_in_user(self) -> None:
         (self.state / "gui").touch()
@@ -932,65 +974,125 @@ class LaunchdDomainTest(unittest.TestCase):
         self.loaded = set()  # "domain/label" pairs launchd has loaded
         self.gui = True
         self.gui_refused = False  # the caller is in the background session: bootstrap gui/ fails
-        self.exit_prints = 0  # prints that still show a booted-out job (it runs its SIGTERM handler)
-        self.exiting = set()
-        self.sleeps = []
+        # A simulated clock: only sleep moves it, launchctl reads it.
+        self.now = 0.0
+        self.exit_seconds = 0.0  # how long a booted-out job keeps running its SIGTERM handler
+        self.exits_at = {}  # "domain/label" -> clock time it leaves launchd
+        # Before this time a label print fails with an unrelated error: for a draining job, or for
+        # every label when print_errors_everywhere is set.
+        self.print_error_until = 0.0
+        self.print_errors_everywhere = False
+        self.bootstrapped_at = []
 
-    def fake_run(self, cmd, check=True, capture=False):
+    def fake_run(self, cmd, check=True, capture=False, timeout=None):
         cmd = [str(part) for part in cmd]
         self.calls.append(cmd)
+        # A wait that polls without sleeping never moves the clock: fail instead of spinning.
+        self.assertLess(len(self.calls), 5000, "launchctl polled without sleeping")
         code = 0
+        stdout = ""
         if cmd[1] == "print":
             target = cmd[2]
             if target == mod.gui_domain():
                 code = 0 if self.gui else 112
             elif target == mod.user_domain():
                 code = 0
+            elif self.now < self.print_error_until and (self.print_errors_everywhere or target in self.exits_at):
+                code, stdout = 1, "Could not print domain: 1: Operation not permitted\n"
             else:
+                if target in self.exits_at and self.now >= self.exits_at[target]:
+                    del self.exits_at[target]
+                    self.loaded.discard(target)
                 code = 0 if target in self.loaded else 113
-                if target in self.exiting:
-                    self.exit_prints -= 1
-                    if self.exit_prints <= 0:
-                        self.exiting.discard(target)
-                        self.loaded.discard(target)
+                stdout = "" if code == 0 else 'Could not find service "%s"\n' % mod.LABEL
         elif cmd[1] == "bootout":
-            if self.exit_prints and cmd[2] in self.loaded:
-                self.exiting.add(cmd[2])
-            else:
-                self.loaded.discard(cmd[2])
+            if cmd[2] in self.loaded:
+                if self.exit_seconds:
+                    self.exits_at.setdefault(cmd[2], self.now + self.exit_seconds)
+                else:
+                    self.loaded.discard(cmd[2])
         elif cmd[1] == "bootstrap":
-            if any(target.endswith("/" + mod.LABEL) for target in self.loaded):
-                # The label is still loaded somewhere (exiting): launchd refuses.
-                return subprocess.CompletedProcess(cmd, 5, stdout="Bootstrap failed: 5: Input/output error\n", stderr="")
-            if cmd[2] == mod.gui_domain() and self.gui_refused:
+            # A label still loaded anywhere (exiting), or gui/ from a background session: launchd refuses.
+            if (any(target.endswith("/" + mod.LABEL) for target in self.loaded)
+                    or (cmd[2] == mod.gui_domain() and self.gui_refused)):
                 return subprocess.CompletedProcess(cmd, 5, stdout="Bootstrap failed: 5: Input/output error\n", stderr="")
             self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
-        return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+            self.bootstrapped_at.append(self.now)
+        return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="")
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def clocked(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(mod, "run", side_effect=self.fake_run))
+        stack.enter_context(mock.patch.object(mod.time, "sleep", side_effect=self.sleep))
+        stack.enter_context(mock.patch.object(mod.time, "monotonic", side_effect=lambda: self.now))
+        return stack
 
     def restart(self, destination: Path, target=None):
-        with mock.patch.object(mod, "run", side_effect=self.fake_run), \
-                mock.patch.object(mod.time, "sleep", side_effect=self.sleeps.append):
-            mod.bootstrap_job(destination, target)
+        with self.clocked():
+            return mod.bootstrap_job(destination, target)
 
     def test_a_restart_waits_for_the_old_job_to_finish_exiting(self) -> None:
-        # launchctl bootout returns while the job runs its SIGTERM handler; a bootstrap then fails with 5.
+        # launchctl bootout returns while the job runs its SIGTERM handler (8 s, as measured on a host);
+        # a bootstrap before it leaves fails with 5.
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
-        self.exit_prints = 3
+        self.exit_seconds = 8
         self.restart(Path("/tmp/job.plist"))
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
-        self.assertGreaterEqual(len(self.sleeps), 1, "waited for the job to leave")
         bootstraps = [cmd for cmd in self.calls if cmd[1] == "bootstrap"]
         self.assertEqual([["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"]], bootstraps,
                          "one bootstrap, after the job left")
+        self.assertGreaterEqual(self.bootstrapped_at[0], 8)
 
-    def test_a_job_that_never_leaves_fails_the_restart(self) -> None:
+    def test_a_job_still_loaded_after_60_seconds_fails_the_restart_without_bootstrap(self) -> None:
+        # The job outlasts the 60-second wait (but not by much: a missing deadline fails fast).
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
-        self.exit_prints = 10 ** 6
-        clock = iter(range(0, 10 ** 6, 5))
-        with mock.patch.object(mod.time, "monotonic", side_effect=lambda: next(clock)), \
-                self.assertRaises(SystemExit):
+        self.exit_seconds = 75
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
             self.restart(Path("/tmp/job.plist"))
+        self.assertIn("still loaded 60s after launchctl bootout", stderr.getvalue())
         self.assertFalse([cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+        self.assertGreaterEqual(self.now, 60, "the whole grace period was given")
+        self.assertLess(self.now, 62)
+
+    def test_an_old_job_draining_in_another_domain_holds_the_bootstrap(self) -> None:
+        # The old job leaves gui/ slowly; the new one goes to user/ only after it has.
+        self.loaded.add("%s/%s" % (mod.gui_domain(), mod.LABEL))
+        self.exit_seconds = 8
+        self.restart(Path("/tmp/job.plist"), mod.user_domain())
+        self.assertEqual([["launchctl", "bootstrap", mod.user_domain(), "/tmp/job.plist"]],
+                         [cmd for cmd in self.calls if cmd[1] == "bootstrap"])
+        self.assertGreaterEqual(self.bootstrapped_at[0], 8)
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def test_a_failed_print_is_not_taken_for_an_unloaded_job(self) -> None:
+        # launchctl print fails for another reason for 5 s while the job drains: keep waiting.
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.exit_seconds = 3
+        self.print_error_until = 5
+        self.restart(Path("/tmp/job.plist"))
+        self.assertGreaterEqual(self.bootstrapped_at[0], 5)
+        self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
+
+    def test_probes_are_bounded_by_what_is_left_of_the_wait(self) -> None:
+        timeouts = []
+
+        def recording(cmd, check=True, capture=False, timeout=None):
+            if cmd[1] == "print" and "/" + mod.LABEL in str(cmd[2]):
+                timeouts.append(timeout)
+            return self.fake_run(cmd, check, capture, timeout)
+
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        self.exit_seconds = 75
+        with self.clocked(), mock.patch.object(mod, "run", side_effect=recording), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mod.bootstrap_job(Path("/tmp/job.plist"))
+        bounded = [value for value in timeouts if value is not None]
+        self.assertTrue(bounded and max(bounded) <= 60, timeouts)
+        self.assertLessEqual(bounded[-1], 1.0, "the last probes get only what is left (at least 1 s)")
 
     def test_a_job_loaded_in_user_stays_in_user_while_a_console_login_exists(self) -> None:
         # A host kept running headless: its jobs live in user/ and must outlive the console login.
@@ -1008,8 +1110,7 @@ class LaunchdDomainTest(unittest.TestCase):
             destination = Path(tmp) / "job.plist"
             root = Path("/opt/review-of-legends/main")
             mod.write_plist(mod.build_plist(root, root / "venv", root / "settings.json", mod.gui_domain()), destination)
-            with mock.patch.object(mod, "run", side_effect=self.fake_run):
-                self.assertEqual(mod.user_domain(), mod.bootstrap_job(destination))
+            self.assertEqual(mod.user_domain(), self.restart(destination))
             with destination.open("rb") as handle:
                 self.assertEqual("Background", plistlib.load(handle)["LimitLoadToSessionType"])
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
@@ -1031,20 +1132,21 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertEqual({"%s/%s" % (mod.user_domain(), mod.LABEL)}, self.loaded)
 
     def test_stop_unloads_both_domains_even_when_print_fails(self) -> None:
-        def failing_print(cmd, check=True, capture=False):
-            cmd = [str(part) for part in cmd]
-            self.calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1 if cmd[1] == "print" else 0, stdout="", stderr="")
-
-        with mock.patch.object(mod, "run", side_effect=failing_print):
+        # Every print fails for an unrelated reason: both bootouts are still sent, and the stop
+        # fails at the deadline instead of reporting a job it could not see gone as stopped.
+        self.print_error_until = 10 ** 6
+        self.print_errors_everywhere = True
+        stderr = io.StringIO()
+        with self.clocked(), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
             mod.cmd_stop(mod.build_parser().parse_args(["--root", "/tmp", "stop"]))
         self.assertEqual(
             [["launchctl", "bootout", "%s/%s" % (domain, mod.LABEL)] for domain in (mod.gui_domain(), mod.user_domain())],
             [cmd for cmd in self.calls if cmd[1] == "bootout"],
         )
+        self.assertIn("could not be confirmed unloaded", stderr.getvalue())
 
     def installed_domain(self) -> str:
-        with mock.patch.object(mod, "run", side_effect=self.fake_run):
+        with self.clocked():
             return mod.install_domain()
 
     def test_a_user_domain_plist_is_limited_to_the_background_session(self) -> None:
