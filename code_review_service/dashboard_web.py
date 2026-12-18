@@ -2012,9 +2012,12 @@ def create_app(
         return {"updated_at": sanitize_text(row.get("updated_at"), 64) or None,
                 "updated_by": sanitize_text(row.get("updated_by"), 254) or None}
 
-    def _read_limits_sources() -> tuple:
+    def _read_limits_sources(submitted: float) -> tuple:
         """``(config, config_error, stored)``. The config first, the store after: an override
-        set while the config was read is seen. A store failure raises."""
+        set while the config was read is seen. A store failure raises, and so does a read that
+        waited for its thread longer than the page waits (``submitted``: when it was queued)."""
+        if time.monotonic() - submitted > LIMITS_READ_STALE_SECONDS:
+            raise TimeoutError("the review limits read waited too long; skipped")
         config: Optional[Dict[str, Any]] = None
         config_error = None
         try:
@@ -2027,14 +2030,8 @@ def create_app(
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
         try:
-            submitted = time.monotonic()
-
-            def read_unless_stale() -> tuple:
-                if time.monotonic() - submitted > LIMITS_READ_STALE_SECONDS:
-                    raise TimeoutError("the review limits read waited too long; skipped")
-                return _read_limits_sources()
-
-            config, config_error, stored = await asyncio.wrap_future(LIMITS_READS.submit(read_unless_stale))
+            config, config_error, stored = await asyncio.get_running_loop().run_in_executor(
+                LIMITS_READS, _read_limits_sources, time.monotonic())
         except Exception:  # noqa: BLE001 - any store failure means the same here
             raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None

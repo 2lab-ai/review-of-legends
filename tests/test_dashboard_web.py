@@ -3613,25 +3613,6 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
 
-    def test_reads_run_on_their_own_threads_not_the_shared_pool(self) -> None:
-        # A read a page gave up on keeps its thread until the store answers: one of the limits'
-        # own two threads, never a worker another endpoint needs.
-        threads: list = []
-
-        class Recording(FakeDashboardStore):
-            def get_setting(self, key: str):
-                if key == "review_limits":
-                    threads.append(threading.current_thread().name)
-                return super().get_setting(key)
-
-        self.store = Recording()
-        client = self.make_client()
-        self.login(client)
-        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200)
-        self.assertEqual(len(threads), 1)
-        self.assertTrue(threads[0].startswith("rol-limits-read"), threads)
-        self.assertEqual(dashboard_web.LIMITS_READS._max_workers, 2)
-
     def test_a_write_answers_without_reading_the_config(self) -> None:
         # A config read that hangs or fails cannot keep a landed write from answering.
         client = self.make_client()
@@ -3644,55 +3625,85 @@ class ReviewLimitsSettingsTest(AppTestCase):
             self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "unknown"), deleted.text)
         self.assertEqual(loader.call_count, 0, "not a config read that failed quietly: none at all")
 
-    def test_stalled_limits_reads_queue_on_their_threads_and_never_delay_a_write(self) -> None:
-        client = self.make_client()
-        identity = self.login(client)
-        release = threading.Event()
-        entered: list = []
+    def _block_limits_reads(self):
+        """Block config loads on the limits threads until ``release`` is set; ``entered`` names
+        each thread that got in, ``stored`` each thread that read the store."""
+        release, entered, stored = threading.Event(), [], []
         real_load = svc.load_config
 
         def load(path):
             if threading.current_thread().name.startswith("rol-limits-read"):
                 entered.append(threading.current_thread().name)
-                release.wait(10)
+                release.wait(30)
             return real_load(path)
 
+        class Recording(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "review_limits":
+                    stored.append(threading.current_thread().name)
+                return super().get_setting(key)
+
+        self.store = Recording()
+        return release, entered, stored, mock.patch.object(svc, "load_config", side_effect=load)
+
+    def _wait_for(self, predicate, seconds: float = 5.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
+
+    def test_stalled_limits_reads_queue_on_their_two_threads_and_never_delay_a_write(self) -> None:
+        release, entered, stored, patch = self._block_limits_reads()
+        client = self.make_client()
+        identity = self.login(client)
         results: list = []
-
-        def get() -> None:
-            results.append(client.get("/api/settings/review-limits").status_code)
-
-        with mock.patch.object(svc, "load_config", side_effect=load):
-            readers = [threading.Thread(target=get) for _ in range(3)]
+        readers = [threading.Thread(target=lambda: results.append(client.get("/api/settings/review-limits").status_code))
+                   for _ in range(3)]
+        with patch:
             try:
                 for reader in readers[:2]:
                     reader.start()
-                for _ in range(200):
-                    if len(entered) == 2:
-                        break
-                    time.sleep(0.01)
-                self.assertEqual(len(entered), 2, "both limits threads are stalled in the config read")
+                self.assertTrue(self._wait_for(lambda: len(entered) == 2), "both limits threads stall in the config read")
                 readers[2].start()
                 time.sleep(0.2)
-                self.assertEqual(len(entered), 2, "a third read waits for a limits thread")
+                self.assertEqual(len(entered), 2, "a third read waits: there are two limits threads")
                 put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                                  headers=self.limits_headers(identity))
-                self.assertEqual(put.status_code, 200, "the write answers while the reads are stalled")
+                self.assertEqual(put.status_code, 200)
+                self.assertFalse(release.is_set())
+                self.assertTrue(all(reader.is_alive() for reader in readers[:2]),
+                                "the write answered while both reads were still held")
             finally:
                 release.set()
                 for reader in readers:
-                    if reader.is_alive() or reader.ident is not None:
-                        reader.join(timeout=10)
+                    reader.join(timeout=30)
         self.assertEqual(sorted(results), [200, 200, 200])
+        self.assertTrue(entered and all(name.startswith("rol-limits-read") for name in entered + stored), (entered, stored))
 
-    def test_a_read_that_waited_past_the_page_s_deadline_is_skipped(self) -> None:
+    def test_a_read_that_waited_in_the_queue_past_the_page_s_deadline_is_skipped(self) -> None:
+        release, entered, stored, patch = self._block_limits_reads()
         client = self.make_client()
         self.login(client)
-        with mock.patch.object(dashboard_web, "LIMITS_READ_STALE_SECONDS", -1), \
-                mock.patch.object(svc, "load_config", side_effect=AssertionError("a stale read ran")) as loader:
-            read = client.get("/api/settings/review-limits")
-        self.assertEqual(read.status_code, 503)
-        self.assertEqual(loader.call_count, 0)
+        results: list = []
+        readers = [threading.Thread(target=lambda: results.append(client.get("/api/settings/review-limits").status_code))
+                   for _ in range(3)]
+        with patch, mock.patch.object(dashboard_web, "LIMITS_READ_STALE_SECONDS", 0.3):
+            try:
+                for reader in readers[:2]:
+                    reader.start()
+                self.assertTrue(self._wait_for(lambda: len(entered) == 2))
+                readers[2].start()  # queued behind them
+                time.sleep(0.6)  # longer than the deadline, while it waits
+                release.set()
+                for reader in readers:
+                    reader.join(timeout=30)
+            finally:
+                release.set()
+        self.assertEqual(sorted(results), [200, 200, 503], "the queued read is skipped when its turn comes")
+        self.assertEqual(len(entered), 2, "the skipped read read neither the config")
+        self.assertEqual(len(stored), 2, "nor the store")
 
     def test_a_read_sees_an_override_set_while_it_read_the_config(self) -> None:
         # The GET reads the config first and the store after it: an override another admin sets

@@ -639,7 +639,8 @@ describe('review limits handlers', () => {
   });
 
   it('a save answered "unknown" or unreadably is not acknowledged, and its draft is not resent blind', async () => {
-    for (const answer of [{ source: 'unknown' }, {}]) {
+    // Unknown, unreadable, or with counts that disagree (400,000 as a number, 500,000 as digits).
+    for (const answer of [{ source: 'unknown' }, {}, { ...DASHBOARD, max_diff_chars: 400000, max_diff_chars_text: '500000' }]) {
       const { named, model, tree } = harness(DASHBOARD);
       typeAndSubmit(tree(), '500000');
       named('putReviewLimits')[0].resolve(answer);
@@ -914,6 +915,61 @@ describe('review limits handlers', () => {
     assert.match(model.notice, /^Limit saved. The next review attempt/);
   });
 
+  it('a save whose answer was lost keeps being checked until a read shows it', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    named('reviewLimits')[0].resolve(DASHBOARD); // still being written: the old value
+    await settle();
+    assert.equal(model.actionError.title, 'The change was not confirmed');
+    clickReload(tree()); // it has landed since
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    assert.equal(model.actionError, null, 'no stale "may still take effect" beside Saved');
+    assert.equal(findById(tree(), 'limits-save').textContent, 'Saved');
+  });
+
+  it('a lost save from the blank form, read back with no value known: not confirmed, no value claimed', async () => {
+    const { named, model, handlers, tree } = harness();
+    handlers.loadLimitSettings();
+    named('reviewLimits')[0].reject(CONFIG_DOWN());
+    await settle();
+    typeAndSubmit(tree(), '400000');
+    named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    named('reviewLimits')[1].reject(CONFIG_DOWN());
+    await settle();
+    const shown = tree().textContent;
+    assert.equal(model.actionError.title, 'The change was not confirmed');
+    assert.match(shown, /at most\s*not known/);
+    assert.doesNotMatch(shown, /in effect now is shown/);
+  });
+
+  it('a reset whose answer was lost: Use config waits for the read', async () => {
+    const { named, tree } = harness(DASHBOARD);
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    assert.equal(findById(tree(), 'limits-reset').disabled, true, 'the override shown may be gone or replaced');
+    assert.match(tree().textContent, /400,000 characters \(last known\)/);
+    named('reviewLimits')[0].resolve(DASHBOARD);
+    await settle();
+    assert.equal(findById(tree(), 'limits-reset').disabled, false);
+  });
+
+  it('a verification read whose counts disagree does not confirm a save', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 0, max_diff_chars_text: '500000' });
+    await settle();
+    assert.equal(model.notice, UNVERIFIED_NOTICE.save, 'not "the next review attempt reads up to…"');
+    assert.equal(model.draft, '500000');
+    assert.equal(model.limits.lastKnown, true);
+  });
+
   it('a reset whose answer was lost, read back still showing the override: not confirmed', async () => {
     const { named, model, tree } = harness(DASHBOARD);
     findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
@@ -923,17 +979,6 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.actionError.title, 'The change was not confirmed');
     assert.equal(model.notice, null);
-  });
-
-  it('a save answered with counts that disagree is not acknowledged', async () => {
-    const { named, model, tree } = harness(DASHBOARD);
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 400000, max_diff_chars_text: '500000' });
-    await settle();
-    assert.equal(model.notice, UNCONFIRMED_PENDING_NOTICE);
-    named('reviewLimits')[0].resolve(DASHBOARD);
-    await settle();
-    assert.match(model.notice, /^The server did not confirm the new limit/, 'not "another admin replaced it"');
   });
 
   it('a reset whose answer was lost, read back with the config unreadable: no claim, draft kept', async () => {

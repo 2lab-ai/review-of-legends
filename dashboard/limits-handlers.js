@@ -38,7 +38,7 @@ const readError = (title, detail = null) => ({ title, detail, recovery: 'Reload 
  *  it may still take effect (or may never have arrived). */
 const UNCONFIRMED_WRITE = {
   title: 'The change was not confirmed',
-  detail: 'Its answer never arrived, so it may still take effect. The limit in effect now is shown.',
+  detail: 'Its answer never arrived, so it may still take effect.',
   recovery: 'Reload to check again, or save again if it is still needed.',
   retryable: true,
 };
@@ -57,11 +57,15 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.limits = limits;
     // A write that got no answer ("cannot reach the server"): this read did reach it. If it
     // shows what the write asked for, nothing is left to say; if not, the write's outcome is
-    // unknown, which replaces the connection error. Nothing is claimed either way, and the
-    // draft stays.
+    // unknown (it may still land: later reads keep checking until one shows it, or a new
+    // write starts over). Nothing is claimed either way, and the draft stays.
     if (model.lostWrite) {
-      model.actionError = model.lostWrite(limits) ? null : UNCONFIRMED_WRITE;
-      model.lostWrite = null;
+      if (model.lostWrite(limits)) {
+        model.actionError = null;
+        model.lostWrite = null;
+      } else {
+        model.actionError = UNCONFIRMED_WRITE;
+      }
     }
     if (model.change) {
       const outcome = model.change.judge(limits);
@@ -190,6 +194,9 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
         model.lostWrite = saving === 'reset'
           ? (limits) => limits.source !== 'dashboard'
           : (limits) => outcome(limits, false).confirmed;
+        // What is on screen predates a write that may have landed: no reset (or blind save)
+        // against it until the read below shows what is in effect.
+        if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
       }
       model.saving = null;
       if (!error.status && getModel() === model) read(model);

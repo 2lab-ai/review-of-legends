@@ -19,8 +19,11 @@ function wholeNumber(value, fallback) {
 function count(value, digits) {
   const exact = wholeNumber(value, null);
   if (typeof digits === 'string' && /^[1-9]\d*$/.test(digits)) {
-    // Both given: where the number is exact, they must agree, or neither is believed.
-    return exact === null || String(exact) === digits ? digits : null;
+    // Both given: the digits decide only where the number cannot be exact (absent, or past
+    // 2**53, even Infinity); any other number must say the same, or neither is believed.
+    const beyondExact = value === undefined || value === null
+      || (typeof value === 'number' && value > Number.MAX_SAFE_INTEGER);
+    return beyondExact || String(exact) === digits ? digits : null;
   }
   return exact === null ? null : String(exact);
 }
