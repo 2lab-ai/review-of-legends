@@ -240,12 +240,19 @@ meta = os.lstat(directory)
 if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
     sys.exit("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)"
              % directory)
-# Before the shell opens it: opening a FIFO would block.
+# Before the shell opens it (opening a FIFO would block), and created 0600:
+# the shell would create it with its umask.
 try:
-    if not stat.S_ISREG(os.lstat(sys.argv[2]).st_mode):
-        sys.exit("%s is not a regular file" % sys.argv[2])
-except FileNotFoundError:
+    os.close(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+except FileExistsError:
     pass
+except OSError as exc:
+    sys.exit("cannot create the lock file %s: %s" % (sys.argv[2], exc))
+meta = os.lstat(sys.argv[2])
+if not stat.S_ISREG(meta.st_mode):
+    sys.exit("%s is not a regular file" % sys.argv[2])
+if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+    sys.exit("%s must be owned by this user and closed to others (mode 0600)" % sys.argv[2])
 ' "$LOCK_DIR" "$path" 2>&1)"; then
         err "$answer"
         return 1
@@ -359,7 +366,7 @@ replace_file() {
 }
 
 # Copy the installed plist to a new private file beside it, so it can go back,
-# and print that file's path ("none" when there is no plist). It must be a
+# and print that file's path (nothing when there is no plist). It must be a
 # regular file (a link would be cut by the rename), this user's, writable by
 # nobody else (launchd would not load it), and readable: it is opened without
 # following links and checked on that descriptor, and the copy is written
@@ -371,7 +378,6 @@ path = sys.argv[1]
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except FileNotFoundError:
-    print("none")
     sys.exit(0)
 except OSError as exc:
     if exc.errno == errno.ELOOP:
@@ -591,11 +597,10 @@ cmd_install() {
         err "$backup"
         return 1
     fi
-    [[ "$backup" != none ]] || backup=""
     # Published (in one step) before anything is unloaded: a write that fails
     # (a full or read-only disk, an immutable plist) leaves the job running.
     if ! publish_plist "$domain"; then
-        [[ -z "$backup" ]] || rm -f "$backup"
+        [[ -z "$backup" ]] || rm -f "$backup" || true
         return 1
     fi
     if ! boot_out "$LABEL"; then
@@ -610,7 +615,8 @@ cmd_install() {
         fi
         return 1
     fi
-    [[ -z "$backup" ]] || rm -f "$backup"
+    # Cleanup only: a copy that cannot be removed must not stop the restart.
+    [[ -z "$backup" ]] || rm -f "$backup" || true
 
     bootstrap_plist "$domain" || rc=$?
     if (( rc == 1 )) && [[ "$domain" == "$GUI_DOMAIN" ]]; then

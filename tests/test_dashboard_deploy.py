@@ -365,6 +365,10 @@ class ServiceShDomainTest(unittest.TestCase):
         (fake_bin / "sleep").write_text(
             '#!/bin/sh\nc=$(cat "$FAKE_LAUNCHD/clock"); echo $((c + ${1%%.*})) > "$FAKE_LAUNCHD/clock"\n', encoding="utf-8")
         (fake_bin / "sleep").chmod(0o755)
+        # "rm-fails": rm in LaunchAgents fails (a volume gone read-only).
+        (fake_bin / "rm").write_text('#!/bin/sh\ncase "$*" in *LaunchAgents*) [ -f "$FAKE_LAUNCHD/rm-fails" ] && exit 1 ;; esac\n'
+                                     'exec /bin/rm "$@"\n', encoding="utf-8")
+        (fake_bin / "rm").chmod(0o755)
         # monotonic_now runs python3 from PATH: the stand-in prints the simulated clock ("no-clock":
         # it cannot), and hands every other script (plist_domain's parser) to a real interpreter.
         (fake_bin / "python3").write_text(
@@ -469,6 +473,8 @@ class ServiceShDomainTest(unittest.TestCase):
         return self.service("start")
 
     def assert_started_in_user(self, result: subprocess.CompletedProcess) -> None:
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertTrue(self.is_loaded("user"))
         log = self.log()
         self.assertIn("bootstrap user/%d %s" % (self.uid, self.plist_file()), log, result.stdout + result.stderr)
         self.assertIn("kickstart -k user/%d/%s" % (self.uid, self.LABEL), log)
@@ -663,6 +669,7 @@ class ServiceShDomainTest(unittest.TestCase):
         self.loaded("user")
         locks = self.home / ".review-of-legends-locks"
         locks.mkdir(mode=0o700)
+        (locks / ("%s.lock" % self.LABEL)).touch(mode=0o600)  # as the installers create it
         with (locks / ("%s.lock" % self.LABEL)).open("a") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX)
             result = self.service("stop")
@@ -689,6 +696,7 @@ class ServiceShDomainTest(unittest.TestCase):
         self.plist_file().write_bytes(b"<!-- the running install's plist -->\n")
         locks = self.home / ".review-of-legends-locks"
         locks.mkdir(mode=0o700)
+        (locks / ("%s.lock" % self.LABEL)).touch(mode=0o600)  # as the installers create it
         with (locks / ("%s.lock" % self.LABEL)).open("a") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX)
             result = self.service("install")
@@ -939,6 +947,16 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertIn("is not a regular file", result.stdout + result.stderr)
         self.assertEqual([], self.log())
 
+    def test_the_lock_file_is_private(self) -> None:
+        # Created 0600 whatever the umask; an existing one open to others is refused.
+        self.service("stop")
+        lock = self.home / ".review-of-legends-locks" / ("%s.lock" % self.LABEL)
+        self.assertEqual(0o600, lock.stat().st_mode & 0o777)
+        lock.chmod(0o644)
+        result = self.service("stop")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("closed to others (mode 0600)", result.stdout + result.stderr)
+
     def test_a_failed_unload_keeps_the_installed_plist(self) -> None:
         # The new plist is published only once the old job is gone.
         self.service("install")  # no console login: user/
@@ -966,6 +984,13 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertEqual(1, len(copies))
         self.assertIn("the old plist is at %s" % copies[0], result.stdout + result.stderr)
         self.assertNotIn("<!-- recovery -->", copies[0].read_text(encoding="utf-8"))
+
+    def test_a_copy_that_cannot_be_removed_does_not_stop_the_restart(self) -> None:
+        self.service("install")  # no console login: user/
+        (self.state / "rm-fails").touch()
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        self.assertTrue(self.is_loaded("user"))
 
     def test_a_refused_bootstrap_that_launchctl_cannot_explain_takes_no_fallback(self) -> None:
         # Another process loads user/ at our gui/ bootstrap, and from then on user/ prints fail: gui/
@@ -1720,6 +1745,7 @@ class LaunchdDomainTest(unittest.TestCase):
         self.booted_out = False
         self.other_loader = False  # another process loads the label into user/ just before our bootstrap
         self.bootstrap_timeout = False  # launchctl bootstrap does not answer
+        self.bootstrap_spawn_fails = False  # launchctl bootstrap cannot be started (EAGAIN)
         self.bootstrap_timeouts = []  # the time limit of every bootstrap
         self.bootout_timeouts = []  # the time limit of every bootout
         self.reload_into_gui_at = None  # from this time on, the recovery job has the label loaded in gui/
@@ -1813,6 +1839,8 @@ class LaunchdDomainTest(unittest.TestCase):
                     self.loaded.discard(cmd[2])
         elif cmd[1] == "bootstrap":
             self.bootstrap_timeouts.append(timeout)
+            if self.bootstrap_spawn_fails:
+                raise OSError(errno.EAGAIN, "launchctl could not be started")
             if self.bootstrap_timeout:
                 # launchd took the job before the reply was lost.
                 self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
@@ -2134,8 +2162,8 @@ class LaunchdDomainTest(unittest.TestCase):
         script = ("import importlib.util, sys\n"
                   "spec = importlib.util.spec_from_file_location('installer', sys.argv[1])\n"
                   "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
-                  "mod.run(['/bin/sh', '-c', 'echo $$ > %s; exec /bin/sleep 60'], timeout=2)\n" % pid_file)
-        installer = subprocess.Popen([sys.executable, "-c", script, str(SCRIPT)])
+                  "mod.run(['/bin/sh', '-c', 'echo $$ > \"$1\"; exec /bin/sleep 60', 'sh', sys.argv[2]], timeout=2)\n")
+        installer = subprocess.Popen([sys.executable, "-c", script, str(SCRIPT), str(pid_file)])
         self.addCleanup(installer.wait)
         self.addCleanup(lambda: installer.poll() is None and installer.kill())
         deadline = time.monotonic() + 30
@@ -2166,6 +2194,61 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         completed = mod.run(["/bin/sh", "-c", "echo hi; exit 3"], check=False, capture=True, timeout=10)
         self.assertEqual((3, "hi\n", ["/bin/sh", "-c", "echo hi; exit 3"]), (completed.returncode, completed.stdout, completed.args))
+
+    def test_a_launchctl_that_cannot_start_is_not_a_refusal(self) -> None:
+        # The gui/ bootstrap never reached launchd: no fallback to user/, no rewrite.
+        self.bootstrap_spawn_fails = True
+        before = self.plist.read_bytes()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            self.restart(self.plist, mod.gui_domain())
+        self.assertIn("launchctl bootstrap %s could not run" % mod.gui_domain(), stderr.getvalue())
+        self.assertEqual(before, self.plist.read_bytes())
+        self.assertEqual([mod.gui_domain()], [cmd[2] for cmd in self.calls if cmd[1] == "bootstrap"])
+
+    def test_run_reports_a_command_that_cannot_start_and_decodes_cut_output(self) -> None:
+        with self.assertRaises(OSError):
+            mod.run([str(self.home / "no-such-launchctl")], timeout=5)
+        # Output cut inside a UTF-8 character: replaced, not an exception.
+        completed = mod.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes([0xe2, 0x82]))"],
+                            capture=True, timeout=10)
+        self.assertEqual("\ufffd", completed.stdout[-1])
+
+    def test_only_commands_with_a_time_limit_get_the_label_lock(self) -> None:
+        mod.hold_label_lock("x")
+        fd = mod._LABEL_LOCKS[str(mod.lock_dir() / "x.lock")]
+        check = [sys.executable, "-c", "import os, sys; os.fstat(int(sys.argv[1]))", str(fd)]
+        self.assertNotEqual(0, mod.run(check, check=False).returncode, "venv or pip left behind must not hold it")
+        self.assertEqual(0, mod.run(check, check=False, timeout=10).returncode)
+
+    def test_a_timed_command_keeps_the_lock_after_its_supervisor_is_killed(self) -> None:
+        # The lock reaches the command through the supervisor: with the installer's descriptor
+        # closed and the supervisor killed, the command still holds it until it ends.
+        mod.hold_label_lock("x")
+        lock = mod.lock_dir() / "x.lock"
+        started, release = self.home / "started", self.home / "release"
+        script = ("import os, pathlib, sys, time\n"
+                  "pathlib.Path(sys.argv[1]).write_text(str(os.getppid()))\n"
+                  "deadline = time.monotonic() + 60\n"
+                  "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
+                  "    time.sleep(0.05)\n")
+        child = threading.Thread(target=mod.run, args=([sys.executable, "-c", script, str(started), str(release)],),
+                                 kwargs={"check": False, "timeout": 60})
+        child.start()
+        self.addCleanup(child.join)
+        self.addCleanup(release.touch)
+        deadline = time.monotonic() + 30
+        while not (started.exists() and started.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(int(started.read_text()), signal.SIGKILL)  # the supervisor
+        child.join()
+        os.close(mod._LABEL_LOCKS.pop(str(lock)))  # the installer lets go
+        self.assertFalse(lock_is_free(lock), "the command keeps the lock")
+        release.touch()
+        free_by = time.monotonic() + 30
+        while not lock_is_free(lock) and time.monotonic() < free_by:
+            time.sleep(0.05)
+        self.assertTrue(lock_is_free(lock))
 
     def test_a_failed_unload_leaves_a_plist_another_process_replaced(self) -> None:
         # Another process writes its own plist while the old job drains past the deadline: the old
@@ -2253,32 +2336,6 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertFalse([cmd for cmd in self.calls if cmd[1] in ("bootout", "bootstrap")])
         self.plist.chmod(0o600)
         self.assertEqual(before, self.plist.read_bytes())
-
-    def test_a_command_the_installer_runs_keeps_its_label_lock(self) -> None:
-        # The lock's descriptor reaches the commands run() starts: one still running after this
-        # process lets go (is killed) holds the lock until it ends.
-        mod.hold_label_lock("x")
-        lock = mod.lock_dir() / "x.lock"
-        started, release = self.home / "started", self.home / "release"
-        script = ("import pathlib, sys, time\n"
-                  "pathlib.Path(sys.argv[1]).touch()\n"
-                  "deadline = time.monotonic() + 60\n"
-                  "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
-                  "    time.sleep(0.05)\n")
-        child = threading.Thread(target=mod.run, args=([sys.executable, "-c", script, str(started), str(release)],))
-        child.start()
-        self.addCleanup(child.join)
-        self.addCleanup(release.touch)
-        deadline = time.monotonic() + 30
-        while not started.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(started.exists(), "the command never started")
-        os.close(mod._LABEL_LOCKS.pop(str(lock)))  # this process lets go
-
-        self.assertFalse(lock_is_free(lock), "the running command keeps the lock")
-        release.touch()
-        child.join()
-        self.assertTrue(lock_is_free(lock))
 
     def test_uninstall_keeps_the_plist_when_the_job_does_not_leave(self) -> None:
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
@@ -2886,6 +2943,20 @@ class InstallFlowTest(unittest.TestCase):
         args = mod.build_parser().parse_args(["--root", str(self.root), "install", "--no-launchctl"])
         self.assertEqual(0, mod.cmd_install(args))
         self.assertEqual("Background", self._plist()["LimitLoadToSessionType"])
+
+    def test_install_without_launchctl_refuses_a_linked_plist(self) -> None:
+        # Not guessed over: the link would be replaced by a gui/ plist.
+        self.runner.gui = False
+        self.assertEqual(0, self._install())
+        target = self.home / "managed.plist"
+        mod.plist_path().rename(target)
+        mod.plist_path().symlink_to(target)
+        args = mod.build_parser().parse_args(["--root", str(self.root), "install", "--no-launchctl"])
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            mod.cmd_install(args)
+        self.assertIn("is not a regular file", stderr.getvalue())
+        self.assertTrue(mod.plist_path().is_symlink())
 
     def test_install_fails_when_job_never_reaches_running(self) -> None:
         # No credentials are provisioned in this tmp home, so the failure must

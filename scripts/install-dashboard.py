@@ -193,8 +193,9 @@ def fail(message: str) -> "NoReturn":  # type: ignore[valid-type]
 
 
 #: Runs argv[3:] for at most argv[1] seconds with the descriptors listed in
-#: argv[2] (the label locks), killing it (SIGKILL) at the limit and exiting 124.
-#: A process of its own: the limit still holds after the installer is killed.
+#: argv[2] (the label locks), killing it (SIGKILL) at the limit and exiting 124;
+#: a command that cannot be started at all exits 125. A process of its own: the
+#: limit still holds after the installer is killed.
 _WITHIN = (
     "import subprocess, sys\n"
     "fds = tuple(int(fd) for fd in sys.argv[2].split(',') if fd)\n"
@@ -202,19 +203,24 @@ _WITHIN = (
     "    sys.exit(subprocess.run(sys.argv[3:], timeout=float(sys.argv[1]), pass_fds=fds).returncode)\n"
     "except subprocess.TimeoutExpired:\n"
     "    sys.exit(124)\n"
+    "except OSError as exc:\n"
+    "    print(exc, file=sys.stderr)\n"
+    "    sys.exit(125)\n"
 )
 
 
 def run(
     cmd: Sequence[str], check: bool = True, capture: bool = False, timeout: Optional[float] = None
 ) -> subprocess.CompletedProcess:
-    """Thin ``subprocess.run`` wrapper so tests can patch one seam. The command
-    inherits the label locks this process holds (hold_label_lock): a launchctl
-    call still running after this process is killed keeps the lock until it
-    ends. A command with a ``timeout`` runs under _WITHIN, which enforces it
-    even then; past it, this raises ``subprocess.TimeoutExpired``."""
+    """Thin ``subprocess.run`` wrapper so tests can patch one seam. A command
+    with a ``timeout`` (every launchctl call) runs under _WITHIN, which
+    enforces it even after this process is killed, and inherits the label
+    locks this process holds (hold_label_lock), so such a call keeps the lock
+    until it ends. Past the limit this raises ``subprocess.TimeoutExpired``; a
+    command that cannot be started raises OSError. Commands without a limit
+    (venv and pip) get no lock: one left behind must not hold it."""
     cmd = list(cmd)
-    locks = tuple(_LABEL_LOCKS.values())
+    locks = tuple(_LABEL_LOCKS.values()) if timeout is not None else ()
     argv = cmd
     if timeout is not None:
         argv = [sys.executable, "-I", "-c", _WITHIN, str(timeout), ",".join(str(fd) for fd in locks)] + cmd
@@ -222,6 +228,7 @@ def run(
         argv,
         check=False,
         text=True,
+        errors="replace",  # output cut off inside a character must not raise
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
         timeout=None if timeout is None else timeout + 10,  # only if the supervisor itself hangs
@@ -229,6 +236,8 @@ def run(
     )
     if timeout is not None and completed.returncode == 124:
         raise subprocess.TimeoutExpired(cmd, timeout)
+    if timeout is not None and completed.returncode == 125:
+        raise OSError(errno.EAGAIN, "%s could not be started: %s" % (cmd[0], (completed.stdout or "").strip()))
     completed.args = cmd
     if check:
         completed.check_returncode()
@@ -482,18 +491,16 @@ def ensure_venv(root: Path, version: str, base_dir: Path, python: Path) -> Path:
     return venv_dir
 
 
+def _no_follow(name: str, flags: int) -> int:
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def read_plist_file(path: Path) -> bytes:
     """``path``'s bytes, read without following a link and without blocking: a
     FIFO or anything else that is not a regular file raises OSError."""
-    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+    with open(str(path), "rb", opener=_no_follow) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(path))
-        handle = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-    with handle:
         return handle.read()
 
 
@@ -991,6 +998,8 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
                         timeout=BOOTSTRAP_SECONDS)
     except subprocess.TimeoutExpired:
         fail("launchctl bootstrap %s did not answer within %ds" % (target, BOOTSTRAP_SECONDS))
+    except OSError as exc:  # never reached launchd: not a refusal, no fallback
+        fail("launchctl bootstrap %s could not run: %s" % (target, exc))
     if completed.returncode != 0:
         # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
         presence = label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS)
@@ -1033,23 +1042,17 @@ def save_plist(destination: Path) -> Optional[Path]:
         if not stat.S_ISREG(meta.st_mode):
             fail("%s is not a regular file; put the plist itself there before installing" % destination)
         fail("%s must be owned by this user and writable by nobody else; fix it before installing" % destination)
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            data = handle.read()
-        except OSError as exc:
-            fail("cannot keep a copy of %s: %s" % (destination, exc))
+    copy = None
     try:
-        fd, name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
+        with os.fdopen(fd, "rb") as source, tempfile.NamedTemporaryFile(
+                dir=str(destination.parent), prefix=".dashboard-plist.", delete=False) as copy:
+            shutil.copyfileobj(source, copy)
     except OSError as exc:
+        if copy is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(copy.name)
         fail("cannot keep a copy of %s: %s" % (destination, exc))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-    except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(name)
-        fail("cannot keep a copy of %s: %s" % (destination, exc))
-    return Path(name)
+    return Path(copy.name)
 
 
 def restore_plist(destination: Path, intended: bytes, saved: Optional[Path]) -> None:
@@ -1143,6 +1146,8 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         run(["launchctl", "kickstart", "-k", "%s/%s" % (target_domain, LABEL)], timeout=BOOTSTRAP_SECONDS)
     except subprocess.TimeoutExpired:
         fail("launchctl kickstart %s/%s did not answer within %ds" % (target_domain, LABEL, BOOTSTRAP_SECONDS))
+    except OSError as exc:
+        fail("launchctl kickstart %s/%s could not run: %s" % (target_domain, LABEL, exc))
 
 
 # ------------------------------------------------------------------ preflight
@@ -1459,7 +1464,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     destination = plist_path()
     live_venv = plist_venv(destination)  # read before the new plist replaces it
     loaded = None if args.no_launchctl else loaded_venv(LABEL)
-    # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for.
+    # --no-launchctl (a preflight on the live host) keeps the domain the plist was written for;
+    # it may repair a plist that does not parse, but a link or a FIFO is refused, not guessed over.
+    if args.no_launchctl and (destination.is_symlink() or (destination.exists() and not destination.is_file())):
+        fail("%s is not a regular file (a symbolic link?); put the plist itself there before installing" % destination)
     target = plist_domain(destination, lenient=True) if args.no_launchctl else domain(LABEL, strict=True)
     spec = build_plist(root, venv_dir, settings_file, target)
 
