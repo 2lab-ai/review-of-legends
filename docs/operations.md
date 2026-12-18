@@ -1801,16 +1801,17 @@ dashboard plist is installed but the tree has no installer), stops there instead
 daemon). The lock belongs to the open lock file: `service.sh` keeps it open on descriptor 9 while
 the shell runs, the dashboard installer while it runs, and both hand it on to the `launchctl` calls
 they start, so a call still running after its installer is killed keeps the lock until it ends; each
-such call runs under a `python3` process of its own that still kills it at its time limit then
-(commands without a time limit, such as building the dashboard's venv, do not get the lock). The
-installers read the plist without following a link or blocking (a FIFO there counts as not theirs).
-Before install or start unloads a working job, launchctl must answer for it in both domains (loaded,
-or not found); otherwise nothing is written or unloaded. Install publishes its new plist (a private
-temporary file, then one rename) before it unloads anything, so a write that fails (a full or
-read-only disk, an immutable plist, a directory at the path) leaves the job running, and so does an
-installed plist it could not safely put back: one it cannot read, a symbolic link (the rename would
-cut it), or one that is not the user's or that others can write. If the old job then does not leave,
-the plist that was there goes back (it was copied beside it first, checked on the descriptor it was
+such call runs under a `python3` process of its own that still kills it at its time limit then, or
+when the installer is interrupted (commands without a time limit, such as building the dashboard's
+venv, do not get the lock). The installers read the plist without following a link or blocking (a
+FIFO there counts as not theirs). Before install or start unloads a working job, launchctl must
+answer for it in both domains (loaded, or not found); otherwise nothing is written or unloaded.
+Install publishes its new plist (a private temporary file, then one rename) before it unloads
+anything, so a write that fails (a full or read-only disk, an immutable plist, a directory at the
+path) leaves the job running, and so does an installed plist it could not safely put back: one it
+cannot read, a symbolic link or a file with other hard links (the rename would cut them), or one
+that is not the user's or that others can write. If the old job then does not leave, the plist that
+was there goes back with its mode (it was copied beside it first, checked on the descriptor it was
 read from), unless another process has replaced the new one meanwhile: then the copy stays where it
 is and the error says where. `install --no-launchctl` touches no job and may rewrite a plist it
 cannot read. Every install, stop and uninstall first unloads the job from both domains (each
@@ -1822,17 +1823,17 @@ than 10 of them (`python3`'s `subprocess` kills it with SIGKILL at the limit, an
 says nothing else). Only launchctl's own "not found" ends the wait; a `launchctl print` that fails
 or hangs keeps it waiting, and at the deadline the install fails without bootstrapping. Each
 `bootstrap` may take 30 seconds; one that does not answer fails the install with no fallback (it may
-still land). The installers assume that no other process loads these labels or writes their plists
-while they run, and do not compete with one: if launchd refuses the bootstrap because another
-process (a host's own recovery job, say) loaded the label meanwhile, the install fails and leaves
-that job as it is; if the plist is not the one the install wrote once launchd has read it, the
-install unloads the job launchd loaded from it and fails; the fallback to `user/<uid>` rewrites the
-plist only while it is still the install's own. A job loaded again during the wait cannot be told
-apart from the one draining: the install then fails after the 60 seconds. A host that runs such a
-recovery job should keep it off the labels while a deploy runs, and run the deploy again after such
-a failure. A restart checks that its target domain exists before it unloads anything. The drain
-below counts the daemon as running when it runs in either domain, and a deployment's verify step
-should look for it in both.
+still land), and so does a `launchctl` that cannot be started at all (it never reached launchd). The
+installers assume that no other process loads these labels or writes their plists while they run,
+and do not compete with one: if launchd refuses the bootstrap because another process (a host's own
+recovery job, say) loaded the label meanwhile, the install fails and leaves that job as it is; if
+the plist is not the one the install wrote once launchd has read it, the install unloads the job
+launchd loaded from it and fails; the fallback to `user/<uid>` rewrites the plist only while it is
+still the install's own. A job loaded again during the wait cannot be told apart from the one
+draining: the install then fails after the 60 seconds. A host that runs such a recovery job should
+keep it off the labels while a deploy runs, and run the deploy again after such a failure. A restart
+checks that its target domain exists before it unloads anything. The drain below counts the daemon
+as running when it runs in either domain, and a deployment's verify step should look for it in both.
 
 A deployment repository can automate the steps: pin a released commit of this repository, copy its
 own `config/reviewer.json` and `config/deploy.env` over the tree, run the test suite with the

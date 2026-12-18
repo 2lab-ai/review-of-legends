@@ -141,6 +141,11 @@ def within(seconds: int):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _kill_quietly(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
 def make_tree(root: Path, version: str = "deploy-main-20260911055934-2252e94") -> Path:
     (root / "code_review_service").mkdir(parents=True, exist_ok=True)
     (root / "config").mkdir(parents=True, exist_ok=True)
@@ -289,6 +294,10 @@ case "$1" in
   bootout)
     # With "slow-exit" holding N, the job keeps running its SIGTERM handler for N simulated
     # seconds. Only the stand-in sleep (and a stalled print) moves the clock.
+    # "bootout-stall" holding gui or user: a bootout there hangs until its limit cuts it off.
+    if [ -f "$state/bootout-stall" ] && [ "${2%%/*}" = "$(cat "$state/bootout-stall")" ]; then
+      echo $(( $(cat "$state/clock") + ${FAKE_PROBE_LIMIT:-0} )) > "$state/clock"; echo "launchctl did not answer"; exit 124
+    fi
     touch "$state/booted-out"
     echo "bootout $(lock_check "${2##*/}")" >> "$state/lock-seen"
     # "replace-plist-at-bootout": another process writes its own plist meanwhile.
@@ -378,7 +387,10 @@ class ServiceShDomainTest(unittest.TestCase):
             # cuts off a stand-in that answers at once.
             # replace_file ("mv-fails": the rename onto the plist fails, as on an immutable plist).
             ' *"os.replace(sys.argv[1], sys.argv[2])"*) [ -f "$FAKE_LAUNCHD/mv-fails" ] && exit 1; exec PYTHON "$@" ;;'
-            ' *"subprocess.run(sys.argv[2:]"*) lim="${4%%.*}"; a1=$1; a2=$2; a3=$3; shift 4;'
+            # "spawn-fails": the wrapper cannot start launchctl bootstrap (EAGAIN).
+            ' *"subprocess.run(sys.argv[2:]"*) if [ -f "$FAKE_LAUNCHD/spawn-fails" ] && [ "$6" = bootstrap ]; then'
+            ' echo "launchctl could not be started: [Errno 35] Resource temporarily unavailable"; exit 125; fi;'
+            ' lim="${4%%.*}"; a1=$1; a2=$2; a3=$3; shift 4;'
             ' FAKE_PROBE_LIMIT=$lim exec PYTHON "$a1" "$a2" "$a3" "$((lim * 10))" "$@" ;;'
             ' *) exec PYTHON "$@" ;; esac\n'.replace("PYTHON", '"%s"' % sys.executable), encoding="utf-8")
         (fake_bin / "python3").chmod(0o755)
@@ -884,6 +896,41 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertIn("writable by nobody else", result.stdout + result.stderr)
         self.assertFalse([line for line in self.log() if line.startswith("bootout ")])
 
+    def test_a_plist_with_other_hard_links_is_refused_before_the_unload(self) -> None:
+        # The rename would cut it off from its other name.
+        self.loaded("user")
+        managed = self.home / "managed.plist"
+        managed.write_bytes(b"<!-- managed elsewhere -->\n")
+        self.plist_file().parent.mkdir(parents=True)
+        os.link(str(managed), str(self.plist_file()))
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("has other hard links", result.stdout + result.stderr)
+        self.assertFalse([line for line in self.log() if line.startswith("bootout ")])
+
+    def test_a_launchctl_that_cannot_start_is_not_a_refusal(self) -> None:
+        # The gui/ bootstrap never reached launchd: no fallback to user/, no rewrite.
+        (self.state / "gui").touch()
+        (self.state / "spawn-fails").touch()
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("launchctl bootstrap gui/%d could not run" % self.uid, result.stdout + result.stderr)
+        self.assertNotIn("LimitLoadToSessionType", self.plist(), "not rewritten for user/")
+        self.assertFalse([line for line in self.log() if line.startswith("kickstart ")])
+
+    def test_a_bootout_that_does_not_answer_still_unloads_the_other_domain(self) -> None:
+        # The gui/ bootout hangs and is cut off; the user/ one is still sent, and the bootstrap waits
+        # for the daemon to drain there.
+        (self.state / "gui").touch()
+        self.loaded("user")
+        (self.state / "slow-exit").write_text("8\n", encoding="utf-8")
+        (self.state / "bootout-stall").write_text("gui", encoding="utf-8")
+        result = self.service("install")
+        self.assertIn("Service installed and started", result.stdout, result.stdout + result.stderr)
+        self.assertIn("bootout user/%d/%s" % (self.uid, self.LABEL), self.log())
+        self.assertEqual(1, sum(1 for line in self.log() if line.startswith("bootstrap ")))
+        self.assertGreaterEqual(self.clock(), 10 + 8, "the bootstrap waited for the drain")
+
     @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
     def test_a_plist_that_cannot_be_read_is_not_replaced(self) -> None:
         # The directory would let the rename replace it, but it could not be put back.
@@ -961,12 +1008,14 @@ class ServiceShDomainTest(unittest.TestCase):
         # The new plist is published only once the old job is gone.
         self.service("install")  # no console login: user/
         self.plist_file().write_bytes(self.plist_file().read_bytes() + b"<!-- installed -->\n")
+        self.plist_file().chmod(0o644)  # readable by a monitoring account, say
         before = self.plist_file().read_bytes()
         (self.state / "slow-exit").write_text("75\n", encoding="utf-8")
         result = self.service("install")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("still loaded 60s after launchctl bootout", result.stdout + result.stderr)
         self.assertEqual(before, self.plist_file().read_bytes())
+        self.assertEqual(0o644, self.plist_file().stat().st_mode & 0o777, "it goes back with its mode")
         self.assertEqual([], list(self.plist_file().parent.glob(".%s.*" % self.LABEL)), "the staged file is removed")
 
     def test_a_failed_unload_leaves_a_plist_another_process_replaced(self) -> None:
@@ -1045,6 +1094,17 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertEqual(124, result.returncode)
         self.assertNotIn("Could not find service", result.stdout + result.stderr)
         self.assertIn("did not answer within 1 s", result.stdout)
+
+    def test_a_launchctl_that_cannot_start_exits_125_with_its_own_line(self) -> None:
+        function = re.search(r"(?ms)^launchctl_within\(\) \{.*?^\}$", (self.root / "service.sh").read_text(encoding="utf-8"))
+        only_python = Path(self.tmp.name) / "only-python"
+        only_python.mkdir()
+        (only_python / "python3").symlink_to(sys.executable)
+        result = subprocess.run([shutil.which("bash"), "-c", function.group(0) + "\nlaunchctl_within 5 print x"],
+                                env=dict(os.environ, PATH=str(only_python)), capture_output=True, text=True,
+                                timeout=20, check=False)
+        self.assertEqual(125, result.returncode, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.startswith("launchctl could not be started:"), result.stdout)
 
     def test_the_clock_is_shared_between_processes(self) -> None:
         # monotonic_now runs a new python3 each time: two readings 1.2 s apart must differ by at
@@ -2049,15 +2109,52 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertEqual(2, len([cmd for cmd in self.calls if cmd[1] == "bootout"]), "only the first unload")
 
     def test_a_probe_goes_through_run_with_its_time_limit(self) -> None:
-        # The real run(): the limit reaches subprocess.run, and a cut-off or unstartable launchctl
-        # is "unknown".
-        with mock.patch.object(mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("launchctl", 7)) as stub:
-            self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 7))
-        argv = stub.call_args.args[0]
-        self.assertEqual(["-c", mod._WITHIN, "7"], argv[2:5], "the limit goes to the supervisor")
-        self.assertEqual(["launchctl", "print"], argv[6:8])
-        with mock.patch.object(mod.subprocess, "run", side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable")):
-            self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 7))
+        # The real run() and supervisor: a launchctl that prints "Could not find service" and then
+        # hangs is cut off at the limit and is "unknown", never "absent"; one that cannot be started
+        # is "unknown" too.
+        stand_in = self.home / "bin"
+        stand_in.mkdir()
+        (stand_in / "launchctl").write_text("#!/bin/sh\necho 'Could not find service'\nexec /bin/sleep 30\n", encoding="utf-8")
+        (stand_in / "launchctl").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": "%s:%s" % (stand_in, os.environ.get("PATH", ""))}):
+            started = time.monotonic()
+            self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 1))
+            self.assertLess(time.monotonic() - started, 10)
+        empty = self.home / "empty"
+        empty.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": str(empty)}):
+            self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 5))
+
+    def test_a_status_125_from_launchctl_itself_is_a_result(self) -> None:
+        # launchctl can return 125 ("Domain does not support specified action"): without the
+        # supervisor's own line, that is launchctl's answer, not a failure to start.
+        stand_in = self.home / "bin125"
+        stand_in.mkdir()
+        (stand_in / "launchctl").write_text("#!/bin/sh\necho 'Domain does not support specified action'\nexit 125\n",
+                                            encoding="utf-8")
+        (stand_in / "launchctl").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": "%s:%s" % (stand_in, os.environ.get("PATH", ""))}):
+            completed = mod.run(["launchctl", "bootstrap", "gui/1", "x"], check=False, capture=True, timeout=10)
+        self.assertEqual(125, completed.returncode)
+
+    def test_a_fifo_at_the_lock_path_does_not_block_stop(self) -> None:
+        lock = mod.lock_dir() / ("%s.lock" % mod.LABEL)
+        lock.parent.mkdir(mode=0o700)
+        os.mkfifo(str(lock))
+        stderr = io.StringIO()
+        with within(20), self.clocked(), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            mod.cmd_stop(mod.build_parser().parse_args(["--root", "/tmp", "stop"]))
+        self.assertIn("cannot open the lock file", stderr.getvalue())
+        self.assertEqual([], self.calls)
+
+    def test_a_plist_with_other_hard_links_is_refused_before_the_unload(self) -> None:
+        self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
+        os.link(str(self.plist), str(self.home / "managed.plist"))
+        stderr = io.StringIO()
+        with self.clocked(), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            mod.bootstrap_job(self.plist, mod.user_domain(), {"Label": mod.LABEL, "ProgramArguments": ["/usr/bin/true"]})
+        self.assertIn("has other hard links", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.calls if cmd[1] in ("bootout", "bootstrap")])
 
     def test_a_bootstrap_that_does_not_answer_fails_without_the_fallback(self) -> None:
         self.bootstrap_timeout = True
@@ -2155,37 +2252,40 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertIn("was replaced by another process during the install", stderr.getvalue())
         self.assertNotIn("%s/%s" % (mod.user_domain(), mod.LABEL), self.loaded)
 
-    def test_a_launchctl_call_stays_bounded_after_the_installer_is_killed(self) -> None:
+    def test_a_launchctl_call_stays_bounded_after_the_installer_is_killed_or_interrupted(self) -> None:
         # run() hands a command with a time limit to a supervisor process of its own: when the
-        # installer dies, the command is still killed at the limit (and lets go of the lock).
-        pid_file = self.home / "pid"
-        script = ("import importlib.util, sys\n"
-                  "spec = importlib.util.spec_from_file_location('installer', sys.argv[1])\n"
-                  "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
-                  "mod.run(['/bin/sh', '-c', 'echo $$ > \"$1\"; exec /bin/sleep 60', 'sh', sys.argv[2]], timeout=2)\n")
-        installer = subprocess.Popen([sys.executable, "-c", script, str(SCRIPT), str(pid_file)])
-        self.addCleanup(installer.wait)
-        self.addCleanup(lambda: installer.poll() is None and installer.kill())
-        deadline = time.monotonic() + 30
-        while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        pid = int(pid_file.read_text())
-
-        def reap() -> None:
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
-
-        self.addCleanup(reap)
-        installer.kill()  # the installer only
-        gone_by = time.monotonic() + 20
-        while time.monotonic() < gone_by:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        with self.assertRaises(ProcessLookupError, msg="the command outlived its limit"):
-            os.kill(pid, 0)
+        # installer is killed (SIGKILL) or interrupted (SIGINT, a KeyboardInterrupt in it), the
+        # command is still killed at the limit, and lets go of the lock.
+        for sig in (signal.SIGKILL, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                pid_file = self.home / ("pid-%s" % sig.name)
+                # SIGINT raises KeyboardInterrupt even where the test runner itself ignores it (a
+                # background job inherits SIG_IGN).
+                script = ("import importlib.util, signal, sys\n"
+                          "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                          "spec = importlib.util.spec_from_file_location('installer', sys.argv[1])\n"
+                          "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                          "mod.run(['/bin/sh', '-c', 'echo $$ > \"$1\"; exec /bin/sleep 60', 'sh', sys.argv[2]], timeout=2)\n")
+                installer = subprocess.Popen([sys.executable, "-c", script, str(SCRIPT), str(pid_file)],
+                                             stderr=subprocess.DEVNULL)
+                self.addCleanup(installer.wait)
+                self.addCleanup(lambda proc=installer: proc.poll() is None and proc.kill())
+                deadline = time.monotonic() + 30
+                while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                pid = int(pid_file.read_text())
+                self.addCleanup(_kill_quietly, pid)
+                os.kill(installer.pid, sig)  # the installer only
+                installer.wait(timeout=20)
+                gone_by = time.monotonic() + 20
+                while time.monotonic() < gone_by:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError, msg="the command outlived its limit"):
+                    os.kill(pid, 0)
 
     def test_run_raises_timeout_past_the_limit_and_returns_the_command_otherwise(self) -> None:
         started = time.monotonic()
@@ -2913,10 +3013,12 @@ class InstallFlowTest(unittest.TestCase):
     def test_a_failed_unload_keeps_the_installed_plist(self) -> None:
         self.assertEqual(0, self._install())
         mod.plist_path().write_bytes(mod.plist_path().read_bytes() + b"<!-- installed -->\n")
+        mod.plist_path().chmod(0o644)  # readable by a monitoring account, say
         before = mod.plist_path().read_bytes()
         with mock.patch.object(mod, "boot_out", side_effect=SystemExit(1)), self.assertRaises(SystemExit):
             self._install()
         self.assertEqual(before, mod.plist_path().read_bytes(), "the plist is published only after the unload")
+        self.assertEqual(0o644, mod.plist_path().stat().st_mode & 0o777, "it goes back with its mode")
 
     def test_install_keeps_a_dashboard_loaded_only_in_user_while_a_console_login_exists(self) -> None:
         self.runner.unloaded.add("%s/%s" % (mod.gui_domain(), mod.LABEL))  # loaded in user/ only

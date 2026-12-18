@@ -193,9 +193,11 @@ def fail(message: str) -> "NoReturn":  # type: ignore[valid-type]
 
 
 #: Runs argv[3:] for at most argv[1] seconds with the descriptors listed in
-#: argv[2] (the label locks), killing it (SIGKILL) at the limit and exiting 124;
-#: a command that cannot be started at all exits 125. A process of its own: the
-#: limit still holds after the installer is killed.
+#: argv[2] (the label locks), killing it (SIGKILL) at the limit and exiting 124.
+#: A command that cannot be started at all exits 125 after printing
+#: CANNOT_START. A process of its own: the limit still holds after the
+#: installer is killed or interrupted (run() leaves it running then).
+CANNOT_START = "command could not be started:"
 _WITHIN = (
     "import subprocess, sys\n"
     "fds = tuple(int(fd) for fd in sys.argv[2].split(',') if fd)\n"
@@ -204,9 +206,9 @@ _WITHIN = (
     "except subprocess.TimeoutExpired:\n"
     "    sys.exit(124)\n"
     "except OSError as exc:\n"
-    "    print(exc, file=sys.stderr)\n"
+    "    print(%r, exc, file=sys.stderr)\n"
     "    sys.exit(125)\n"
-)
+) % CANNOT_START
 
 
 def run(
@@ -218,26 +220,40 @@ def run(
     locks this process holds (hold_label_lock), so such a call keeps the lock
     until it ends. Past the limit this raises ``subprocess.TimeoutExpired``; a
     command that cannot be started raises OSError. Commands without a limit
-    (venv and pip) get no lock: one left behind must not hold it."""
+    (venv and pip) get no lock: one left behind must not hold it. If this
+    process is interrupted (Ctrl-C) while a timed command runs, the
+    supervisor is left to finish: it still kills the command at the limit."""
     cmd = list(cmd)
     locks = tuple(_LABEL_LOCKS.values()) if timeout is not None else ()
     argv = cmd
     if timeout is not None:
         argv = [sys.executable, "-I", "-c", _WITHIN, str(timeout), ",".join(str(fd) for fd in locks)] + cmd
-    completed = subprocess.run(
+    process = subprocess.Popen(
         argv,
-        check=False,
         text=True,
         errors="replace",  # output cut off inside a character must not raise
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
-        timeout=None if timeout is None else timeout + 10,  # only if the supervisor itself hangs
         pass_fds=locks,
     )
+    try:
+        output, _ = process.communicate(timeout=None if timeout is None else timeout + 10)
+    except subprocess.TimeoutExpired:  # only if the supervisor itself hangs
+        process.kill()
+        process.communicate()
+        raise subprocess.TimeoutExpired(cmd, timeout) from None
+    except BaseException:
+        if timeout is None:  # as subprocess.run does; a supervisor finishes on its own
+            process.kill()
+            process.wait()
+        raise
+    completed = subprocess.CompletedProcess(cmd, process.returncode, output, None)
     if timeout is not None and completed.returncode == 124:
         raise subprocess.TimeoutExpired(cmd, timeout)
-    if timeout is not None and completed.returncode == 125:
-        raise OSError(errno.EAGAIN, "%s could not be started: %s" % (cmd[0], (completed.stdout or "").strip()))
+    # 125 is also a status launchctl can return: only the supervisor's own line
+    # (or, uncaptured, the status alone) means the command never started.
+    if timeout is not None and completed.returncode == 125 and (output is None or CANNOT_START in output):
+        raise OSError(errno.EAGAIN, "%s could not be started: %s" % (cmd[0], (output or "").strip()))
     completed.args = cmd
     if check:
         completed.check_returncode()
@@ -1037,16 +1053,22 @@ def save_plist(destination: Path) -> Optional[Path]:
         # It could still be replaced, and then not put back.
         fail("cannot keep a copy of %s: %s" % (destination, exc))
     meta = os.fstat(fd)
-    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+    problem = None
+    if not stat.S_ISREG(meta.st_mode):
+        problem = "%s is not a regular file; put the plist itself there before installing" % destination
+    elif meta.st_nlink > 1:  # the rename would cut it off from its other names
+        problem = "%s has other hard links; put a plist of its own there before installing" % destination
+    elif meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+        problem = "%s must be owned by this user and writable by nobody else; fix it before installing" % destination
+    if problem:
         os.close(fd)
-        if not stat.S_ISREG(meta.st_mode):
-            fail("%s is not a regular file; put the plist itself there before installing" % destination)
-        fail("%s must be owned by this user and writable by nobody else; fix it before installing" % destination)
+        fail(problem)
     copy = None
     try:
         with os.fdopen(fd, "rb") as source, tempfile.NamedTemporaryFile(
                 dir=str(destination.parent), prefix=".dashboard-plist.", delete=False) as copy:
             shutil.copyfileobj(source, copy)
+            os.fchmod(copy.fileno(), stat.S_IMODE(meta.st_mode))  # what goes back keeps its mode
     except OSError as exc:
         if copy is not None:
             with contextlib.suppress(OSError):

@@ -158,7 +158,8 @@ monotonic_now() {
 # subprocess.run kills launchctl (SIGKILL, which it cannot ignore) at the
 # limit. Its output (stdout and stderr together) is passed on only when it
 # finished: a probe cut off says only that, so a partial "Could not find
-# service" cannot pass for an answer. launchctl gets the label lock's
+# service" cannot pass for an answer. A launchctl that cannot be started at
+# all exits 125 with a line saying so. launchctl gets the label lock's
 # descriptor (9, take_label_lock) when it is open: a call still running after
 # this shell is killed keeps the lock until it ends.
 launchctl_within() {
@@ -175,6 +176,9 @@ try:
 except subprocess.TimeoutExpired:
     print("launchctl did not answer within %s s" % sys.argv[1])
     sys.exit(124)
+except OSError as exc:
+    print("launchctl could not be started: %s" % exc)
+    sys.exit(125)
 sys.stdout.buffer.write(done.stdout)
 sys.exit(done.returncode)
 ' "$1" launchctl "${@:2}"
@@ -325,8 +329,14 @@ boot_out() {
 # launchd loaded from it is unloaded again).
 BOOTSTRAP_SECONDS=30
 bootstrap_plist() {
-    local rc=0
-    launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
+    local rc=0 out
+    out="$(launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" 2>&1)" || rc=$?
+    [[ -z "$out" ]] || echo "$out"
+    # Never reached launchd: not a refusal, so no fallback.
+    if (( rc == 125 )) && [[ "$out" == "launchctl could not be started:"* ]]; then
+        err "launchctl bootstrap $1 could not run"
+        return 2
+    fi
     if (( rc == 124 )); then
         err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
         return 2
@@ -369,11 +379,12 @@ replace_file() {
 # and print that file's path (nothing when there is no plist). It must be a
 # regular file (a link would be cut by the rename), this user's, writable by
 # nobody else (launchd would not load it), and readable: it is opened without
-# following links and checked on that descriptor, and the copy is written
-# through the descriptor mkstemp made. Fails, saying why, otherwise.
+# following links and checked on that descriptor (a hard link would be cut by
+# the rename too), and the copy, with the plist's mode, is written through the
+# descriptor its temporary file was made with. Fails, saying why, otherwise.
 save_plist() {
     python3 -I -c '
-import errno, os, stat, sys, tempfile
+import errno, os, shutil, stat, sys, tempfile
 path = sys.argv[1]
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -388,20 +399,21 @@ if stat.S_ISDIR(meta.st_mode):
     sys.exit("%s is a directory; remove it before installing" % path)
 if not stat.S_ISREG(meta.st_mode):
     sys.exit("%s is not a regular file; put the plist itself there before installing" % path)
+if meta.st_nlink > 1:
+    sys.exit("%s has other hard links; put a plist of its own there before installing" % path)
 if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
     sys.exit("%s must be owned by this user and writable by nobody else; fix it before installing" % path)
 copy = None
 try:
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read()
-    out, copy = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path)[:-len(".plist")] + ".")
-    with os.fdopen(out, "wb") as handle:
-        handle.write(data)
+    with os.fdopen(fd, "rb") as source, tempfile.NamedTemporaryFile(
+            dir=os.path.dirname(path), prefix="." + os.path.basename(path)[:-len(".plist")] + ".", delete=False) as copy:
+        shutil.copyfileobj(source, copy)
+        os.fchmod(copy.fileno(), stat.S_IMODE(meta.st_mode))
 except OSError as exc:
-    if copy:
-        os.unlink(copy)
+    if copy is not None:
+        os.unlink(copy.name)
     sys.exit("cannot keep a copy of %s: %s" % (path, exc))
-print(copy)
+print(copy.name)
 ' "$PLIST"
 }
 
