@@ -349,7 +349,7 @@ describe('review limits handlers', () => {
     assert.doesNotMatch(tree().textContent, /The next review attempt reads up to/);
     assert.match(tree().textContent, /at most\s*400,000 characters \(last known\)/);
     assert.equal(named('reviewLimits').length, 2, 'the read after the save does not wait for the older one');
-    assert.equal(timersPending(), 3, 'each read has its deadline, and so does the write');
+    assert.equal(timersPending(), 2, 'each read has its deadline');
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // the read after the save
     await settle();
     assert.equal(model.saving, null, 'settled without waiting for the older read');
@@ -784,21 +784,6 @@ describe('review limits handlers', () => {
     handlers.resetLimits();
     assert.equal(named('putReviewLimits').length + named('deleteReviewLimits').length, 2);
   });
-  it('a newer read started during verification is the one that frees the form', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    handlers.refresher.schedule(); // a setting event supersedes the verification read
-    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // superseded
-    await settle();
-    assert.equal(model.saving, 'save', 'the superseded read frees nothing');
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    assert.equal(model.saving, null);
-    assert.match(model.notice, /^Limit saved. The next review attempt/);
-  });
-
   it('a reset confirmed by a read that cannot name the config value keeps the typed draft', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     handlers.editLimitDraft('450000');
@@ -981,24 +966,40 @@ describe('review limits handlers', () => {
     assert.equal(model.saving, null);
     assert.equal(model.limits.maxDiffCharsText, '550000');
   });
-  it('a read with a follow-up queued leaves settling the save to it, which shows the newer write', async () => {
+  it('the read after a save settles it; another admin\'s later write shows when its own read answers', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    handlers.refresher.schedule(); // another admin writes 600,000 after the verification read's snapshot
+    handlers.refresher.schedule(); // another admin's setting event: queued behind the read after the save
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
-    assert.equal(model.draft, '500000', 'not settled yet: the queued read decides');
-    assert.equal(model.notice, PENDING_NOTICE.save);
-    assert.equal(model.saving, 'save');
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
+    assert.equal(model.saving, null, 'one read after the save, and the form is free');
+    assert.equal(model.draft, null);
+    assert.match(model.notice, /^Limit saved. The next review attempt/);
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000, updated_by: 'other@company.example' });
     await settle();
-    assert.equal(model.saving, null);
-    assert.equal(model.draft, '500000', 'kept for another try');
-    assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
+    assert.equal(model.notice, null, 'the save notice no longer describes the rows beside it');
+    assert.match(tree().textContent, /at most\s*600,000 characters/);
+    assert.match(tree().textContent, /Source\s*set on this dashboard by other@company\.example/);
   });
 
+  it('after a failed verification, the first read that answers says what became of the save', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
+    await settle();
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    clickReload(tree());
+    clickReload(tree()); // a second reload, queued behind the first
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
+    await settle();
+    // Settled by this read: no "reload before saving again" warning beside an enabled Save.
+    assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
+    assert.equal(model.limits.lastKnown, false);
+    assert.equal(findById(tree(), 'limits-save').disabled, false, 'the kept draft can be sent again, knowingly');
+  });
   it('a reload asked for before a save answered is covered by the read after it', async () => {
     const { named, handlers, tree } = harness(DASHBOARD);
     handlers.loadLimitSettings();
@@ -1019,7 +1020,7 @@ describe('review limits handlers', () => {
       sent.push({ url, options });
       if (options.method === 'GET') {
         return { status: 503, ok: false, text: async () => JSON.stringify(
-          { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 10000, max: 2000000 }) };
+          { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 50000, max: 300000 }) };
       }
       return { status: 200, ok: true, text: async () => JSON.stringify(
         { max_diff_chars: 400000, max_diff_chars_text: '400000', source: 'dashboard', updated_at: null, updated_by: null }) };
@@ -1038,11 +1039,15 @@ describe('review limits handlers', () => {
     });
     await handlers.loadLimitSettings();
     assert.match(tree.textContent, /at most\s*not known/);
+    assert.match(tree.textContent, /From 50,000 to 300,000\./, 'the server\'s range, not the defaults');
     assert.equal(findById(tree, 'limits-input').value, '');
-    typeAndSubmit(tree, '400000');
+    typeAndSubmit(tree, '400000'); // valid only under the default range
+    await settle();
+    assert.equal(sent.filter((request) => request.options.method === 'PUT').length, 0);
+    typeAndSubmit(tree, '200000');
     await settle();
     const put = sent.find((request) => request.options.method === 'PUT');
-    assert.equal(put.options.body, JSON.stringify({ max_diff_chars: 400000 }));
+    assert.equal(put.options.body, JSON.stringify({ max_diff_chars: 200000 }));
     assert.equal(put.options.headers['X-Limits-Answer'], 'write');
   });
 

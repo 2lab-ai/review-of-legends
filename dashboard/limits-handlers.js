@@ -9,24 +9,24 @@ import {
 import { syncLimitForm } from './view-settings.js';
 
 /** How long any read may take before the page gives up on it (aborts it) and treats it
- *  as failed, with Reload; after a save or reset, the form is busy at most this long. */
+ *  as failed, with Reload; after a save or reset's answer, the form is busy at most this
+ *  long (the read after the answer is never displaced, so its deadline bounds the wait). */
 export const READ_SECONDS = 20;
 
 /** `draft: null` follows the server. One read is in flight at a time (`loading`;
  *  `readAbort` is the latest read's controller, kept after it ends: only that read
  *  applies, and it says a read was ever asked for). An ordinary read (Reload, a setting
- *  event, opening the page) asked for meanwhile runs once after it (`readAgain`); the read
- *  after a write's answer does not wait: it aborts the one in flight and covers the
+ *  event, opening the page) asked for meanwhile runs once after it (`readAgain`); the one
+ *  read after a write's answer does not wait: it aborts the one in flight and covers the
  *  reads asked for before it. Every read is given up after READ_SECONDS. `saving` lasts
- *  through the read after a write's answer, at most READ_SECONDS from that answer:
- *  `verifying` is that write's change (with its own deadline `timer`). `change` survives
- *  a failed read until a successful read (one with no follow-up queued) or an edit.
+ *  until the read after the write's answer ends. `change` (the last write's outcome)
+ *  survives a failed read until the next successful read, which settles it, or an edit.
  *  `error` is a read's (with Reload; it stays until a read answers), `actionError` a
  *  failed save's or reset's (until the next one). */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    change: null, verifying: null, readAgain: false, readAbort: null,
+    change: null, readAgain: false, readAbort: null,
   };
 }
 
@@ -44,14 +44,11 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   /** Show a read as in effect. The first one after a save or reset (failed or
    *  unreadable reads do not count) settles it: it says its outcome, hands the field
    *  back to the server value only when it confirms the change, and retires the
-   *  change, so a later read (another admin's write) can never settle it again. A read
-   *  with a follow-up queued (a setting event since it began) leaves that to the
-   *  follow-up, which may show a newer write. After settling, a read showing another
-   *  write drops the notice instead of re-judging it. */
+   *  change, so a later read (another admin's write) can never settle it again. After
+   *  that, a read showing another write drops the notice instead of re-judging it. */
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
-    if (model.change && model.readAgain) return;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -75,24 +72,15 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.error = error;
   }
 
-  /** The wait after a write's answer is over (the newest read ended, or the write's deadline came). */
-  function release(model) {
-    if (model.verifying) timers.clearTimeout(model.verifying.timer); // a no-op once it fired
-    model.verifying = null;
-    model.saving = null;
-  }
-
   /** An ordinary read: at once when none is in flight, else once after the one that is. */
   function loadLimitSettings() {
     const model = getModel();
-    if (model.loading) {
-      model.readAgain = true;
-      return undefined;
-    }
-    return read(model);
+    if (!model.loading) return read(model);
+    model.readAgain = true;
   }
 
-  async function read(model) {
+  /** `afterWrite`: the read after a write's answer; when it ends, the form is free. */
+  async function read(model, { afterWrite = false } = {}) {
     // Only for the read after a write's answer is one still in flight (it predates the
     // answer): it is aborted, and only this read applies.
     if (model.loading && model.readAbort) model.readAbort.abort('superseded');
@@ -149,9 +137,8 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       timers.clearTimeout(deadline);
       if (current()) {
         model.loading = false;
-        // The read ends a write's wait, whatever it found, unless a follow-up is queued
-        // (which settles it instead; the write's own deadline still bounds the wait).
-        if (model.verifying && !model.readAgain) release(model);
+        // The read after a write's answer ends the wait, whatever it found.
+        if (afterWrite) model.saving = null;
       }
       render();
       if (current() && model.readAgain) {
@@ -210,22 +197,13 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       blocksResend: saving === 'save',
     };
     model.change = change;
-    model.verifying = change;
-    // The write's own deadline, from its answer: a read that takes over later (a setting
-    // event's) does not extend the wait.
-    change.timer = timers.setTimeout(() => {
-      if (getModel() !== model || model.verifying !== change) return;
-      release(model);
-      unconfirmed(model, STALLED_READ);
-      render();
-    }, READ_SECONDS * 1000);
     model.notice = landed ? PENDING_NOTICE[saving] : UNCONFIRMED_PENDING_NOTICE;
     if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
     // At once, even while an ordinary read runs: that read is older than this answer, and
     // this one (which renders) aborts it and covers every read asked for before it.
     if (getModel() === model) {
       model.readAgain = false;
-      read(model);
+      read(model, { afterWrite: true });
     } else {
       render();
     }

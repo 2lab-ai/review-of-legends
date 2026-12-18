@@ -1627,9 +1627,9 @@ page takes that answer as an acknowledgement, starts a read at once, and keeps t
 that read says which limit is in effect (at most 20 seconds; then it asks for a reload and does not
 send the write again). A `GET` reads the config before the store. A page keeps one read in flight: an ordinary
 read (Reload, a setting event, opening Settings) waits behind one in flight and runs once after it;
-the read after a write does not wait, aborts the one in flight and covers the reads asked for before
-it. When a setting event arrived during the read after a write, the read queued behind it is the one
-that says what became of the write. Each read is given up after 20 seconds, and the form waits at most
+the one read after a write does not wait, aborts the one in flight and covers the reads asked for
+before it; that read says what became of the write, and a later write by another admin shows when its
+own setting event's read answers. Each read is given up after 20 seconds, so the form waits at most
 20 seconds from a write's answer. On the server, a store read waits at most the store's busy timeout
 (10 seconds) for a lock. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as

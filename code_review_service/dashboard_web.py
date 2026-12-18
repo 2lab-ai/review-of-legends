@@ -1996,10 +1996,11 @@ def create_app(
     # the start of every review attempt. A store that cannot be read fails the GET
     # (503): it cannot tell whether an override is in effect. The ``*_text`` fields
     # keep the digits of a value JavaScript numbers cannot hold.
-    def _attribution(payload: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> None:
-        if payload["source"] == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
-            payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
-            payload["updated_by"] = sanitize_text(stored.get("updated_by"), 254) or None
+    def _attribution(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Who set a dashboard value and when (``row``: its store row; None: no dashboard value)."""
+        row = row if isinstance(row, dict) else {}
+        return {"updated_at": sanitize_text(row.get("updated_at"), 64) or None,
+                "updated_by": sanitize_text(row.get("updated_by"), 254) or None}
 
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
@@ -2029,8 +2030,7 @@ def create_app(
             "min": review_limits.MIN_MAX_DIFF_CHARS,
             "max": review_limits.MAX_MAX_DIFF_CHARS,
             "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
-            "updated_at": None,
-            "updated_by": None,
+            **_attribution(stored if source == review_limits.SOURCE_DASHBOARD else None),
         }
         if config_error:
             payload["error"] = config_error
@@ -2040,7 +2040,6 @@ def create_app(
             config_max_diff_chars_text=None if config_chars is None else str(config_chars),
             max_diff_chars=chars, max_diff_chars_text=str(chars), source=source,
         )
-        _attribution(payload, stored)
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None
@@ -2066,10 +2065,8 @@ def create_app(
             raise _bad_request("the review limits were rejected by the store") from None
         # What this write did, and nothing read after it (not even the config).
         chars = value["max_diff_chars"]
-        payload: Dict[str, Any] = {"max_diff_chars": chars, "max_diff_chars_text": str(chars),
-                                   "source": review_limits.SOURCE_DASHBOARD, "updated_at": None, "updated_by": None}
-        _attribution(payload, row)
-        return _json(payload)
+        return _json({"max_diff_chars": chars, "max_diff_chars_text": str(chars),
+                      "source": review_limits.SOURCE_DASHBOARD, **_attribution(row)})
 
     async def delete_review_limits(request: Request) -> Response:
         session = await require_admin(request)
