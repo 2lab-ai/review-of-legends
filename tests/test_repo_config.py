@@ -404,7 +404,8 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
     def test_the_approval_reads_the_scope_at_the_pull_request_s_new_base(self) -> None:
         new_base = "e" * 40
         client = _Client([_file("src/A.cs", patch=CS_PATCH, additions=9, deletions=1)])
-        client.repository_file.side_effect = lambda path, ref: '{"exclude_comments": true}' if ref == new_base else None
+        files_at = lambda path, ref: '{"exclude_comments": true}' if ref == new_base else None  # noqa: E731
+        client.repository_file.side_effect = files_at
         with mock.patch.object(svc.approver, "settle", return_value="") as settle:
             self.run_review(client)
         settled = settle.call_args.kwargs
@@ -414,6 +415,14 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         self.assertFalse(holds(new_base), "the file the new base adds changes the scope")
         client.repository_file.assert_called_with(".github/rol.config", new_base)
         self.assertTrue(holds("f" * 40), "no file there either: the same scope")
+        # A passing failure at the new base is not "a different scope": the callback raises, and the
+        # approval retries instead of taking it as a confirmed mismatch.
+        down = svc.ServiceError("GitHub API GET failed: 503")
+        down.status_code = 503  # type: ignore[attr-defined]
+        client.repository_file.side_effect = down
+        with self.assertRaises(svc.ServiceError):
+            holds("9" * 40)
+        client.repository_file.side_effect = files_at
         # The service config overrides exclude_comments for this repository: a new base that only
         # flips that key keeps the scope in effect, through the same callback.
         override = {"review_scope": {"repositories": {"acme-corp/app": {"exclude_comments": False}}}}

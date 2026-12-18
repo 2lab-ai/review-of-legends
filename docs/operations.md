@@ -379,7 +379,8 @@ a JSON object at `.github/rol.config`:
     unknown, a mismatch in scope, diff or base, or any other refusal) takes back an approval of the
     head that still stands, one GitHub listed late included, and skips the ones already taken back.
     On a retry, a pull request, file-list, posting-account or approval-gate read that fails, or an
-    answer that names no head, no base or no changed-file count, or is malformed, is unknown too. Retries take approvals back with the first try's approver
+    answer without a head, a base, a changed-file count, a state or a draft flag (or with one of the
+    wrong type), is unknown too. Retries take approvals back with the first try's approver
     key and account, but post a new approval only while that key is still the one configured. A
     retry that ends before it can list the reviews (the listing itself fails, say) says that an
     approval listed late may still stand. A try reads the

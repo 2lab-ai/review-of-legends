@@ -832,9 +832,11 @@ def _settle(
         return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
     if dismissed is not None and not (isinstance(current, dict)
                                       and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))
-                                      and _count(current.get("changed_files")) is not None):
-        # A retry's answer that is not the pull request's shape (its changed-file count included:
-        # the check against GitHub's 3,000-file cap needs it) is unknown.
+                                      and _count(current.get("changed_files")) is not None
+                                      and isinstance(current.get("state"), str)
+                                      and isinstance(current.get("draft"), bool)):
+        # A retry's answer that is not the pull request's shape is unknown: the checks below need
+        # its state, draft flag and changed-file count (against GitHub's 3,000-file cap).
         return scope_unknown("GitHub's answer for the pull request was malformed")
     if dismissed is not None and not _head(current):
         # A retry's answer without a head is unknown, not a moved head.
@@ -907,13 +909,13 @@ def _settle(
         return refuse(f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts.")
     # The same head can carry another diff (a stacked parent landed in the base).
     try:
-        listed_now = current_files()
+        diff_now = diff_identity(current_files())  # a listing that cannot be fingerprinted is unread too
     except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
         if dismissed is None:
             raise
         log(f"{prefix}: WARNING the changed files could not be read again ({_failure(exc)})")
         return scope_unknown(f"the changed files could not be read again ({_failure(exc)})", is_rate_limited(exc))
-    if diff_identity(listed_now) != reviewed_diff:
+    if diff_now != reviewed_diff:
         return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
