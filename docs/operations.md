@@ -1800,7 +1800,9 @@ the tree has one (and fails, after stopping the daemon, when a dashboard plist i
 tree has no installer), stops there instead of going on to the daemon). The lock belongs to the open
 lock file: `service.sh` keeps it open on descriptor 9 while the shell runs, the dashboard installer
 while it runs, and both hand it on to the `launchctl` calls they start, so a call still running
-after its installer is killed keeps the lock until it ends. Before install or start unloads a
+after its installer is killed keeps the lock until it ends; each such call runs under a `python3`
+process of its own that still kills it at its time limit then. The installers read the plist without
+following a link or blocking (a FIFO there counts as not theirs). Before install or start unloads a
 working job, launchctl must answer for it in both domains (loaded, or not found); otherwise nothing
 is written or unloaded. Install publishes its new plist (a private temporary file, then one rename)
 before it unloads anything, so a write that fails (a full or read-only disk, an immutable plist, a

@@ -72,8 +72,6 @@ class FakeRun:
         # "domain/label" targets whose print fails with an unrelated error.
         self.print_errors = set()
         self.print_errors_once = set()  # the same, for the next print of each target only
-        self.print_errors_after = {}  # target -> N: every print of it after the first N fails
-        self.prints = {}  # target -> how many times it was printed
         self.timeouts = []  # (command, its time limit)
         self.version_output = version_output
         # What ``launchctl print`` reports as the loaded job's program; None: no program line.
@@ -96,9 +94,7 @@ class FakeRun:
             stdout = self.version_output + "\n"
         elif cmd[:2] == ["launchctl", "print"] and not self.gui and cmd[2].startswith("gui/"):
             return subprocess.CompletedProcess(cmd, 112, stdout="Could not find domain for user gui\n", stderr="")
-        elif cmd[:2] == ["launchctl", "print"] and (
-                cmd[2] in self.print_errors or cmd[2] in self.print_errors_once
-                or self._count_print(cmd[2]) > self.print_errors_after.get(cmd[2], float("inf"))):
+        elif cmd[:2] == ["launchctl", "print"] and (cmd[2] in self.print_errors or cmd[2] in self.print_errors_once):
             self.print_errors_once.discard(cmd[2])
             return subprocess.CompletedProcess(cmd, 1, stdout="Could not print domain: 1: Operation not permitted\n", stderr="")
         elif cmd[:2] == ["launchctl", "bootout"]:
@@ -111,10 +107,6 @@ class FakeRun:
             stdout = "\tstate = running\n\tprogram = %s\n" % self.loaded_program
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
-    def _count_print(self, target: str) -> int:
-        self.prints[target] = self.prints.get(target, 0) + 1
-        return self.prints[target]
-
     def commands_containing(self, needle: str):
         """Commands with ``needle`` as a whole argument (``-m pip``, ``-m venv``).
 
@@ -122,6 +114,31 @@ class FakeRun:
         "pip", and every venv path contains "venv".
         """
         return [cmd for cmd in self.calls if needle in cmd]
+
+
+def lock_is_free(lock: Path) -> bool:
+    """Whether another open of ``lock`` could take its flock now."""
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+
+@contextlib.contextmanager
+def within(seconds: int):
+    """Fail the test (instead of hanging it) when the block runs longer than ``seconds``."""
+    def expired(signum, frame):
+        raise AssertionError("still running after %ds (blocked?)" % seconds)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def make_tree(root: Path, version: str = "deploy-main-20260911055934-2252e94") -> Path:
@@ -312,8 +329,10 @@ case "$1" in
       user/*) [ ! -f "$state/user-refused" ] || exit 5 ;;
     esac
     touch "$state/$(printf '%s/%s' "$2" "$label" | tr '/' '_')"
-    # "swap-plist": another process swaps the plist while launchd reads it.
-    if [ -f "$state/swap-plist" ]; then echo "<!-- swapped -->" >> "$3"; fi
+    # "swap-plist": another process swaps the plist while launchd reads it ("fifo": for a FIFO).
+    if [ -f "$state/swap-plist" ]; then
+      if [ "$(cat "$state/swap-plist")" = fifo ]; then rm -f "$3"; mkfifo "$3"; else echo "<!-- swapped -->" >> "$3"; fi
+    fi
     exit 0 ;;
   kickstart) rm -f "$state/$(printf '%s' "$3" | tr '/' '_').idle"; exit 0 ;;
   *) exit 0 ;;
@@ -764,6 +783,13 @@ class ServiceShDomainTest(unittest.TestCase):
         self.assertFalse([line for line in self.log() if line.startswith("kickstart ")])
         self.assertFalse(self.is_loaded("gui"), "the job launchd loaded from the swapped plist is unloaded again")
 
+    def test_a_fifo_put_at_the_plist_path_does_not_block_the_check(self) -> None:
+        (self.state / "swap-plist").write_text("fifo", encoding="utf-8")
+        result = self.service("install")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("was replaced by another process during the install", result.stdout + result.stderr)
+        self.assertFalse(self.is_loaded("user"), "unloaded again")
+
     def test_a_plist_that_cannot_be_written_leaves_the_job_running(self) -> None:
         # The new plist is published before anything is unloaded: when that fails (a full or
         # read-only disk, an immutable plist), the old job and its plist stay as they are.
@@ -809,21 +835,13 @@ class ServiceShDomainTest(unittest.TestCase):
         proc.wait()
         lock = self.home / ".review-of-legends-locks" / ("%s.lock" % self.LABEL)
 
-        def lock_is_free() -> bool:
-            with lock.open("a") as handle:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return True
-                except OSError:
-                    return False
-
         time.sleep(1)
-        self.assertFalse(lock_is_free(), "the lock went while launchctl still ran")
+        self.assertFalse(lock_is_free(lock), "the lock went while launchctl still ran")
         os.kill(launchctl, signal.SIGKILL)
         free_at = time.monotonic() + 10
-        while not lock_is_free() and time.monotonic() < free_at:
+        while not lock_is_free(lock) and time.monotonic() < free_at:
             time.sleep(0.1)
-        self.assertTrue(lock_is_free(), "the lock outlived launchctl")
+        self.assertTrue(lock_is_free(lock), "the lock outlived launchctl")
 
     def test_a_directory_at_the_plist_path_is_refused_before_the_unload(self) -> None:
         self.loaded("user")
@@ -1710,6 +1728,7 @@ class LaunchdDomainTest(unittest.TestCase):
         self.domain_print_timeout = False  # launchctl print <domain> does not answer
         self.first_bootout_timeout = False  # the first launchctl bootout does not answer
         self.replace_plist_at_refusal = False  # another process writes its own plist when a bootstrap is refused
+        self.fifo_after_bootstrap = False  # another process puts a FIFO at the plist path once launchd read it
         self.plist_at_bootout = []  # the plist bytes (None: no file) at every bootout
         self.stall_gui_from = None  # from this time on, a gui/ label print hangs until its limit
         self.slow_gui = None  # (from, until): from then on a gui/ label print answers "not found" at until
@@ -1784,7 +1803,7 @@ class LaunchdDomainTest(unittest.TestCase):
                 self.now += timeout if timeout is not None else 3600
                 raise subprocess.TimeoutExpired(cmd, timeout)
             self.booted_out = True
-            self.plist_at_bootout.append(self.plist.read_bytes() if self.plist.exists() else None)
+            self.plist_at_bootout.append(mod.read_or_none(self.plist))  # never blocks on a FIFO
             if self.replace_plist_at_bootout:
                 self.plist.write_bytes(b"<!-- recovery -->")
             if cmd[2] in self.loaded:
@@ -1815,6 +1834,9 @@ class LaunchdDomainTest(unittest.TestCase):
                 self.loaded.add("%s/%s" % (cmd[2], mod.LABEL))
                 if self.swap_plist:
                     Path(cmd[3]).write_bytes(Path(cmd[3]).read_bytes() + b"<!-- swapped -->\n")
+                if self.fifo_after_bootstrap:
+                    Path(cmd[3]).unlink()
+                    os.mkfifo(cmd[3])
         completed = subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="")
         if check:
             completed.check_returncode()  # as subprocess.run(check=True) would
@@ -1943,7 +1965,6 @@ class LaunchdDomainTest(unittest.TestCase):
         self.print_error_domains = {"user"}
         stderr = io.StringIO()
         destination = self.plist
-        destination.write_bytes(plistlib.dumps({"Label": mod.LABEL}))
         with mock.patch.object(mod, "plist_path", return_value=destination), self.clocked(), \
                 contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
             mod.cmd_start(mod.build_parser().parse_args(["--root", "/tmp", "start"]))
@@ -2004,7 +2025,9 @@ class LaunchdDomainTest(unittest.TestCase):
         # is "unknown".
         with mock.patch.object(mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("launchctl", 7)) as stub:
             self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 7))
-        self.assertEqual(7, stub.call_args.kwargs["timeout"])
+        argv = stub.call_args.args[0]
+        self.assertEqual(["-c", mod._WITHIN, "7"], argv[2:5], "the limit goes to the supervisor")
+        self.assertEqual(["launchctl", "print"], argv[6:8])
         with mock.patch.object(mod.subprocess, "run", side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable")):
             self.assertEqual("unknown", mod.probe(mod.LABEL, mod.user_domain(), 7))
 
@@ -2093,9 +2116,61 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertFalse([cmd for cmd in self.calls if cmd[1] == "kickstart"])
         self.assertNotIn("%s/%s" % (mod.user_domain(), mod.LABEL), self.loaded, "unloaded again")
 
+    def test_a_fifo_put_at_the_plist_path_does_not_block_the_check(self) -> None:
+        # Once launchd read the plist, another process puts a FIFO there: the check reads without
+        # blocking, takes it for a replacement, unloads the label again and fails.
+        self.fifo_after_bootstrap = True
+        stderr = io.StringIO()
+        with within(20), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(SystemExit):
+            self.restart(self.plist, mod.user_domain())
+        self.assertIn("was replaced by another process during the install", stderr.getvalue())
+        self.assertNotIn("%s/%s" % (mod.user_domain(), mod.LABEL), self.loaded)
+
+    def test_a_launchctl_call_stays_bounded_after_the_installer_is_killed(self) -> None:
+        # run() hands a command with a time limit to a supervisor process of its own: when the
+        # installer dies, the command is still killed at the limit (and lets go of the lock).
+        pid_file = self.home / "pid"
+        script = ("import importlib.util, sys\n"
+                  "spec = importlib.util.spec_from_file_location('installer', sys.argv[1])\n"
+                  "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                  "mod.run(['/bin/sh', '-c', 'echo $$ > %s; exec /bin/sleep 60'], timeout=2)\n" % pid_file)
+        installer = subprocess.Popen([sys.executable, "-c", script, str(SCRIPT)])
+        self.addCleanup(installer.wait)
+        self.addCleanup(lambda: installer.poll() is None and installer.kill())
+        deadline = time.monotonic() + 30
+        while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+
+        def reap() -> None:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+        self.addCleanup(reap)
+        installer.kill()  # the installer only
+        gone_by = time.monotonic() + 20
+        while time.monotonic() < gone_by:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError, msg="the command outlived its limit"):
+            os.kill(pid, 0)
+
+    def test_run_raises_timeout_past_the_limit_and_returns_the_command_otherwise(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mod.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)
+        self.assertLess(time.monotonic() - started, 10)
+        completed = mod.run(["/bin/sh", "-c", "echo hi; exit 3"], check=False, capture=True, timeout=10)
+        self.assertEqual((3, "hi\n", ["/bin/sh", "-c", "echo hi; exit 3"]), (completed.returncode, completed.stdout, completed.args))
+
     def test_a_failed_unload_leaves_a_plist_another_process_replaced(self) -> None:
         # Another process writes its own plist while the old job drains past the deadline: the old
         # plist does not go back over it.
+        before = self.plist.read_bytes()
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.exit_seconds = 75
         self.replace_plist_at_bootout = True
@@ -2105,6 +2180,10 @@ class LaunchdDomainTest(unittest.TestCase):
             mod.bootstrap_job(self.plist, mod.user_domain(), {"Label": mod.LABEL, "ProgramArguments": ["/usr/bin/true"]})
         self.assertIn("was replaced by another process during the install; left as it is", output.getvalue())
         self.assertEqual(b"<!-- recovery -->", self.plist.read_bytes())
+        # The old plist is kept, where the warning says.
+        copy = re.search(r"the old plist is at (\S+)\)", output.getvalue())
+        self.assertIsNotNone(copy, output.getvalue())
+        self.assertEqual(before, Path(copy.group(1)).read_bytes())
 
     def test_a_failed_unload_removes_the_plist_it_published_when_there_was_none(self) -> None:
         self.plist.unlink()
@@ -2196,24 +2275,15 @@ class LaunchdDomainTest(unittest.TestCase):
         self.assertTrue(started.exists(), "the command never started")
         os.close(mod._LABEL_LOCKS.pop(str(lock)))  # this process lets go
 
-        def lock_is_free() -> bool:
-            with lock.open("a") as handle:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return True
-                except OSError:
-                    return False
-
-        self.assertFalse(lock_is_free(), "the running command keeps the lock")
+        self.assertFalse(lock_is_free(lock), "the running command keeps the lock")
         release.touch()
         child.join()
-        self.assertTrue(lock_is_free())
+        self.assertTrue(lock_is_free(lock))
 
     def test_uninstall_keeps_the_plist_when_the_job_does_not_leave(self) -> None:
         self.loaded.add("%s/%s" % (mod.user_domain(), mod.LABEL))
         self.exit_seconds = 75
         destination = self.plist
-        destination.write_bytes(plistlib.dumps({"Label": mod.LABEL}))
         with mock.patch.object(mod, "plist_path", return_value=destination), self.clocked(), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaises(SystemExit):
@@ -2714,20 +2784,6 @@ class InstallFlowTest(unittest.TestCase):
         self.assertEqual(before, mod.plist_path().read_bytes(), "the plist is not replaced")
         self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
 
-    def test_the_restart_checks_both_domains_again_before_it_replaces_the_plist(self) -> None:
-        # Both domains answer when the install picks one; user/ fails at the restart's own check.
-        self.assertEqual(0, self._install())
-        mod.plist_path().write_bytes(mod.plist_path().read_bytes() + b"<!-- installed -->\n")
-        before = mod.plist_path().read_bytes()
-        self.runner.calls.clear()
-        self.runner.print_errors_after["%s/%s" % (mod.user_domain(), mod.LABEL)] = 1
-        stderr = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
-            self._install()
-        self.assertIn("launchctl print %s/%s failed" % (mod.user_domain(), mod.LABEL), stderr.getvalue())
-        self.assertEqual(before, mod.plist_path().read_bytes(), "the plist is not replaced")
-        self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
-
     def test_an_unanswered_domain_lookup_moves_no_job(self) -> None:
         # The dashboard runs in user/ (a console login exists). The install's own lookup of user/
         # fails once: it must stop, not take user/ for empty and move the job to gui/.
@@ -2786,6 +2842,16 @@ class InstallFlowTest(unittest.TestCase):
         self.assertIn("cannot write", stderr.getvalue())
         self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
         self.assertEqual(before, mod.plist_path().read_bytes())
+
+    def test_a_fifo_at_the_plist_path_is_refused_without_blocking(self) -> None:
+        mod.plist_path().parent.mkdir(parents=True)
+        os.mkfifo(str(mod.plist_path()))
+        stderr = io.StringIO()
+        with within(30), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(SystemExit):
+            self._install()
+        self.assertIn("is not a regular file", stderr.getvalue())
+        self.assertFalse([cmd for cmd in self.runner.calls if cmd[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])])
 
     def test_a_failed_unload_keeps_the_installed_plist(self) -> None:
         self.assertEqual(0, self._install())

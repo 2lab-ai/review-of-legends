@@ -358,15 +358,16 @@ replace_file() {
     python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
 }
 
-# Copy the installed plist into file $1 so it can go back; print "none" when
-# there is no plist. It must be a regular file (a link would be cut by the
-# rename), this user's, writable by nobody else (launchd would not load it),
-# and readable: it is opened without following links and checked on that
-# descriptor, then copied from it. Fails, saying why, otherwise.
+# Copy the installed plist to a new private file beside it, so it can go back,
+# and print that file's path ("none" when there is no plist). It must be a
+# regular file (a link would be cut by the rename), this user's, writable by
+# nobody else (launchd would not load it), and readable: it is opened without
+# following links and checked on that descriptor, and the copy is written
+# through the descriptor mkstemp made. Fails, saying why, otherwise.
 save_plist() {
     python3 -I -c '
-import errno, os, stat, sys
-path, copy = sys.argv[1], sys.argv[2]
+import errno, os, stat, sys, tempfile
+path = sys.argv[1]
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except FileNotFoundError:
@@ -383,19 +384,35 @@ if not stat.S_ISREG(meta.st_mode):
     sys.exit("%s is not a regular file; put the plist itself there before installing" % path)
 if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
     sys.exit("%s must be owned by this user and writable by nobody else; fix it before installing" % path)
-with os.fdopen(fd, "rb") as handle:
-    try:
+copy = None
+try:
+    with os.fdopen(fd, "rb") as handle:
         data = handle.read()
-        with open(copy, "wb") as out:
-            out.write(data)
-    except OSError as exc:
-        sys.exit("cannot keep a copy of %s: %s" % (path, exc))
-' "$PLIST" "$1"
+    out, copy = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path)[:-len(".plist")] + ".")
+    with os.fdopen(out, "wb") as handle:
+        handle.write(data)
+except OSError as exc:
+    if copy:
+        os.unlink(copy)
+    sys.exit("cannot keep a copy of %s: %s" % (path, exc))
+print(copy)
+' "$PLIST"
 }
 
-# Whether $PLIST is still the plist this install writes for domain $1.
+# Whether $PLIST is still the plist this install writes for domain $1. Read
+# without following a link and without blocking: a FIFO there is not ours.
 plist_is_ours() {
-    cmp -s <(generate_plist "$1") "$PLIST"
+    generate_plist "$1" | python3 -I -c '
+import os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as handle:
+    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        sys.exit(1)
+    sys.exit(0 if handle.read() == sys.stdin.buffer.read() else 1)
+' "$PLIST"
 }
 
 # The domain the installed plist was written for: user/ when it may load in
@@ -570,20 +587,11 @@ cmd_install() {
     domain="$(loaded_domain "$LABEL" strict)" || return 1
     [[ -n "$domain" ]] || domain="$(install_domain)"
     # The installed plist is kept aside, to go back if the old job does not leave.
-    local saved
-    if ! backup="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")"; then
-        err "cannot keep a copy of $PLIST in $LAUNCH_AGENTS_DIR"
+    if ! backup="$(save_plist 2>&1)"; then
+        err "$backup"
         return 1
     fi
-    if ! saved="$(save_plist "$backup" 2>&1)"; then
-        rm -f "$backup"
-        err "$saved"
-        return 1
-    fi
-    if [[ "$saved" == none ]]; then
-        rm -f "$backup"
-        backup=""
-    fi
+    [[ "$backup" != none ]] || backup=""
     # Published (in one step) before anything is unloaded: a write that fails
     # (a full or read-only disk, an immutable plist) leaves the job running.
     if ! publish_plist "$domain"; then
