@@ -614,18 +614,17 @@ class SettleTest(unittest.TestCase):
         # back with the approver's own key; a rate limit ends the retries there.
         self.key()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+
+        def late(seconds):  # the settlement running now (``fake`` is rebound per case)
+            if len(fake.reviews) == 1:
+                fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
         for callback, initial, said in (("reviewer_login", [self.reviewer], "the posting account"),
                                         ("approval_gate", [], "the approval gate"),
                                         ("current_files", [], "the changed files")):
             for status, waits in ((429, 1), (502, 2)):
                 with self.subTest(callback=callback, status=status):
                     fake = self.approved_at_head()
-
-                    def late(seconds, fake=fake):
-                        if len(fake.reviews) == 1:
-                            fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD,
-                                                 "login": "approver-bot"})
-
                     error = self.unavailable("GitHub API GET failed: %d" % status, status)
                     check = mock.Mock(side_effect=[*initial, error, error])
                     with mock.patch.object(approver.time, "sleep", side_effect=late) as sleep:
@@ -639,11 +638,6 @@ class SettleTest(unittest.TestCase):
                     self.assertEqual(fake.posts(), [])
         # A listing GitHub answered but with an entry that is not a file: the same, not a crash.
         fake = self.approved_at_head()
-
-        def late(seconds):
-            if len(fake.reviews) == 1:
-                fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
-
         with mock.patch.object(approver.time, "sleep", side_effect=late):
             note = self.settle(fake, current_pr=lambda: moved, scope_base="d" * 40,
                                current_files=mock.Mock(return_value=[None]),
@@ -742,7 +736,7 @@ class SettleTest(unittest.TestCase):
         with mock.patch.object(approver.time, "sleep") as sleep:
             note = self.settle_scope(fake, moved, unreadable)
         self.assertEqual(unreadable.call_count, len(approver.SCOPE_RETRY_DELAYS) + 1)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], list(approver.SCOPE_RETRY_DELAYS))
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2.0, 5.0])
         self.assertEqual(fake.posts(), [])
         self.assertIn("could not be read (HTTP 503); retrigger the review", note)
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
@@ -819,10 +813,9 @@ class SettleTest(unittest.TestCase):
         # The POST answers 502 but landed as review 99; GitHub lists it beside the stale review 1.
         # 99 is taken for the approval, the head then moves, and 99 is withdrawn: one POST.
         self.key()
-        stale = {"id": 1, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}
+        fake = self.approved_at_head(listing_lags=True, fail={"POST": "Bad Gateway (HTTP 502)"})
         landed = {"id": 99, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}
-        fake = FakeGh(reviews=[dict(stale)], listing_lags=True, fail={"POST": "Bad Gateway (HTTP 502)"},
-                      reviews_after_post=[dict(stale), landed])
+        fake.reviews_after_post = [dict(fake.reviews[0]), landed]
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
         with mock.patch.object(approver.time, "sleep"):
             note = self.settle_scope(fake, [moved, moved, dict(moved, head={"sha": "9" * 40})],
@@ -1588,13 +1581,14 @@ class ReviewPrWiringTest(unittest.TestCase):
                                side_effect=[(on, True), (off, True)]) as read_setting:
             self.assertEqual([calls[0]["read_stored"]() for _ in range(2)], [(on, True), (off, True)])
         self.assertEqual([call.args[-1] for call in read_setting.call_args_list], [approver.SETTING] * 2)
-        # A configured dashboard whose store is attached: both choices come back readable.
+        # A configured dashboard whose store is attached: its answers come back as the store gave them,
+        # readable, and unreadable when a read fails (never the service's own setting instead).
         _, calls, _ = self._review([], dashboard=True)
         with mock.patch.object(svc.dashboard_execution.DashboardRecorder, "has_store",
                                new_callable=mock.PropertyMock, return_value=True), \
                 mock.patch.object(svc.dashboard_execution.DashboardRecorder, "read_setting",
-                                  side_effect=[(on, True), (off, True)]):
-            self.assertEqual([calls[0]["read_stored"]() for _ in range(2)], [(on, True), (off, True)])
+                                  side_effect=[(on, True), (off, True), (None, False)]):
+            self.assertEqual([calls[0]["read_stored"]() for _ in range(3)], [(on, True), (off, True), (None, False)])
 
     def test_an_earlier_approval_left_standing_is_said_when_no_review_is_posted(self) -> None:
         note = "An approval by approver-bot of an earlier commit could not be dismissed (HTTP 403); dismiss it by hand."
