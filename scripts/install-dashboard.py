@@ -863,10 +863,8 @@ def boot_out(label: str) -> None:
     """
     # Bounded, so the deadline below always starts; only the wait decides.
     for candidate in (gui_domain(), user_domain()):
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             run(["launchctl", "bootout", "%s/%s" % (candidate, label)], check=False, capture=True, timeout=PROBE_SECONDS)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
     deadline = time.monotonic() + BOOTOUT_WAIT_SECONDS
     presence = "unknown"  # what the last probe that answered said
     while True:
@@ -946,7 +944,11 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
     docs/operations.md); a plist that is not ``intended`` after the bootstrap
     (another process replaced it: the job launchd loaded from it is unloaded
     again)."""
-    completed = bootstrap_once(target, destination)
+    try:
+        completed = run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True,
+                        timeout=BOOTSTRAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        fail("launchctl bootstrap %s did not answer within %ds" % (target, BOOTSTRAP_SECONDS))
     if completed.returncode != 0:
         # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
         presence = label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS)
@@ -968,12 +970,27 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
 BOOTSTRAP_SECONDS = 30
 
 
-def bootstrap_once(target: str, destination: Path) -> subprocess.CompletedProcess:
+def replaceable_plist(destination: Path) -> Optional[bytes]:
+    """The bytes of the plist an install is about to replace (None when there
+    is none), so they can go back. It must be a regular file (replacing a link
+    would cut it), this user's and writable by nobody else (launchd would not
+    load it, and its bytes must not come back as this user's), and readable;
+    otherwise the install stops here, before anything is written."""
     try:
-        return run(["launchctl", "bootstrap", target, str(destination)], check=False, capture=True,
-                   timeout=BOOTSTRAP_SECONDS)
-    except subprocess.TimeoutExpired:
-        fail("launchctl bootstrap %s did not answer within %ds" % (target, BOOTSTRAP_SECONDS))
+        meta = os.lstat(str(destination))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail("cannot read %s: %s" % (destination, exc))
+    if not stat.S_ISREG(meta.st_mode):
+        fail("%s is not a regular file (a symbolic link?); put the plist itself there before installing" % destination)
+    if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+        fail("%s must be owned by this user and writable by nobody else; fix it before installing" % destination)
+    try:
+        return destination.read_bytes()
+    except OSError as exc:
+        # It could still be replaced, and then not put back.
+        fail("cannot keep a copy of %s: %s" % (destination, exc))
 
 
 def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str, Any]] = None) -> None:
@@ -1001,15 +1018,9 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
     if destination.is_dir():
         fail("%s is a directory; remove it before installing" % destination)
-    # ``intended``: the bytes this run means launchd to load, taken before
-    # anything is published (never read back from the path).
-    try:
-        previous: Optional[bytes] = destination.read_bytes()
-    except FileNotFoundError:
-        previous = None
-    except OSError as exc:
-        # It could still be replaced, and then not put back.
-        fail("cannot keep a copy of %s: %s" % (destination, exc))
+    previous: Optional[bytes] = None
+    if spec is not None:
+        previous = replaceable_plist(destination)
     if spec is not None:
         intended = plistlib.dumps(spec)
         try:
@@ -1028,16 +1039,20 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
             if read_or_none(destination) != intended:
                 warn("%s was replaced by another process during the install; left as it is" % destination)
             else:
-                with contextlib.suppress(OSError):
+                try:
                     if previous is None:
                         destination.unlink()
                     else:
                         write_bytes(previous, destination)
+                except OSError as exc:
+                    warn("cannot put the old plist back (%s); %s is this install's" % (exc, destination))
         raise
     completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0 and target_domain == gui_domain():
         warn("launchctl bootstrap %s failed (%s); installing into %s"
              % (target_domain, (completed.stdout or "").strip(), user_domain()))
+        if read_or_none(destination) != intended:
+            fail("%s was replaced by another process during the install; left as it is" % destination)
         target_domain = user_domain()
         spec = plistlib.loads(intended)
         spec["LimitLoadToSessionType"] = session_type(target_domain)

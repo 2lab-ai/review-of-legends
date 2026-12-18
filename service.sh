@@ -151,10 +151,7 @@ loaded_domain() {
 # printing nothing, when it cannot be read. -I: no module is imported from the
 # working directory.
 monotonic_now() {
-    local now
-    now="$(python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null)" || return 1
-    [[ "$now" =~ ^[0-9]+$ ]] || return 1
-    echo "$now"
+    python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null
 }
 
 # Run launchctl for at most $1 seconds. macOS has no timeout(1): python3's
@@ -243,7 +240,13 @@ meta = os.lstat(directory)
 if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
     sys.exit("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)"
              % directory)
-' "$LOCK_DIR" 2>&1)"; then
+# Before the shell opens it: opening a FIFO would block.
+try:
+    if not stat.S_ISREG(os.lstat(sys.argv[2]).st_mode):
+        sys.exit("%s is not a regular file" % sys.argv[2])
+except FileNotFoundError:
+    pass
+' "$LOCK_DIR" "$path" 2>&1)"; then
         err "$answer"
         return 1
     fi
@@ -353,6 +356,26 @@ publish_plist() {
 # fails, where mv would move the file into it.
 replace_file() {
     python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
+}
+
+# Fails, saying why, unless $PLIST is absent or a plist this install may
+# replace and put back: a regular file (a link would be cut by the rename),
+# this user's, writable by nobody else (launchd would not load it).
+plist_problem() {
+    python3 -I -c '
+import os, stat, sys
+path = sys.argv[1]
+try:
+    meta = os.lstat(path)
+except FileNotFoundError:
+    sys.exit(0)
+if stat.S_ISDIR(meta.st_mode):
+    sys.exit("%s is a directory; remove it before installing" % path)
+if not stat.S_ISREG(meta.st_mode):
+    sys.exit("%s is not a regular file (a symbolic link?); put the plist itself there before installing" % path)
+if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+    sys.exit("%s must be owned by this user and writable by nobody else; fix it before installing" % path)
+' "$PLIST"
 }
 
 # Whether $PLIST is still the plist this install writes for domain $1.
@@ -531,8 +554,9 @@ cmd_install() {
     local domain backup="" rc=0
     domain="$(loaded_domain "$LABEL" strict)" || return 1
     [[ -n "$domain" ]] || domain="$(install_domain)"
-    if [[ -d "$PLIST" ]]; then
-        err "$PLIST is a directory; remove it before installing"
+    local problem
+    if ! problem="$(plist_problem 2>&1)"; then
+        err "$problem"
         return 1
     fi
     # The installed plist is kept aside, to go back if the old job does not leave.
@@ -569,6 +593,10 @@ cmd_install() {
         # A process in the background session (a deploy runner started before
         # anyone logged in) cannot reach gui/ even while a console login exists.
         warn "launchctl bootstrap $GUI_DOMAIN failed; installing into $USER_DOMAIN"
+        if ! plist_is_ours "$domain"; then
+            err "$PLIST was replaced by another process during the install; left as it is"
+            return 1
+        fi
         domain="$USER_DOMAIN"
         publish_plist "$domain" || return 1
         rc=0
@@ -660,7 +688,9 @@ cmd_start() {
 cmd_stop() {
     local rc=0
     info "Stopping $DASHBOARD_LABEL..."
-    if [[ -f "$DASHBOARD_PLIST" ]]; then
+    # Whenever the installer is there, plist or not: a first dashboard install
+    # holds the lock before it publishes the plist.
+    if [[ -f "$DASHBOARD_SCRIPT" ]]; then
         dashboard_cmd stop || rc=$?
         # 75: another install, start or stop of the dashboard is running.
         if (( rc == 75 )); then
