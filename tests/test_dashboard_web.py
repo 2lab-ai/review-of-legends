@@ -3612,6 +3612,50 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
 
+    def test_reads_run_on_their_own_bounded_threads_and_fail_fast_past_the_bound(self) -> None:
+        # A read the page gave up on keeps its thread until the store answers: it holds one of
+        # the limits' own threads, never a shared worker, and past the bound a GET is a fast 503.
+        threads: list = []
+
+        class Recording(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "review_limits":
+                    threads.append(threading.current_thread().name)
+                return super().get_setting(key)
+
+        self.store = Recording()
+        client = self.make_client()
+        self.login(client)
+        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200)
+        self.assertTrue(threads and threads[0].startswith("rol-limits-read"), threads)
+        release = threading.Event()
+        held = [dashboard_web._submit_limits_read(lambda: release.wait(5)) for _ in range(dashboard_web.LIMITS_READ_WORKERS)]
+        try:
+            self.assertTrue(all(held))
+            busy = client.get("/api/settings/review-limits")
+            self.assertEqual((busy.status_code, busy.json()["error"]), (503, dashboard_web.LIMITS_READ_BUSY))
+            self.assertEqual(len(threads), 1, "the busy GET did not read the store")
+        finally:
+            release.set()
+        for future in held:
+            future.result(timeout=5)
+        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200, "the permits came back")
+
+    def test_a_read_cancelled_before_it_ran_returns_its_place(self) -> None:
+        release = threading.Event()
+        held = [dashboard_web._submit_limits_read(lambda: release.wait(5)) for _ in range(dashboard_web.LIMITS_READ_WORKERS)]
+        try:
+            # Both threads busy: pretend one place was queued behind them, then cancelled.
+            with mock.patch.object(dashboard_web, "LIMITS_READ_WORKERS", dashboard_web.LIMITS_READ_WORKERS + 1):
+                queued = dashboard_web._submit_limits_read(lambda: None)
+                self.assertIsNotNone(queued)
+                self.assertTrue(queued.cancel(), "it had not started")
+                self.assertIsNotNone(dashboard_web._submit_limits_read(lambda: None), "its place was returned")
+        finally:
+            release.set()
+        for future in held:
+            future.result(timeout=5)
+
     def test_a_write_answers_without_reading_the_config(self) -> None:
         # A config read that hangs or fails cannot keep a landed write from answering.
         client = self.make_client()

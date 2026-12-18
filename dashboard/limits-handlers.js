@@ -52,7 +52,11 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
-      if (outcome.confirmed) model.draft = null;
+      if (outcome.confirmed) {
+        model.draft = null;
+        // A write whose answer was lost did land: its error no longer holds.
+        model.actionError = null;
+      }
       model.change = null;
     } else if (model.notice && shown && ['maxDiffCharsText', 'source', 'updatedAt', 'updatedBy']
       .some((key) => shown[key] !== limits[key])) {
@@ -81,6 +85,8 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
 
   /** `afterWrite`: the read after a write's answer; when it ends, the form is free. */
   async function read(model, { afterWrite = false } = {}) {
+    // This read covers every read asked for before it.
+    model.readAgain = false;
     // Only for the read after a write's answer is one still in flight (it predates the
     // answer): it is aborted, and only this read applies.
     if (model.loading && model.readAbort) model.readAbort.abort('superseded');
@@ -141,10 +147,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
         if (afterWrite) model.saving = null;
       }
       render();
-      if (current() && model.readAgain) {
-        model.readAgain = false;
-        loadLimitSettings();
-      }
+      if (current() && model.readAgain) loadLimitSettings();
     }
   }
 
@@ -167,18 +170,24 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.notice = null;
     model.change = null;
     render();
-    let answer;
+    let raw;
     try {
-      answer = projectLimits(await request());
+      raw = await request();
     } catch (error) {
       // The draft stays for another try; reads (failing or not) leave this error alone.
       handleError(error, (described) => {
         model.actionError = described;
       });
+      // No answer at all (status 0): the write may have landed. A read now says what became
+      // of it, as after an answer, and clears this error if it did.
+      const lost = !error.status;
+      if (lost) model.change = { judge: (limits) => outcome(limits, false), unverified: null, blocksResend: false };
       model.saving = null;
-      render();
+      if (lost && getModel() === model) read(model);
+      else render();
       return;
     }
+    const answer = projectLimits(raw);
     // The answer acknowledges this write, and only that: another admin may have written
     // since (and this tab may already have read it), so which value is in effect comes
     // from the read that follows, which settles the change. Until it does, the form stays
@@ -187,8 +196,10 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     // Landed: the answer shows this write, or, for a reset, says "unknown" (a DELETE
     // leaves the value in effect to the read after it; a PUT always names its own value,
     // so "unknown" there proves nothing).
-    const landed = (saving === 'reset' && answer.source === 'unknown')
-      || (answer.known && outcome(answer, false).confirmed);
+    // A reset's acknowledgement is exactly the server's: "unknown" with no count and no error.
+    const resetAck = !!raw && raw.source === 'unknown' && raw.max_diff_chars === null
+      && raw.max_diff_chars_text === null && !answer.error;
+    const landed = (saving === 'reset' && resetAck) || (answer.known && outcome(answer, false).confirmed);
     const change = {
       judge: (limits) => outcome(limits, landed),
       unverified: landed ? UNVERIFIED_NOTICE[saving] : null,
@@ -202,7 +213,6 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     // At once, even while an ordinary read runs: that read is older than this answer, and
     // this one (which renders) aborts it and covers every read asked for before it.
     if (getModel() === model) {
-      model.readAgain = false;
       read(model, { afterWrite: true });
     } else {
       render();

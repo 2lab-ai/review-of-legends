@@ -340,6 +340,7 @@ describe('review limits handlers', () => {
   it('drops a read that started before a save answered; the read after it settles the save', async () => {
     const { named, model, handlers, timersPending, tree } = harness(DASHBOARD, { abortRejects: false });
     handlers.loadLimitSettings();
+    handlers.loadLimitSettings(); // a reload queued behind it: the read after the save covers it
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
@@ -446,20 +447,6 @@ describe('review limits handlers', () => {
     assert.equal(model.saving, null);
     assert.match(findById(tree(), 'limits-reset').textContent, /Use config/);
     assert.equal(findById(tree(), 'limits-reset').disabled, false);
-  });
-
-  it('after a failed read, a later read still reports what became of the save', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    named('reviewLimits')[0].reject(STORE_DOWN());
-    await settle();
-    assert.equal(model.notice, UNVERIFIED_NOTICE.save);
-    handlers.loadLimitSettings(); // Reload
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
-    await settle();
-    assert.match(model.notice, /^Your limit was saved, but another value is in effect now: 600,000 characters/);
   });
 
   it('an edit typed after a failed read is kept when a reload confirms the earlier save', async () => {
@@ -904,16 +891,44 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.limits.maxDiffCharsText, '600000');
   });
-  it('a failed save offers a Reload that only reads', async () => {
-    const { named, tree } = harness(DASHBOARD);
+  it('a save whose answer was lost is settled by the read that follows, which clears its error', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
     await settle();
-    clickReload(tree()); // the save may have landed with its answer lost
+    assert.match(model.actionError.title, /Cannot reach/);
+    clickReload(tree()); // the read it started is in flight: queued, nothing written again
     assert.equal(named('reviewLimits').length, 1);
-    assert.equal(named('putReviewLimits').length, 1, 'nothing written again');
+    assert.equal(named('putReviewLimits').length, 1);
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // it did land
+    await settle();
+    assert.equal(model.actionError, null, 'the write error no longer holds');
+    assert.match(model.notice, /^Limit saved. The next review attempt/);
+    assert.equal(findById(tree(), 'limits-save').textContent, 'Saved');
   });
 
+  it('a save whose answer was lost and did not land keeps its error and the draft', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    named('reviewLimits')[0].resolve(DASHBOARD);
+    await settle();
+    assert.match(model.actionError.title, /Cannot reach/);
+    assert.equal(model.draft, '500000');
+    assert.match(model.notice, /^The server did not confirm the new limit/);
+  });
+
+  it('a reset answered with anything but the server\'s acknowledgement is not called a removal', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].resolve({ source: 'unknown', error: 'upstream unavailable' });
+    await settle();
+    assert.equal(model.notice, UNCONFIRMED_PENDING_NOTICE);
+    named('reviewLimits')[0].reject(STORE_DOWN());
+    await settle();
+    assert.equal(model.notice, null, 'nothing says the limit was removed');
+  });
   it('a save the override for which was removed since says so, even when the number is the same', async () => {
     const { named, model, tree } = harness({ ...CONFIG, max_diff_chars: 400000, config_max_diff_chars: 400000 });
     typeAndSubmit(tree(), '400000');
@@ -991,6 +1006,7 @@ describe('review limits handlers', () => {
     await settle();
     named('reviewLimits')[0].reject(STORE_DOWN());
     await settle();
+    assert.equal(model.notice, UNVERIFIED_NOTICE.save);
     clickReload(tree());
     clickReload(tree()); // a second reload, queued behind the first
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
@@ -1000,30 +1016,25 @@ describe('review limits handlers', () => {
     assert.equal(model.limits.lastKnown, false);
     assert.equal(findById(tree(), 'limits-save').disabled, false, 'the kept draft can be sent again, knowingly');
   });
-  it('a reload asked for before a save answered is covered by the read after it', async () => {
-    const { named, handlers, tree } = harness(DASHBOARD);
-    handlers.loadLimitSettings();
-    handlers.loadLimitSettings(); // queued behind the first
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    assert.equal(named('reviewLimits').length, 2);
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    assert.equal(named('reviewLimits').length, 2, 'no third read: the read after the save covered the queued one');
-  });
-
   it('through the real ApiClient, a config-down 503 offers the blank form and an override can be saved', async () => {
     // The server's own answers, through fetch: the 503 body must keep its source and range.
     const sent = [];
+    let saved = null;
     const fetchImpl = async (url, options) => {
       sent.push({ url, options });
-      if (options.method === 'GET') {
-        return { status: 503, ok: false, text: async () => JSON.stringify(
-          { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 50000, max: 300000 }) };
+      const reply = (status, body) => ({ status, ok: status < 300, text: async () => JSON.stringify(body) });
+      if (options.method === 'PUT') {
+        saved = JSON.parse(options.body).max_diff_chars;
+        return reply(200, { max_diff_chars: saved, max_diff_chars_text: String(saved), source: 'dashboard',
+          updated_at: null, updated_by: 'admin@company.example' });
       }
-      return { status: 200, ok: true, text: async () => JSON.stringify(
-        { max_diff_chars: 400000, max_diff_chars_text: '400000', source: 'dashboard', updated_at: null, updated_by: null }) };
+      if (saved === null) {
+        return reply(503, { error: 'config max_diff_chars unavailable: bad json', source: 'unknown', min: 50000, max: 300000 });
+      }
+      // The config is still unreadable; the dashboard value decides.
+      return reply(200, { max_diff_chars: saved, max_diff_chars_text: String(saved), source: 'dashboard',
+        config_max_diff_chars: null, config_max_diff_chars_text: null, min: 50000, max: 300000, default: 180000,
+        updated_at: null, updated_by: 'admin@company.example', error: 'config max_diff_chars unavailable: bad json' });
     };
     const api = new ApiClient({ fetchImpl });
     api.csrfToken = 'token';
@@ -1049,6 +1060,11 @@ describe('review limits handlers', () => {
     const put = sent.find((request) => request.options.method === 'PUT');
     assert.equal(put.options.body, JSON.stringify({ max_diff_chars: 200000 }));
     assert.equal(put.options.headers['X-Limits-Answer'], 'write');
+    await settle();
+    assert.equal(sent.filter((request) => request.options.method === 'GET').length, 2, 'the read after the save');
+    assert.match(tree.textContent, /at most\s*200,000 characters/);
+    assert.doesNotMatch(tree.textContent, /last known/);
+    assert.equal(findById(tree, 'limits-save').textContent, 'Saved');
   });
 
   it('a stale read that fails with a 401 after a save answered still reaches session handling', async () => {
