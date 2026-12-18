@@ -28,6 +28,7 @@ from the environment, the settings file or a request header.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -3626,16 +3627,28 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(loader.call_count, 0, "not a config read that failed quietly: none at all")
 
     def _block_limits_reads(self):
-        """Block config loads on the limits threads until ``release`` is set; ``entered`` names
-        each thread that got in, ``stored`` each thread that read the store."""
-        release, entered, stored = threading.Event(), [], []
+        """Block config loads on the limits threads until ``release`` is set. ``entered`` names
+        each thread that got in (``both_in`` is set at the second), ``stored`` each thread that
+        read the store, and ``third_queued`` is set once a third read was handed to the executor."""
+        release, both_in, third_queued = threading.Event(), threading.Event(), threading.Event()
+        entered, stored, submitted = [], [], []
         real_load = svc.load_config
+        real_submit = dashboard_web.LIMITS_READS.submit
 
         def load(path):
             if threading.current_thread().name.startswith("rol-limits-read"):
                 entered.append(threading.current_thread().name)
+                if len(entered) == 2:
+                    both_in.set()
                 release.wait(30)
             return real_load(path)
+
+        def submit(fn, *args):
+            future = real_submit(fn, *args)
+            submitted.append(future)
+            if len(submitted) == 3:
+                third_queued.set()
+            return future
 
         class Recording(FakeDashboardStore):
             def get_setting(self, key: str):
@@ -3644,31 +3657,27 @@ class ReviewLimitsSettingsTest(AppTestCase):
                 return super().get_setting(key)
 
         self.store = Recording()
-        return release, entered, stored, mock.patch.object(svc, "load_config", side_effect=load)
-
-    def _wait_for(self, predicate, seconds: float = 5.0) -> bool:
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        return predicate()
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(svc, "load_config", side_effect=load))
+        patches.enter_context(mock.patch.object(dashboard_web.LIMITS_READS, "submit", side_effect=submit))
+        return release, both_in, third_queued, entered, stored, patches
 
     def test_stalled_limits_reads_queue_on_their_two_threads_and_never_delay_a_write(self) -> None:
-        release, entered, stored, patch = self._block_limits_reads()
+        release, both_in, third_queued, entered, stored, patches = self._block_limits_reads()
         client = self.make_client()
         identity = self.login(client)
         results: list = []
         readers = [threading.Thread(target=lambda: results.append(client.get("/api/settings/review-limits").status_code))
                    for _ in range(3)]
-        with patch:
+        with patches:
             try:
                 for reader in readers[:2]:
                     reader.start()
-                self.assertTrue(self._wait_for(lambda: len(entered) == 2), "both limits threads stall in the config read")
+                self.assertTrue(both_in.wait(5), "both limits threads stall in the config read")
                 readers[2].start()
+                self.assertTrue(third_queued.wait(5), "a third read was handed to the executor")
                 time.sleep(0.2)
-                self.assertEqual(len(entered), 2, "a third read waits: there are two limits threads")
+                self.assertEqual(len(entered), 2, "it waits: there are two limits threads")
                 put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                                  headers=self.limits_headers(identity))
                 self.assertEqual(put.status_code, 200)
@@ -3683,19 +3692,20 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertTrue(entered and all(name.startswith("rol-limits-read") for name in entered + stored), (entered, stored))
 
     def test_a_read_that_waited_in_the_queue_past_the_page_s_deadline_is_skipped(self) -> None:
-        release, entered, stored, patch = self._block_limits_reads()
+        release, both_in, third_queued, entered, stored, patches = self._block_limits_reads()
         client = self.make_client()
         self.login(client)
         results: list = []
         readers = [threading.Thread(target=lambda: results.append(client.get("/api/settings/review-limits").status_code))
                    for _ in range(3)]
-        with patch, mock.patch.object(dashboard_web, "LIMITS_READ_STALE_SECONDS", 0.3):
+        with patches, mock.patch.object(dashboard_web, "LIMITS_READ_STALE_SECONDS", 0.3):
             try:
                 for reader in readers[:2]:
                     reader.start()
-                self.assertTrue(self._wait_for(lambda: len(entered) == 2))
-                readers[2].start()  # queued behind them
-                time.sleep(0.6)  # longer than the deadline, while it waits
+                self.assertTrue(both_in.wait(5))
+                readers[2].start()
+                self.assertTrue(third_queued.wait(5), "it is queued (its time was taken before this)")
+                time.sleep(0.6)  # past the deadline, while it waits
                 release.set()
                 for reader in readers:
                     reader.join(timeout=30)
@@ -3704,6 +3714,24 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(sorted(results), [200, 200, 503], "the queued read is skipped when its turn comes")
         self.assertEqual(len(entered), 2, "the skipped read read neither the config")
         self.assertEqual(len(stored), 2, "nor the store")
+
+    def test_with_both_the_config_and_the_store_unreadable_the_answer_is_the_store_failure(self) -> None:
+        # Not the config-only 503 ("unknown", which says no override is set): the store, which
+        # may hold one, was not read.
+        class Unreadable(FakeDashboardStore):
+            def get_setting(self, key: str):
+                if key == "review_limits":
+                    raise sqlite3.OperationalError("database is locked")
+                return super().get_setting(key)
+
+        client = self.make_client()
+        identity = self.login(client)
+        client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                   headers=self.limits_headers(identity))
+        self.store.__class__ = Unreadable
+        self.config_path.write_text("{ not json", encoding="utf-8")
+        read = client.get("/api/settings/review-limits")
+        self.assertEqual((read.status_code, read.json()), (503, {"error": dashboard_web.LIMITS_READ_FAILED}))
 
     def test_a_read_sees_an_override_set_while_it_read_the_config(self) -> None:
         # The GET reads the config first and the store after it: an override another admin sets

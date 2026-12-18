@@ -22,8 +22,9 @@ export const READ_SECONDS = 20;
  *  until the read after the write's answer ends. `change` (the last write's outcome)
  *  survives a failed read until the next successful read, which settles it, or an edit.
  *  `error` is a read's (with Reload; it stays until a read answers), `actionError` a
- *  failed save's or reset's (until the next one). `lostWrite`: a write that got no answer;
- *  the next successful read checks whether it shows what that write asked for. */
+ *  failed save's or reset's (until the next one). `lostWrite`: a write that got no answer
+ *  (or a gateway's 502/504); every successful read checks whether it `shows` what that write
+ *  asked for, and until an edit its draft is not resent blind (`blocksResend`). */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
@@ -60,7 +61,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     // unknown (it may still land: later reads keep checking until one shows it, or a new
     // write starts over). Nothing is claimed either way, and the draft stays.
     if (model.lostWrite) {
-      if (model.lostWrite(limits)) {
+      if (model.lostWrite.shows(limits)) {
         model.actionError = null;
         model.lostWrite = null;
       } else {
@@ -165,6 +166,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     model.draft = value;
     model.notice = null;
     model.change = null;
+    if (model.lostWrite) model.lostWrite.blocksResend = false;
     if (!model.limits) return;
     syncLimitForm(parseLimitDraft(value, model.limits), { busy: model.saving !== null });
   }
@@ -188,18 +190,23 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       handleError(error, (described) => {
         model.actionError = described;
       });
-      // No answer at all (status 0): the write may have landed. A read now shows what is in
-      // effect, without claiming what became of the write.
-      if (!error.status) {
-        model.lostWrite = saving === 'reset'
-          ? (limits) => limits.source !== 'dashboard'
-          : (limits) => outcome(limits, false).confirmed;
+      // No answer at all (status 0), or a gateway's (502, 504) while the write may still be
+      // running: it may have landed. A read now shows what is in effect, without claiming
+      // what became of the write.
+      const lost = !error.status || error.status === 502 || error.status === 504;
+      if (lost) {
+        model.lostWrite = {
+          shows: saving === 'reset'
+            ? (limits) => limits.source !== 'dashboard'
+            : (limits) => outcome(limits, false).confirmed,
+          blocksResend: saving === 'save',
+        };
         // What is on screen predates a write that may have landed: no reset (or blind save)
         // against it until the read below shows what is in effect.
         if (model.limits) model.limits = { ...model.limits, lastKnown: true, noOverride: false };
       }
       model.saving = null;
-      if (!error.status && getModel() === model) read(model);
+      if (lost && getModel() === model) read(model);
       else render();
       return;
     }

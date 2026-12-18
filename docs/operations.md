@@ -1636,8 +1636,9 @@ for one of them, and a read that waited longer than the page waits (20 seconds) 
 turn comes. These reads are not rate-limited per session, and their queue is not bounded beyond that: while
 the store stalls, each read asked for (a tab asks for one at a time, a new one at most every 20
 seconds) waits on the server until a thread frees, then is skipped if stale. An account that floods
-them slows only other review-limits reads, never a save or another page. When a save or reset gets no answer at all,
-the page reads at once and shows what is in effect, keeping the draft; until a read shows what the
+them slows only other review-limits reads, never a save or another page. When a save or reset gets no answer at all
+(or a gateway's 502 or 504), the page reads at once and shows what is in effect, keeping the draft
+(not sent again unedited until a read has shown what is in effect); until a read shows what the
 write asked for, the page says the change was not confirmed (it may still take effect), without
 claiming either outcome. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as

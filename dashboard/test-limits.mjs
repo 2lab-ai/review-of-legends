@@ -748,6 +748,15 @@ describe('review limits handlers', () => {
     handlers.saveLimits();
     handlers.resetLimits();
     assert.equal(named('putReviewLimits').length + named('deleteReviewLimits').length, 2);
+    named('putReviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
+    await settle();
+    assert.equal(model.saving, 'save', 'busy until B\'s own read answers');
+    assert.equal(named('reviewLimits').length, 2, 'B\'s fresh read');
+    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 550000 });
+    await settle();
+    assert.equal(model.saving, null);
+    assert.equal(model.limits.maxDiffCharsText, '550000');
+    assert.match(model.notice, /^Limit saved. The next review attempt/);
   });
   it('a reset confirmed by a read that cannot name the config value keeps the typed draft', async () => {
     const { named, model, handlers, tree } = harness(DASHBOARD);
@@ -886,19 +895,36 @@ describe('review limits handlers', () => {
     assert.equal(findById(tree(), 'limits-save').textContent, 'Saved', 'the value in effect is the draft');
   });
 
-  it('a save whose answer was lost and did not land: the draft stays, Save offers it again', async () => {
-    const { named, model, tree } = harness(DASHBOARD);
+  it('a save whose answer was lost is not resent blind before a read shows what is in effect', async () => {
+    const { named, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
     await settle();
-    named('reviewLimits')[0].resolve(DASHBOARD);
+    let section = tree();
+    assert.equal(findById(section, 'limits-save').disabled, true, 'its read is pending');
+    submit(section);
+    named('reviewLimits')[0].reject(STORE_DOWN()); // and fails
     await settle();
-    assert.equal(model.notice, null, 'nothing is claimed');
-    assert.equal(model.actionError.title, 'The change was not confirmed', 'its outcome is unknown, and said so');
-    assert.match(model.actionError.detail, /may still take effect/);
-    assert.equal(model.draft, '500000');
-    assert.match(tree().textContent, /at most\s*400,000 characters/);
-    assert.equal(findById(tree(), 'limits-save').disabled, false);
+    section = tree();
+    assert.equal(findById(section, 'limits-save').disabled, true, 'still nothing read since');
+    submit(section);
+    assert.equal(named('putReviewLimits').length, 1, 'no blind resend');
+    typeInto(section, '500000'); // typed again: the admin's call
+    assert.equal(findById(section, 'limits-save').disabled, false);
+    submit(section);
+    assert.equal(named('putReviewLimits').length, 2);
+  });
+
+  it('a gateway 504 is treated like a lost answer: a read follows and settles the error', async () => {
+    const { named, model, tree } = harness(DASHBOARD);
+    typeAndSubmit(tree(), '500000');
+    named('putReviewLimits')[0].reject(new ApiError(504, { body: { error: 'gateway timeout' } }));
+    await settle();
+    assert.equal(named('reviewLimits').length, 1, 'a read follows');
+    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // it landed after the gateway gave up
+    await settle();
+    assert.equal(model.actionError, null);
+    assert.equal(findById(tree(), 'limits-save').textContent, 'Saved');
   });
 
   it('a later save that answers starts over: the lost one no longer judges its read', async () => {
@@ -922,7 +948,12 @@ describe('review limits handlers', () => {
     await settle();
     named('reviewLimits')[0].resolve(DASHBOARD); // still being written: the old value
     await settle();
-    assert.equal(model.actionError.title, 'The change was not confirmed');
+    assert.equal(model.notice, null, 'nothing is claimed');
+    assert.equal(model.actionError.title, 'The change was not confirmed', 'its outcome is unknown, and said so');
+    assert.match(model.actionError.detail, /may still take effect/);
+    assert.equal(model.draft, '500000');
+    assert.match(tree().textContent, /at most\s*400,000 characters/);
+    assert.equal(findById(tree(), 'limits-save').disabled, false, 'a read was shown: saving again is the admin\'s call');
     clickReload(tree()); // it has landed since
     named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
     await settle();
@@ -968,6 +999,9 @@ describe('review limits handlers', () => {
     assert.equal(model.notice, UNVERIFIED_NOTICE.save, 'not "the next review attempt reads up to…"');
     assert.equal(model.draft, '500000');
     assert.equal(model.limits.lastKnown, true);
+    // Above the safe-integer range the number must still be what the digits read as.
+    assert.equal(projectLimits({ ...DASHBOARD, max_diff_chars: 9007199254740992, max_diff_chars_text: '500000' }).known, false);
+    assert.equal(projectLimits(JSON.parse('{"max_diff_chars": 9223372036854775807, "max_diff_chars_text": "9223372036854775807", "source": "config"}')).known, true);
   });
 
   it('a reset whose answer was lost, read back still showing the override: not confirmed', async () => {

@@ -17,14 +17,12 @@ function wholeNumber(value, fallback) {
  *  loses digits past 2**53 and is Infinity past ~1.8e308; the config may set any positive
  *  integer), else a number small enough to be exact; null when neither is one. */
 function count(value, digits) {
-  const exact = wholeNumber(value, null);
   if (typeof digits === 'string' && /^[1-9]\d*$/.test(digits)) {
-    // Both given: the digits decide only where the number cannot be exact (absent, or past
-    // 2**53, even Infinity); any other number must say the same, or neither is believed.
-    const beyondExact = value === undefined || value === null
-      || (typeof value === 'number' && value > Number.MAX_SAFE_INTEGER);
-    return beyondExact || String(exact) === digits ? digits : null;
+    // Both given: the number must be what the digits read as (rounded past 2**53, Infinity
+    // past ~1.8e308), or neither is believed; the digits keep every digit.
+    return value === undefined || value === null || Number(digits) === value ? digits : null;
   }
+  const exact = wholeNumber(value, null);
   return exact === null ? null : String(exact);
 }
 
@@ -89,7 +87,8 @@ export function limitDraft(model) {
  *  `change.blocksResend`). Typing a value (even the same number) or a successful read lifts it. */
 export function saveBlocked(model) {
   return !!model.limits && model.limits.lastKnown
-    && (model.draft === null || (!!model.change && model.change.blocksResend));
+    && (model.draft === null || (!!model.change && model.change.blocksResend)
+      || (!!model.lostWrite && model.lostWrite.blocksResend));
 }
 
 /** The typed draft, checked as the server will: a whole number in range.
