@@ -660,13 +660,15 @@ def settle(
     """
     prefix = f"{repo} pr #{number}"
     wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
+    identity: Dict[str, str] = {}  # the key and account of the first try: a retry reads neither again
 
     def attempt(dismissed: Optional[List[int]] = None) -> str:
         choices, readable = read_stored()  # the dashboard's switch, read on every try
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
-            runner, prefix, reviewed_base, scope_base, scope_holds, wrote=wrote, dismissed=dismissed,
+            runner, prefix, reviewed_base, scope_base, scope_holds, wrote=wrote, identity=identity,
+            dismissed=dismissed,
         )
 
     def suffix() -> str:
@@ -697,14 +699,11 @@ def settle(
                     return (f"The review scope was confirmed on a retry, but the approval of {head_sha[:12]} could "
                             f"not be confirmed ({_failure(exc)}): check the pull request's reviews before "
                             "retriggering." + suffix())
-                late = (" An approval of this head GitHub listed late may still stand: check the pull request's "
-                        "reviews.")
-                if is_rate_limited(exc):
-                    return f"{note} Trying again failed ({_failure(exc)}).{late}" + suffix()
-                note = f"{note} Trying again failed ({_failure(exc)})."
-                if retry == len(SCOPE_RETRY_DELAYS):
-                    # The last try ended before it could list the reviews again.
-                    note += late
+                note += f" Trying again failed ({_failure(exc)})."
+                if is_rate_limited(exc) or retry == len(SCOPE_RETRY_DELAYS):
+                    # The retries end before a try could list the reviews again.
+                    return (note + " An approval of this head GitHub listed late may still stand: check the pull "
+                            "request's reviews." + suffix())
         return note + suffix()
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
@@ -740,6 +739,7 @@ def _settle(
     scope_holds: Optional[Callable[[str], bool]] = None,
     *,
     wrote: Dict[str, bool],
+    identity: Dict[str, str],
     dismissed: Optional[List[int]] = None,
 ) -> str:
     """settle, one try. A scope that cannot be checked takes the head's approval back, then raises
@@ -747,26 +747,32 @@ def _settle(
     (``dismissed``: the review ids taken back so far) every take-back skips those reviews, and they
     do not count as approvals should GitHub still list them so, while an approval GitHub lists only
     now is taken back like any other. ``wrote["approval"]`` is set before an approval POST, so a try
-    that fails after it is not repeated."""
+    that fails after it is not repeated. ``identity`` keeps the first try's key and account: a retry
+    acts as the account whose approvals it took back, and reads neither again."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     switched_off = not reasons and not settings["enabled"] and settings["source"] != "unreadable"
     if switched_off and dismissed is None:
         return ""
-    # A retry that cannot use the key cannot list the reviews again: say what may still stand.
-    unlisted = (" An approval of this head GitHub listed late may still stand: check the pull request's reviews."
-                if dismissed is not None else "")
-    token, problem = _usable_token(config, config_dir, prefix, log)
-    if problem:
-        return (f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}.") + unlisted
-    if token is None:
-        # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
-        if not reasons and settings["enabled"]:
-            log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
-                f"at {token_path(config, config_dir)} (approver set)")
-        return f"Not approved: the approver key is gone.{unlisted}" if unlisted else ""
     gh_bin = str(config.get("gh_bin", "gh"))
     kwargs = {"runner": runner}
-    login = approver_login(gh_bin, token, **kwargs)
+    if identity:
+        token, login = identity["token"], identity["login"]
+    else:
+        token, problem = _usable_token(config, config_dir, prefix, log)
+        if problem:
+            return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
+        if token is None:
+            # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
+            if not reasons and settings["enabled"]:
+                log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
+                    f"at {token_path(config, config_dir)} (approver set)")
+            return ""
+        login = approver_login(gh_bin, token, **kwargs)
+        identity.update(token=token, login=login)
+
+    def standing(review: Dict[str, Any]) -> bool:
+        # A review this settlement dismissed is not standing, whatever GitHub still lists.
+        return review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])
 
     def take_back(note: str, try_again: bool = False) -> str:
         """``note``, after dismissing the approver's approvals of the head: they cover a diff that was
@@ -783,8 +789,7 @@ def _settle(
         except ApproverError as exc:
             log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
             return may_still_stand(f"the pull request's reviews could not be listed ({_failure(exc)})")
-        mine = [review for review in _mine_approved(listed, login)
-                if review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])]
+        mine = [review for review in _mine_approved(listed, login) if standing(review)]
         count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
                                        f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
         if failures:
@@ -902,10 +907,6 @@ def _settle(
     problem = approval_gate()
     if problem:
         return refuse(f"Not approved: {problem}.")
-
-    def standing(review: Dict[str, Any]) -> bool:
-        # A review this settlement dismissed is not standing, whatever GitHub still lists.
-        return review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])
 
     if any(standing(review) for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."

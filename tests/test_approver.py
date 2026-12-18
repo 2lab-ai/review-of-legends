@@ -245,8 +245,8 @@ class SettleTest(unittest.TestCase):
             pr_author=author, reasons=list(reasons), files_total=files_total,
             reviewed_diff=approver.diff_identity(self.files), read_stored=read_stored,
             current_pr=current_pr or (lambda: self.pr), current_files=current_files or (lambda: self.listed),
-            reviewer_login=lambda: self.reviewer, approval_gate=lambda: self.gate, version="v1.4.0",
-            log=self.logs.append, runner=fake, reviewed_base=reviewed_base, **scope,
+            reviewer_login=lambda: self.reviewer, approval_gate=scope.pop("approval_gate", lambda: self.gate),
+            version="v1.4.0", log=self.logs.append, runner=fake, reviewed_base=reviewed_base, **scope,
         )
 
     def test_a_moved_base_approves_only_where_the_repository_scope_is_the_same(self) -> None:
@@ -343,13 +343,6 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
         self.assertEqual([post["commit_id"] for post in self.approvals(fake)], [HEAD])
         self.assertIn("Approved by approver-bot", note)
-        # With no earlier approval: nothing to take back, and the retried read approves.
-        fake = FakeGh()
-        flaky = mock.Mock(side_effect=[self.unavailable(), True])
-        with mock.patch.object(approver.time, "sleep"):
-            self.assertIn("Approved by approver-bot", self.settle_scope(fake, moved, flaky))
-        self.assertEqual(fake.dismissed(), [])
-        self.assertEqual([post["commit_id"] for post in self.approvals(fake)], [HEAD], "a first approval is posted")
 
     def test_a_retry_takes_back_what_stands_and_skips_what_it_took_back(self) -> None:
         # GitHub's first listing missed approval 2 (or it came during the wait), and still lists
@@ -430,19 +423,29 @@ class SettleTest(unittest.TestCase):
         self.assertIn("auto-approve was turned off while the review scope could not be checked", note)
         self.assertEqual(self.approvals(fake), [])
 
-    def test_a_key_gone_during_the_wait_says_an_approval_may_stand(self) -> None:
-        # The approver key is removed (or turns unreadable) during the wait: the retry cannot list the
-        # reviews again, so it says that an approval listed late may still stand.
-        self.key()
-        for remove, said in ((lambda path: path.unlink(), "the approver key is gone"),
-                             (lambda path: path.write_text("not a token\n", encoding="utf-8"), "cannot be used")):
-            with self.subTest(said=said):
+    def test_a_retry_keeps_the_first_try_s_key_and_account(self) -> None:
+        # The key file is removed, or replaced by another account's, during the wait. The retry acts
+        # as the account whose approvals the first try took back: it reads neither the key nor the
+        # account again, and takes back that account's approval GitHub lists only now.
+        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        for change in (lambda path: path.unlink(), lambda path: approver.write_token(path, CLASSIC)):
+            with self.subTest():
                 self.key()
-                with mock.patch.object(approver.time, "sleep", side_effect=lambda seconds: remove(self.dir / "approver.token")):
-                    note = self.settle_scope(self.approved_at_head(), dict(self.pr, base={"ref": "main", "sha": "e" * 40}),
-                                             mock.Mock(side_effect=self.unavailable()))
-                self.assertIn(said, note)
-                self.assertIn("An approval of this head GitHub listed late may still stand", note)
+                fake = self.approved_at_head()
+
+                def wait(seconds, fake=fake, change=change):
+                    change(self.dir / "approver.token")
+                    fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
+
+                with mock.patch.object(approver.time, "sleep", side_effect=wait), \
+                        mock.patch.object(approver, "approver_login", wraps=approver.approver_login) as identity:
+                    note = self.settle_scope(fake, moved, mock.Mock(side_effect=[self.unavailable(), False]))
+                identity.assert_called_once()
+                self.assertIn("not the one this review used", note)
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
+                                                    "repos/o/r/pulls/7/reviews/2/dismissals"])
+                self.assertTrue(all(call["env"]["GH_TOKEN"] == FINE for call in fake.calls if call["env"]),
+                                "every call with the first try's key")
 
     def test_a_review_that_named_no_base_commit_still_has_its_scope_checked(self) -> None:
         # The review's pull request named no base commit (service-only scope, scope_base ""). The base
@@ -557,35 +560,41 @@ class SettleTest(unittest.TestCase):
                 late = iter([2, 3])
 
                 def appear(seconds):
-                    # An approval of the reviewed head listed late, and one of a newer head (99...).
+                    # An approval of the reviewed head listed late, one of a newer head (99...), and a
+                    # person's approval of the reviewed head: only the approver's of this head go.
                     fake.reviews.append({"id": next(late), "state": "APPROVED", "commit_id": HEAD,
                                          "login": "approver-bot"})
                     fake.reviews.append({"id": 50 + len(fake.reviews), "state": "APPROVED", "commit_id": "9" * 40,
                                          "login": "approver-bot"})
+                    fake.reviews.append({"id": 80 + len(fake.reviews), "state": "APPROVED", "commit_id": HEAD,
+                                         "login": "a-person"})
 
                 with mock.patch.object(approver.time, "sleep", side_effect=appear) as sleep:
                     note = self.settle_scope(fake, [moved, answer], flaky)
                 self.assertIn(why, note)
                 self.assertEqual(sleep.call_count, sleeps)
-                ended = [review["id"] for review in fake.reviews if review["commit_id"] == HEAD]
+                ended = [review["id"] for review in fake.reviews
+                         if review["commit_id"] == HEAD and review["login"] == "approver-bot"]
                 self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/%d/dismissals" % i for i in ended],
-                                 "every approval of the reviewed head, none of the newer head's")
+                                 "every approval of the reviewed head by the approver; no newer head's, no person's")
                 self.assertEqual(self.approvals(fake), [])
 
     def test_a_retry_that_ends_before_listing_reviews_says_an_approval_may_stand(self) -> None:
-        # The approver identity cannot be read on the retries (a rate limit, or failures to the
-        # last try): no listing ran, so the note says an approval listed late may still stand.
+        # The scope recovers, but the approval gate cannot be read on the retries (a rate limit, or
+        # failures to the last try): no listing ran, so the note says an approval listed late may
+        # still stand.
         self.key()
         moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        for failures, waits in (([approver.ApproverError("gh api user failed (HTTP 429)", status=429)], 1),
-                                ([approver.ApproverError("gh api user failed (HTTP 502)", status=502)] * 2, 2)):
-            with self.subTest(status=failures[0].status):
-                identity = mock.Mock(side_effect=["approver-bot", *failures])
-                with mock.patch.object(approver.time, "sleep") as sleep, \
-                        mock.patch.object(approver, "approver_login", identity):
-                    note = self.settle_scope(self.approved_at_head(), moved, mock.Mock(side_effect=self.unavailable()))
+        for status, waits in ((429, 1), (502, 2)):
+            with self.subTest(status=status):
+                gate = mock.Mock(side_effect=self.unavailable("GitHub API GET failed: %d" % status, status))
+                with mock.patch.object(approver.time, "sleep") as sleep:
+                    note = self.settle(self.approved_at_head(), current_pr=lambda: moved, scope_base="d" * 40,
+                                       scope_holds=mock.Mock(side_effect=[self.unavailable(), True, True]),
+                                       approval_gate=gate)
                 self.assertEqual(sleep.call_count, waits)
-                self.assertIn("An approval of this head GitHub listed late may still stand", note)
+                self.assertIn("Trying again failed (HTTP %d). An approval of this head GitHub listed late may "
+                              "still stand" % status, note)
 
     def test_a_malformed_answer_on_a_retry_is_unknown(self) -> None:
         # A head that is not an object, or an answer that is a list: unknown, the late approval is
