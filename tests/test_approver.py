@@ -237,7 +237,7 @@ class SettleTest(unittest.TestCase):
         approver.write_token(self.dir / "approver.token", FINE)
 
     def settle(self, fake: FakeGh, reasons=(), author: str = "dev", stored=None, files_total: int = 3,
-               stored_readable: bool = True, current_pr=None, reviewed_base: str = "", current_files=None,
+               stored_readable: bool = True, current_pr=None, current_files=None,
                **scope) -> str:
         read_stored = scope.pop("read_stored", lambda: (stored, stored_readable))
         return approver.settle(
@@ -247,7 +247,7 @@ class SettleTest(unittest.TestCase):
             current_pr=current_pr or (lambda: self.pr), current_files=current_files or (lambda: self.listed),
             reviewer_login=scope.pop("reviewer_login", lambda: self.reviewer),
             approval_gate=scope.pop("approval_gate", lambda: self.gate),
-            version="v1.4.0", log=self.logs.append, runner=fake, reviewed_base=reviewed_base, **scope,
+            version="v1.4.0", log=self.logs.append, runner=fake, **scope,
         )
 
     def test_a_moved_base_approves_only_where_the_repository_scope_is_the_same(self) -> None:
@@ -957,33 +957,40 @@ class SettleTest(unittest.TestCase):
         self.assertIn("(HTTP 429)", note)
         self.assertEqual(fake.posts(), [])
 
-    def test_an_unnamed_base_is_read_again_before_a_filled_file_s_base_is_judged(self) -> None:
-        # The review read a file from the diff of base d; GitHub's first answer names no base. That
-        # is unknown, not moved: read again. At d the head is approved again; at e the unchanged
-        # listing cannot vouch for that patch, and nothing is approved.
-        self.key()
-        for base, said, posts in (("d", "Approved by approver-bot", 1),
-                                  ("e", "base moved since this review read a file from the diff of the old base", 0)):
-            with self.subTest(base=base):
-                fake = self.approved_at_head()
-                named = dict(self.pr, base={"ref": "main", "sha": base * 40})
-                current = mock.Mock(side_effect=itertools.chain([dict(self.pr)], itertools.repeat(named)))
-                with mock.patch.object(approver.time, "sleep") as sleep:
-                    note = self.settle(fake, current_pr=current, reviewed_base="d" * 40)
-                sleep.assert_called_once()
-                self.assertIn(said, note)
-                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
-                self.assertEqual(len(fake.posts()), posts)
+    def filled_reasons(self) -> list:
+        """A review whose agents passed it, but that read one file from the pull request's diff."""
+        return approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False,
+                                 not_read=[], filled=1)
 
-    def test_a_file_read_from_the_old_base_s_diff_is_not_approved_after_the_base_moved(self) -> None:
+    def test_a_review_that_read_a_file_from_the_pull_request_s_diff_is_not_approved(self) -> None:
+        # An approval rests only on GitHub's own per-file patches: nothing is posted.
+        self.assertEqual(["1 file(s) recovered from the pull request's diff, not from GitHub's own per-file patches"],
+                         self.filled_reasons())
         self.key()
         fake = FakeGh()
-        moved = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
-        note = self.settle(fake, current_pr=lambda: moved, reviewed_base="d" * 40)
+        self.settle(fake, reasons=self.filled_reasons())
         self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
-        self.assertIn("base moved since this review read a file", note)
-        same = dict(self.pr, base={"ref": "main", "sha": "d" * 40})
-        self.assertIn("Approved by approver-bot", self.settle(FakeGh(), current_pr=lambda: same, reviewed_base="d" * 40))
+
+    def test_a_filled_review_takes_back_an_earlier_approval_of_its_head(self) -> None:
+        # An approval of this head given earlier (by a version that approved filled reviews, or
+        # before the base moved and changed the diff) must not stand where GitHub keeps it.
+        self.key()
+        fake = FakeGh(reviews=[{"id": 4, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"}])
+        note = self.settle(fake, reasons=self.filled_reasons())
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/4/dismissals"])
+        self.assertIn("Dismissed 1", note)
+        self.assertEqual([post for post in fake.posts() if post.get("event") == "APPROVE"], [])
+
+    def test_a_base_that_moves_during_the_approval_alone_does_not_withdraw_it(self) -> None:
+        # Every file came from GitHub's list, which did not change: the approval holds the
+        # head and that list, not the base commit.
+        self.key()
+        fake = FakeGh()
+        note = self.settle(fake, current_pr=lambda: dict(
+            self.pr, base={"ref": "main", "sha": ("e" if fake.post_tried else "d") * 40}))
+        self.assertEqual(len(fake.posts()), 1)
+        self.assertEqual(fake.dismissed(), [])
+        self.assertIn("Approved by approver-bot", note)
 
     def test_a_passing_review_is_approved_at_its_head(self) -> None:
         self.key()

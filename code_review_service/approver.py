@@ -452,15 +452,15 @@ def diff_identity(files: List[Dict[str, Any]]) -> str:
 
 
 def blockers(
-    *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]]
+    *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]],
+    filled: int = 0,
 ) -> List[str]:
     """Why this review does not pass; [] when it does.
 
     ``not_read`` (review_scope.files_not_read) lists every changed file the
-    agents did not read in full, for any reason: cut by the diff budget or by
-    GitHub, sent without a patch, binary, or left out by the review scope
-    (generated, documentation, vendored, configured, secret). Only a pull
-    request whose every file was reviewed is approved, so any entry blocks.
+    agents did not read in full: cut by the diff budget or by GitHub, sent
+    without a patch, binary, out of scope, or an unverified fill. Any entry
+    blocks approval, as does any recovery counted by ``filled``.
     """
     reasons = []
     if not all_agents_succeeded:
@@ -473,6 +473,8 @@ def blockers(
         counts = collections.Counter(reason for _, reason in not_read)
         detail = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
         reasons.append(f"{len(not_read)} changed file(s) not reviewed in full ({detail})")
+    if filled:
+        reasons.append(f"{filled} file(s) recovered from the pull request's diff, not from GitHub's own per-file patches")
     return reasons
 
 
@@ -640,7 +642,6 @@ def settle(
     log: Callable[[str], None],
     read_stored: Callable[[], Tuple[Any, bool]],
     runner: Callable[..., Any] = subprocess.run,
-    reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
 ) -> str:
@@ -656,10 +657,8 @@ def settle(
     every try (a switch turned off during a retry's wait is honored); readable
     False means they could not be read: the switch is then off (dismissal still
     runs). It does not raise: a read that fails is ``(None, False)``
-    (DashboardRecorder.read_setting). ``reviewed_base``
-    (set when the review read a file from the diff of its base and head, not
-    from GitHub's list) is the base commit that diff was of: the pull request
-    must still have it, since GitHub's list alone does not show that change.
+    (DashboardRecorder.read_setting). A review that read a file from the pull
+    request's diff never reaches an approval here: it is a blocker (blockers).
     ``scope_base`` is the base commit the review read its scope at (the
     repository's own file); when the pull request's base moved since,
     ``scope_holds(new base)`` must say that scope still applies there.
@@ -673,7 +672,7 @@ def settle(
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
-            runner, prefix, reviewed_base, scope_base, scope_holds, wrote=wrote, identity=identity,
+            runner, prefix, scope_base, scope_holds, wrote=wrote, identity=identity,
             dismissed=dismissed,
         )
 
@@ -740,7 +739,6 @@ def _settle(
     stored_readable: bool,
     runner: Callable[..., Any],
     prefix: str,
-    reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
     *,
@@ -887,12 +885,9 @@ def _settle(
     # The base and its scope come before the file list: a scope that cannot be read yet costs
     # no listing of every changed file on each try.
     current_base = str((current.get("base") or {}).get("sha") or "")
-    if (reviewed_base or scope_holds is not None) and not current_base:
+    if scope_holds is not None and not current_base:
         # Unknown, not moved: taken back, and read again on the next try.
         return scope_unknown("GitHub did not name the pull request's base commit")
-    if reviewed_base and current_base != reviewed_base:
-        return take_back("Not approved: the pull request's base moved since this review read a file "
-                         "from the diff of the old base.")
     # scope_base "" (the review's pull request named no base commit): the scope it used is read
     # at the base named now, like a moved one.
     if scope_holds is not None and current_base != scope_base:

@@ -417,7 +417,7 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
             self.run_review(client)
         settled = settle.call_args.kwargs
         self.assertEqual(settled["scope_base"], self.BASE)
-        self.assertEqual(settled["reviewed_base"], "")
+        self.assertNotIn("reviewed_base", settled, "an approval rests on GitHub's own patches, never on a base")
         holds = settled["scope_holds"]
         self.assertFalse(holds(new_base), "the file the new base adds changes the scope")
         client.repository_file.assert_called_with(".github/rol.config", new_base)
@@ -559,13 +559,14 @@ class RepositoryFileTest(unittest.TestCase):
 
     def test_the_merge_base_comes_from_a_compare_page_without_files(self) -> None:
         # Page 2 of a one-commit comparison is empty and still names the merge base; an answer
-        # without one gives "" (the caller then reviews the files). base_commit is a decoy.
-        for expected in ("b" * 40, "m" * 40, ""):
+        # without one, or naming a ref instead of a full object ID, gives "" (the caller then
+        # reviews the files). base_commit is a decoy.
+        for named, expected in (("b" * 40, "b" * 40), ("9e" * 20, "9e" * 20), ("main", ""), ("", "")):
             body = {"base_commit": {"sha": "f" * 40}}
-            if expected:
-                body["merge_base_commit"] = {"sha": expected}
+            if named:
+                body["merge_base_commit"] = {"sha": named}
             response = _Response(json.dumps(body).encode("utf-8"))
-            with self.subTest(merge_base=expected[:1]), \
+            with self.subTest(merge_base=named[:4]), \
                     mock.patch.object(svc.urllib.request, "urlopen", return_value=response) as urlopen:
                 self.assertEqual(expected, self._client().merge_base("b" * 40, "h" * 40))
             urlopen.assert_called_once()

@@ -251,6 +251,15 @@ class ServiceError(RuntimeError):
     pass
 
 
+class BodyTooLarge(ServiceError):
+    """A response body over the ``max_bytes`` its request allowed; ``bytes_read`` is what was
+    read of it before that was known (0 when its Content-Length said so)."""
+
+    def __init__(self, message: str, bytes_read: int) -> None:
+        super().__init__(message)
+        self.bytes_read = bytes_read
+
+
 _AGENT_FOCUS = {
     "correctness": "Correctness / regressions",
     "security": "Security / trust boundaries",
@@ -2075,10 +2084,14 @@ class GitHubClient:
         with_next: bool = False,
         accept: str | None = None,
         max_bytes: int | None = None,
+        deadline: float | None = None,
     ) -> Any:
         # ``accept``: a media type other than JSON (a diff, a raw file). The body is
         # returned as bytes, undecoded: one page, never through the ETag cache.
         # ``max_bytes`` (with ``accept``) stops reading past that size and raises.
+        # ``deadline`` (a time.monotonic() value) marks a patch-recovery request: it is not
+        # sent past the deadline, nor while the quota last seen is under
+        # FILL_CHECK_QUOTA_RESERVE, and gets the time left as its socket timeout.
         if accept and (paginate or conditional or with_next):
             raise ValueError("a request with accept returns one raw page: no pagination, no ETag cache")
         if endpoint.startswith("http"):
@@ -2121,13 +2134,24 @@ class GitHubClient:
                 ) from None
 
             try:
-                with urllib.request.urlopen(request, timeout=60) as response:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise ServiceError(f"GitHub API {method} {url}: past its deadline before it was sent")
+                quota = self.rate_limit_remaining
+                if deadline is not None and isinstance(quota, int) and quota < FILL_CHECK_QUOTA_RESERVE:
+                    raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
+                                       f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
+                with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
-                    body_bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
-                    if max_bytes is not None and len(body_bytes) > max_bytes:
-                        raise ServiceError(f"GitHub API {method} {url}: the body is larger than {max_bytes:,} bytes")
                     expected = str(response.headers.get("Content-Length") or "").strip()
+                    # Too large by its own count: not one byte is read.
+                    too_large = max_bytes is not None and expected.isdigit() and int(expected) > max_bytes
+                    body_bytes = b"" if too_large else (
+                        response.read() if max_bytes is None else response.read(max_bytes + 1))
+                    if max_bytes is not None and (too_large or len(body_bytes) > max_bytes):
+                        raise BodyTooLarge(f"GitHub API {method} {url}: the body is larger than {max_bytes:,} bytes",
+                                           len(body_bytes))
                     if max_bytes is not None and expected.isdigit() and len(body_bytes) < int(expected):
                         # read(n) returns what came when the connection closes early: a passing failure.
                         cut = ServiceError(f"GitHub API {method} {url}: the body was cut short "
@@ -2217,27 +2241,57 @@ class GitHubClient:
         query = urllib.parse.urlencode({"state": "open", "per_page": "100"})
         return self.request("GET", f"repos/{self.repo}/pulls?{query}", paginate=True, conditional=True)
 
-    def get_pr(self, number: int) -> dict[str, Any]:
-        return self.request("GET", f"repos/{self.repo}/pulls/{number}")
+    def get_pr(self, number: int, deadline: float | None = None) -> dict[str, Any]:
+        return self.request("GET", f"repos/{self.repo}/pulls/{number}", deadline=deadline)
 
     def list_files(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
         return self.request("GET", f"repos/{self.repo}/pulls/{number}/files?{query}", paginate=True)
 
-    def compare_diff(self, base_sha: str, head_sha: str) -> bytes:
-        """The unified diff of ``base_sha...head_sha`` (from their merge base, as a pull request shows it), bytes."""
-        base, head = urllib.parse.quote(base_sha, safe=""), urllib.parse.quote(head_sha, safe="")
-        return bytes(self.request(
-            "GET", f"repos/{self.repo}/compare/{base}...{head}", accept="application/vnd.github.v3.diff"
-        ) or b"")
+    def pull_diff(self, number: int, deadline: float | None = None) -> bytes:
+        """The pull request's own unified diff, bytes: the comparison its file list comes from."""
+        return self.request("GET", f"repos/{self.repo}/pulls/{number}", accept="application/vnd.github.v3.diff",
+                            deadline=deadline)
 
-    def merge_base(self, base_sha: str, head_sha: str) -> str:
-        """The merge base of ``base_sha`` and ``head_sha``: the old side of a pull request's patches."""
+    def blob(self, sha: str, deadline: float, max_bytes: int) -> bytes:
+        """The git blob ``sha``'s bytes, at most ``max_bytes`` (larger raises)."""
+        return self.request("GET", f"repos/{self.repo}/git/blobs/{urllib.parse.quote(sha, safe='')}",
+                            accept="application/vnd.github.raw+json", deadline=deadline, max_bytes=max_bytes)
+
+    def merge_base(self, base_sha: str, head_sha: str, deadline: float | None = None) -> str:
+        """The merge base of ``base_sha`` and ``head_sha`` (both fixed commits): the old side of a pull
+        request's patches; "" when the answer names none, or names something other than a full
+        object ID (a ref would name a moving commit)."""
         base, head = urllib.parse.quote(base_sha, safe=""), urllib.parse.quote(head_sha, safe="")
-        # The second page of one commit each: GitHub sends the changed files (with
-        # their patches) on the first page only, and merge_base_commit on every page.
-        compared = self.request("GET", f"repos/{self.repo}/compare/{base}...{head}?per_page=1&page=2") or {}
-        return str((compared.get("merge_base_commit") or {}).get("sha") or "")
+        # The second page of one commit each: GitHub sends the changed files (with their patches)
+        # on the first page only, and merge_base_commit on every page. Capped all the same.
+        compared = self.request("GET", f"repos/{self.repo}/compare/{base}...{head}?per_page=1&page=2",
+                                deadline=deadline, max_bytes=FILL_CHECK_MAX_COMPARE_BYTES)
+        merge_base = ((compared or {}).get("merge_base_commit") or {}).get("sha") if isinstance(compared, dict) else None
+        return merge_base if isinstance(merge_base, str) and pr_diff.FULL_SHA.fullmatch(merge_base) else ""
+
+    def tree(self, sha: str, deadline: float | None = None, max_bytes: int | None = None) -> dict[str, tuple[str, str, str]]:
+        """One git tree's entries, name -> (type, sha, mode); ``sha`` is a tree, or a commit for
+        its root tree. A symlink is a blob entry of its own (mode 120000): nothing is followed.
+        Raises on any answer of another shape (a truncated listing, a name listed twice) or one
+        larger than ``max_bytes``."""
+        data = self.request("GET", f"repos/{self.repo}/git/trees/{urllib.parse.quote(sha, safe='')}",
+                            deadline=deadline, max_bytes=max_bytes)
+        entries = data.get("tree") if isinstance(data, dict) else None
+        if not isinstance(entries, list) or data.get("truncated") is not False:
+            raise ServiceError(f"git tree {sha[:12]}: unexpected answer")
+        out: dict[str, tuple[str, str, str]] = {}
+        for entry in entries:
+            name, kind, object_id, mode = (entry.get(key) if isinstance(entry, dict) else None
+                                           for key in ("path", "type", "sha", "mode"))
+            # GitHub's entry types and modes (a gitlink is a commit) and a full object ID, each
+            # name once; anything else is not an answer to read absence or a blob from.
+            if not (isinstance(name, str) and name and "/" not in name and name not in out
+                    and (kind, mode) in GIT_TREE_ENTRY_KINDS
+                    and isinstance(object_id, str) and pr_diff.FULL_SHA.fullmatch(object_id)):
+                raise ServiceError(f"git tree {sha[:12]}: an entry of unexpected shape")
+            out[name] = (kind, object_id, mode)
+        return out
 
     def repository_file(self, path: str, ref: str) -> str | None:
         """One file's text at ``ref``, or None when the repository has no such file there."""
@@ -3650,42 +3704,316 @@ def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any
         return False
 
 
-def fill_missing_patches(
-    client: Any, files: list[dict[str, Any]], base_sha: str, head_sha: str, number: Any
-) -> list[dict[str, Any]]:
-    """``files`` with the patches GitHub's file list left out, read from the diff of the reviewed commits.
+#: Patch recovery is skipped while the client's last known GitHub API quota is below this: the
+#: reviews themselves come first.
+FILL_CHECK_QUOTA_RESERVE = 1000
 
-    GitHub's file list sends no patch for a large file even in a small pull
-    request; the diff of ``base_sha...head_sha`` still carries it (pr_diff).
-    The file list follows the pull request as it is when it is read, so the
-    pull request is read again after the diff: only when its base and head are
-    still ``base_sha`` and ``head_sha`` (as before the file list) do the list
-    and the diff describe the same comparison, and only then is anything
-    filled. A filled patch must also name the listed blob and carry exactly
-    the lines GitHub counts (pr_diff). Best effort: without both commits, when
-    the pull request moved, or when the diff cannot be had, the files stay as
-    GitHub sent them, and the review names them as not read.
-    """
-    if not (base_sha and head_sha):
-        return files
+#: Fill checks running, across reviews. A check that outlives its review (one blocked where no
+#: deadline reaches, in DNS or a proxy) keeps its slot until its thread ends; a review that
+#: finds no slot free does not fill.
+FILL_CHECK_WORKERS = threading.BoundedSemaphore(4)
+
+
+def fill_missing_patches(
+    client: Any,
+    files: list[dict[str, Any]],
+    base_sha: str,
+    head_sha: str,
+    number: Any,
+    base_ref: str,
+    wanted: Callable[[dict[str, Any]], bool] = lambda item: True,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Fill the in-scope (``wanted``) files GitHub sent without a patch from the pull request's
+    own diff; return the files, the paths filled and verified, and the paths not verified.
+
+    All of it (the reads of the pull request around its diff, the diff, the check against the
+    reviewed commits) runs in a thread of its own (_recover) and is given FILL_CHECK_SECONDS
+    of wall-clock time in all: at the deadline the review goes on with what was verified by
+    then, and every patch not verified goes back to GitHub's entry."""
+    if not (base_sha and head_sha) or not any(pr_diff.needs_patch(item) and wanted(item) for item in files):
+        return files, [], []
+    quota = getattr(client, "rate_limit_remaining", None)
+    if isinstance(quota, int) and quota < FILL_CHECK_QUOTA_RESERVE:
+        log(f"{client.repo} pr #{number}: {quota} GitHub API requests left; files GitHub sent without a patch stay "
+            "unread")
+        return files, [], []
+    slots = FILL_CHECK_WORKERS  # the one the slot is taken from is the one it goes back to
+    if not slots.acquire(blocking=False):
+        log(f"{client.repo} pr #{number}: too many fill checks still running; files GitHub sent without a patch "
+            "stay unread")
+        return files, [], []
+    deadline = time.monotonic() + FILL_CHECK_SECONDS
+    found: dict[str, Any] = {"files": files, "candidates": [], "verified": []}
+
+    def work() -> None:
+        try:
+            _recover(client, files, base_sha, head_sha, number, base_ref, wanted, deadline, found)
+        finally:
+            slots.release()
+
+    worker = threading.Thread(target=work, name=f"fill-check-{number}", daemon=True)
     try:
-        filled_files, filled = pr_diff.fill_missing_patches(files, lambda: client.compare_diff(base_sha, head_sha))
-        if filled:
-            now = client.get_pr(number) or {}
-            moved = (str((now.get("base") or {}).get("sha") or ""), str((now.get("head") or {}).get("sha") or ""))
-            if moved != (base_sha, head_sha):
-                log(f"{client.repo} pr #{number}: the pull request moved while its files were read "
-                    f"({base_sha[:12]}...{head_sha[:12]} -> {moved[0][:12]}...{moved[1][:12]}); "
-                    f"{len(filled)} file(s) GitHub sent without a patch stay unread")
-                return files
+        worker.start()
+    except RuntimeError as exc:  # no thread to be had: work() never runs, so its slot comes back here
+        slots.release()
+        log(f"{client.repo} pr #{number}: the fill check could not start ({exc}); files GitHub sent without a "
+            "patch stay unread")
+        return files, [], []
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        log(f"{client.repo} pr #{number}: the fill check ran past {FILL_CHECK_SECONDS:.0f}s; the files not "
+            "verified by then stay unread")
+    candidates, verified = list(found["candidates"]), set(found["verified"])  # what was there in time
+    filled_files = [item if str(item.get("filename") or "") in verified else listed
+                    for item, listed in zip(found["files"], files)]
+    unverified = [path for path in candidates if path not in verified]
+    log(f"{client.repo} pr #{number}: {len(verified)} file(s) GitHub sent without a patch recovered from the pull "
+        f"request's diff ({base_sha[:12]}...{head_sha[:12]})"
+        + (f"; {len(unverified)} could not be verified against the reviewed commits" if unverified else ""))
+    return filled_files, [path for path in candidates if path in verified], unverified
+
+
+def _recover(
+    client: Any, files: list[dict[str, Any]], base_sha: str, head_sha: str, number: Any, base_ref: str,
+    wanted: Callable[[dict[str, Any]], bool], deadline: float, found: dict[str, Any],
+) -> None:
+    """The work of fill_missing_patches, in its thread: read the pull request just before its
+    diff (_settled_pr) and again after it, fill from the diff, and check the fills against the
+    reviewed commits (_check_fills), publishing into ``found`` as it goes: the candidate paths as
+    soon as the diff carries them, the filled files once the diff is confirmed, then each path
+    verified. Every request ends at ``deadline``."""
+    before: dict[str, Any] = {}
+
+    def fetch_diff() -> bytes:
+        before.update(_settled_pr(client, number, (base_sha, head_sha, base_ref), deadline))
+        diff = client.pull_diff(number, deadline=deadline)
+        if time.monotonic() >= deadline:  # a diff that came in late is not parsed: nothing could use it
+            raise ServiceError("the pull request's diff came in past the recovery's deadline")
+        return diff
+
+    try:
+        filled_files, filled = pr_diff.fill_missing_patches(files, fetch_diff, wanted)
+        if not filled:
+            return
+        # The paths the diff carried a patch for, before the read that confirms it: if the review
+        # stops waiting during that read, they are unverified, not unread for size. Their patches
+        # are published only once confirmed (below).
+        found["candidates"] = list(filled)
+        after = _pull_request_revision(client.get_pr(number, deadline=deadline) or {})
+        if after != _pull_request_revision(before):
+            raise RuntimeError(f"the pull request changed while its diff was read ({base_sha[:12]}...{head_sha[:12]} "
+                               f"on {base_ref} -> {after[0][:12]}...{after[1][:12]} on {after[2]})")
     except Exception as exc:  # noqa: BLE001 - those files stay unread and are named on the review
-        log(f"{client.repo} pr #{number}: the diff for files GitHub sent without a patch failed; they stay unread: "
-            f"{_redacted_detail(str(exc))}")
-        return files
-    if filled:
-        log(f"{client.repo} pr #{number}: {len(filled)} file(s) GitHub sent without a patch read from the diff "
-            f"of {base_sha[:12]}...{head_sha[:12]}")
-    return filled_files
+        log(f"{client.repo} pr #{number}: files GitHub sent without a patch stay unread: {_redacted_detail(str(exc))}")
+        return  # the candidates stay unverified, not unread for size
+    found["files"] = filled_files
+    _check_fills(client, filled_files, filled, base_sha, head_sha, deadline, found["verified"])
+
+
+#: The (type, mode) pairs a git tree entry can have.
+GIT_TREE_ENTRY_KINDS = frozenset({("blob", "100644"), ("blob", "100755"), ("blob", "120000"), ("tree", "040000"),
+                                  ("commit", "160000")})
+
+
+#: The most git trees, and the longest time, checking a review's fills may take; past either,
+#: the fills not yet checked stay unverified.
+FILL_CHECK_MAX_TREES = 40
+FILL_CHECK_SECONDS = 60.0
+#: The most blob bytes checking a review's fills may read; a file whose blobs do not fit stays
+#: unverified.
+FILL_CHECK_MAX_BYTES = 32 * 1024 * 1024
+#: The largest answer to the comparison that names the merge base; over it, no fill is verified.
+FILL_CHECK_MAX_COMPARE_BYTES = 8 * 1024 * 1024
+#: The largest git tree answer, and the most tree entries held, while checking a review's fills;
+#: a file whose trees do not fit stays unverified.
+FILL_CHECK_MAX_TREE_BYTES = 1024 * 1024
+FILL_CHECK_MAX_TREE_ENTRIES = 100_000
+
+
+class _OverBudget(Exception):
+    """A file needs more trees, tree entries or blob bytes than the check has left: it alone
+    stays unverified."""
+
+
+def _check_fills(
+    client: Any, files: list[dict[str, Any]], blobs: dict[str, tuple[str, str, str, str, str]], base_sha: str,
+    head_sha: str, deadline: float, verified: list[str],
+) -> None:
+    """Add to ``verified`` each filled file whose patch is the change between the reviewed
+    commits: its old path is the one the file list names, its old blob and mode are the file
+    at the merge base of ``base_sha...head_sha`` and its new ones the file at ``head_sha``,
+    both read from the commits' git trees (a symlink's own blob, never its target's); an added
+    file is absent at the merge base, a removed one at the head (a directory or a file in the
+    way counts as absent, a submodule at the path does not). Both commits are fixed, so no retarget or
+    branch push can change them. As the index line abbreviates blob IDs, the patch must also
+    turn the merge base's text into the head's (pr_diff.patch_turns). The first lookup that
+    fails (a throttle, a missing commit, an answer of another shape) or the deadline ends the
+    check; a file over the tree or byte budget, and a path listed twice, is skipped alone."""
+    trees: dict[str, dict[str, tuple[str, str, str]] | None] = {}  # None: over the budget
+    too_large: set[str] = set()  # blobs over the byte budget left: it only shrinks
+    read_bytes = [0]
+
+    def go_on() -> None:
+        if time.monotonic() >= deadline:
+            raise ServiceError(f"the check ran past {FILL_CHECK_SECONDS:.0f}s")
+
+    def tree(sha: str) -> dict[str, tuple[str, str, str]]:
+        # Every lookup counts and is remembered, an oversized one too, so no tree is asked for
+        # twice; a failed lookup ends the check.
+        if sha not in trees:
+            go_on()
+            # Every lookup asked for leaves an entry (a failed one ends the check).
+            if len(trees) >= FILL_CHECK_MAX_TREES:
+                raise _OverBudget(f"{FILL_CHECK_MAX_TREES} trees")
+            try:
+                entries: dict[str, tuple[str, str, str]] | None = client.tree(
+                    sha, deadline=deadline, max_bytes=FILL_CHECK_MAX_TREE_BYTES)
+            except BodyTooLarge:
+                entries = None
+            held = sum(len(cached or ()) for cached in trees.values())
+            trees[sha] = None if entries is None or held + len(entries) > FILL_CHECK_MAX_TREE_ENTRIES else entries
+        if trees[sha] is None:
+            raise _OverBudget(f"{FILL_CHECK_MAX_TREE_BYTES:,} bytes of one tree or {FILL_CHECK_MAX_TREE_ENTRIES:,} "
+                              "tree entries")
+        return trees[sha]
+
+    @functools.cache
+    def bytes_of(sha: str) -> bytes:
+        """The blob ``sha``, read once per check (two files can share a blob). Raises
+        _OverBudget past FILL_CHECK_MAX_BYTES."""
+        go_on()
+        left = FILL_CHECK_MAX_BYTES - read_bytes[0]
+        if left <= 0 or sha in too_large:
+            raise _OverBudget(f"{FILL_CHECK_MAX_BYTES:,} blob bytes")
+        try:
+            data = client.blob(sha, deadline=deadline, max_bytes=left)
+        except BodyTooLarge as exc:
+            # What an oversized blob did read is spent: the next file gets only what is left. It
+            # is not asked for again (functools.cache keeps no exception).
+            read_bytes[0] += exc.bytes_read
+            too_large.add(sha)
+            raise _OverBudget(f"{FILL_CHECK_MAX_BYTES:,} blob bytes") from None
+        read_bytes[0] += len(data)
+        return data
+
+    def entry_at(commit: str, path: str) -> tuple[str, str, str]:
+        """What ``commit``'s tree holds at ``path``: ("blob", sha, mode) for a file (a symlink
+        is mode 120000), ("gitlink", "", "") for a submodule at the path, and ("none", "", "")
+        when the repository's tree has no file there: no entry, a directory at the path, or a file
+        or a submodule in the way above (a path below a submodule is not in this tree)."""
+        sha = commit
+        names = path.split("/")
+        for depth, name in enumerate(names):
+            kind, sha, mode = tree(sha).get(name, ("none", "", ""))
+            if kind == "commit" and depth == len(names) - 1:
+                return "gitlink", "", ""
+            if depth == len(names) - 1:
+                return (kind, sha, mode) if kind == "blob" else ("none", "", "")
+            if kind != "tree":
+                return "none", "", ""
+        return "none", "", ""
+
+    def matches(found: tuple[str, str, str], blob: str, mode: str, absent: bool) -> bool:
+        if absent:
+            return found[0] == "none" and not blob.strip("0")
+        # The blob and the mode: a symlink and a file with its target as text share a blob.
+        return found[0] == "blob" and bool(blob.strip("0")) and found[1].startswith(blob) and found[2] == mode
+
+    counts = collections.Counter(str(item.get("filename") or "") for item in files)
+    try:
+        go_on()
+        merge_base = client.merge_base(base_sha, head_sha, deadline=deadline)
+        if not merge_base:
+            raise ServiceError(f"compare {base_sha[:12]}...{head_sha[:12]}: no merge base object ID")
+        # Shallow paths first (a rename by the deeper of its two): a deep one cannot spend the
+        # tree budget the others need.
+        for item in sorted(files, key=lambda item: max(str(item.get("filename") or "").count("/"),
+                                                       str(item.get("previous_filename") or "").count("/"))):
+            path = str(item.get("filename") or "")
+            if path not in blobs or counts[path] != 1:
+                continue  # a path listed twice is not checked: it stays unverified
+            old, new, old_mode, new_mode, part_old_path = blobs[path]
+            status = item.get("status")
+            old_path = str(item.get("previous_filename") or (path if status != "added" else ""))
+            if part_old_path != old_path:
+                log(f"{client.repo}: {path!r} is not the change the file list names: the pull request's diff "
+                    f"comes from {part_old_path!r}, the file list from {old_path!r}")
+                continue
+            try:
+                before = entry_at(merge_base, old_path or path)
+                after = entry_at(head_sha, path)
+                ok = (matches(before, old, old_mode, status == "added")
+                      and matches(after, new, new_mode, status == "removed")
+                      # A rename or copy creates its destination: no file there at the merge base;
+                      # and a rename removes its source: no file there at the head.
+                      and (old_path == path or entry_at(merge_base, path)[0] == "none")
+                      and (status != "renamed" or entry_at(head_sha, old_path)[0] == "none"))
+                if ok:
+                    # The index line names abbreviated blob IDs: the patch must also turn the
+                    # merge base's file into the head's, line for line (as bytes: an unchanged
+                    # line elsewhere need not be UTF-8).
+                    ok = pr_diff.patch_turns(str(item.get("patch") or ""),
+                                             *(bytes_of(found[1]) if found[0] == "blob" else b""
+                                               for found in (before, after)))
+            except _OverBudget as exc:
+                log(f"{client.repo}: {path!r} not checked: it needs more than the check's {exc}")
+                continue
+            go_on()  # a lookup that came back after the deadline verifies nothing
+            if ok:
+                verified.append(path)
+            else:
+                log(f"{client.repo}: {path!r} is not the change between the reviewed commits: the pull request's "
+                    f"diff names {old or '-'} {old_mode or '-'}..{new or '-'} {new_mode or '-'}; merge base "
+                    f"{merge_base[:12]} has {' '.join(before)}, head {head_sha[:12]} has {' '.join(after)}")
+    except Exception as exc:  # noqa: BLE001 - unknown is unverified, for every file not yet checked
+        log(f"{client.repo}: the reviewed commits' files could not be read: {_redacted_detail(str(exc))}")
+
+
+#: GitHub's ``updated_at`` has second precision: a read of a pull request rules
+#: out a later edit in the same second only when its last update lies this far
+#: behind GitHub's clock (the response's ``Date``).
+PR_SETTLE_SECONDS = 2
+
+
+def _settled_pr(client: Any, number: Any, expected: tuple[str, str, str], deadline: float) -> dict[str, Any]:
+    """The pull request, read once its ``updated_at`` is PR_SETTLE_SECONDS behind
+    GitHub's clock: an edit after that read then moves ``updated_at``. Every read
+    must show ``expected`` (base SHA, head SHA, base branch); one that does not
+    ends the wait at once. A pull request updated just now is read again after a
+    wait (at most 2 * PR_SETTLE_SECONDS), twice at most. Raises RuntimeError when
+    it moved or does not settle, when either time is unknown, or when
+    ``updated_at`` lies more than PR_SETTLE_SECONDS ahead of GitHub's clock (the
+    two disagree). Every read, and every wait, ends by ``deadline``."""
+    for attempt in range(3):
+        client.server_time = None  # the clock of this answer, not an earlier one's
+        pr = client.get_pr(number, deadline=deadline) or {}
+        seen = _pull_request_revision(pr)
+        if seen[:3] != expected:
+            raise RuntimeError(f"the pull request moved before its diff was read ({expected[0][:12]}..."
+                               f"{expected[1][:12]} on {expected[2]} -> {seen[0][:12]}...{seen[1][:12]} on {seen[2]})")
+        now = getattr(client, "server_time", None)
+        try:
+            updated = dt.datetime.fromisoformat(str(pr.get("updated_at")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            raise RuntimeError("the pull request's updated_at is unknown") from None
+        if not isinstance(now, (int, float)):
+            raise RuntimeError("GitHub's clock (the Date header) is unknown")
+        age = now - updated
+        if age >= PR_SETTLE_SECONDS:
+            return pr
+        if age < -PR_SETTLE_SECONDS:
+            raise RuntimeError("the pull request's updated_at lies ahead of GitHub's clock")
+        if attempt < 2:
+            time.sleep(max(0.0, min(PR_SETTLE_SECONDS - age, deadline - time.monotonic())))
+    raise RuntimeError("the pull request's last update stays too close to GitHub's clock to rule out an edit "
+                       "while its diff is read")
+
+
+def _pull_request_revision(pr: dict[str, Any]) -> tuple[str, str, str, str]:
+    """``(base sha, head sha, base branch, updated_at)`` of a pull request as read."""
+    base, head = pr.get("base") or {}, pr.get("head") or {}
+    return (str(base.get("sha") or ""), str(head.get("sha") or ""), str(base.get("ref") or ""),
+            str(pr.get("updated_at") or ""))
 
 
 def _diff_chunk_parts(file_info: dict[str, Any]) -> tuple[str, str]:
@@ -5023,6 +5351,7 @@ def build_review_body(
     not_read: list[tuple[str, str]] | None = None,
     diff_limit: tuple[int, int, str, bool] | None = None,
     repository_config: str = "",
+    filled_from_diff: int = 0,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5036,7 +5365,9 @@ def build_review_body(
     (the diff's characters, ``max_diff_chars`` and its source), tells the author
     to split the pull request into stacked ones (review_limits.stacked_pr_advice).
     ``repository_config`` is the line about the repository's ``.github/rol.config``
-    (read_repository_config); empty leaves the header as it was."""
+    (read_repository_config); empty leaves the header as it was. ``filled_from_diff``
+    counts the files recovered from the pull request's diff because GitHub sent
+    no patch for them; such a review gets a line saying it is not auto-approved."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -5093,6 +5424,10 @@ def build_review_body(
     if repository_config:
         lines[-1] += "  "
         lines.append(f"Repository config: {repository_config}")
+    if filled_from_diff:
+        lines[-1] += "  "
+        lines.append(f"Recovered from the pull request's diff: {filled_from_diff} file(s) GitHub sent without a "
+                     "patch; this review is not auto-approved")
     if required_note:
         lines.extend(["", f"**{required_note}**"])
     lines.extend(unposted_blockers_section(list(unposted_blockers or [])))
@@ -7274,13 +7609,17 @@ def review_pr(
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
             listed_files = client.list_files(number)
-            files = fill_missing_patches(client, listed_files, base_sha, str(head_sha), number)
-            # A file read from the diff of base...head, not from GitHub's list: the
-            # approval must also hold that base (the list does not show its change).
-            filled_base = base_sha if any(a is not b for a, b in zip(files, listed_files)) else ""
-            # The repository's own scope keys, at the base commit (never the head).
+            # The repository's own scope keys, at the base commit (never the head),
+            # read first: only files in the scope are worth filling.
             repo_config, repo_config_note = read_repository_config(client, base_sha)
             scope_settings = review_scope.settings_for(config, client.repo, repo_config)
+            # Files filled from the pull request's diff, not GitHub's list: the review
+            # says so and is not auto-approved (approver.blockers); one whose old side
+            # is not the reviewed commits' is listed as not verified.
+            files, filled, unverified = fill_missing_patches(
+                client, listed_files, base_sha, str(head_sha), number, str((pr.get("base") or {}).get("ref") or ""),
+                wanted=lambda item: review_scope.file_reason(item, scope_settings) is None,
+            )
             # The merge base is asked for only when a generator's notice alone would leave an
             # existing file out, and at most once.
             trust_header = functools.cache(lambda: patches_start_at_base(client, base_sha, str(head_sha), number))
@@ -7296,11 +7635,13 @@ def review_pr(
             if repo_config_note:
                 log(f"{client.repo} pr #{number}: {repo_config_note}")
             diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
-            not_read = review_scope.files_not_read(scope, shown_files)
+            not_read = review_scope.files_not_read(scope, shown_files, unverified)
             # A file past the budget whose patch GitHub sent short counts only what was sent: the size
-            # is then a floor. A cut-patch or no-patch reason already makes it one, so no scan then.
+            # is then a floor. A cut-patch, no-patch or unverified reason already makes it one, so no
+            # scan then.
             past_budget = {path for path, reason in not_read if reason == review_scope.BUDGET}
-            floor = any(reason in (review_scope.CUT_PATCH, review_scope.NO_PATCH) for _, reason in not_read)
+            floor = any(reason in (review_scope.CUT_PATCH, review_scope.NO_PATCH, review_scope.UNVERIFIED)
+                        for _, reason in not_read)
             diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source,
                           not floor and any(review_scope.patch_incomplete(file_info) for file_info in scope.reviewed
                                             if str(file_info.get("filename") or "<unknown>") in past_budget))
@@ -7844,7 +8185,7 @@ def review_pr(
                 repo=client.repo,
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
-                diff_limit=diff_limit, repository_config=repo_config_note,
+                diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
             )
 
             if dry_run:
@@ -8008,12 +8349,13 @@ def review_pr(
                     # full is approved: a file cut for size, sent without a patch or
                     # left out by the scope blocks it.
                     not_read=not_read,
+                    # Approval rests on GitHub's own per-file patches only.
+                    filled=len(filled),
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under
                 # the same head gives another one.
                 reviewed_diff=approver.diff_identity(listed_files),
-                reviewed_base=filled_base,
                 # The scope came from the repository's file at the review's base: a moved base
                 # approves only where that file still says the same.
                 scope_base=base_sha,

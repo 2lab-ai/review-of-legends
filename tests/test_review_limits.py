@@ -115,6 +115,18 @@ class AdviceTest(unittest.TestCase):
         self.assertIn("Keep each part under 180,000 characters of diff. Spread a large file's change", lines[1])
 
 
+class UnverifiedAdviceTest(unittest.TestCase):
+    def test_a_file_whose_recovered_patch_was_not_verified_is_one_github_sent_no_patch_for(self) -> None:
+        # GitHub sent no patch (too large); the patch recovered from the pull request's diff could
+        # not be verified. The advice names that cause, alone or beside the budget, and the size
+        # counted without that file is a floor.
+        alone = limits.stacked_pr_advice(["unverified"], 1000, 180000, "config")
+        self.assertIn("GitHub does not send the whole diff of a file this large", alone[0])
+        self.assertNotEqual("**Too large to review in full:** .", alone[0])
+        both = "\n".join(limits.stacked_pr_advice(["unverified", "budget"], 274012, 180000, "config"))
+        self.assertIn("at least 274,012 characters", both)
+
+
 class DiffCharsTest(unittest.TestCase):
     def test_the_needed_size_is_the_uncut_diff_s_length(self) -> None:
         files = [_file("a.py"), _file("b.py", patch="@@ -1 +1 @@\n-x\n+y"), _file("c.bin", patch=None)]
