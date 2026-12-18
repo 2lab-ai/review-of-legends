@@ -28,6 +28,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -492,13 +493,14 @@ def _mine_approved(reviews: List[Dict[str, Any]], login: str) -> List[Dict[str, 
 def _dismiss_all(
     gh_bin: str, token: str, repo: str, number: int, reviews: List[Dict[str, Any]], message: str, **kwargs: Any
 ) -> Tuple[int, List[str]]:
+    """Dismiss ``reviews``: how many, and each failure by its HTTP status (never the response text)."""
     dismissed, failures = 0, []
     for review in reviews:
         try:
             dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
             dismissed += 1
         except ApproverError as exc:
-            failures.append(str(exc))
+            failures.append(_failure(exc))
     return dismissed, failures
 
 
@@ -568,22 +570,46 @@ def withdraw_stale(
         return ""
 
 
-def _take_back_head(
-    gh_bin: str, token: str, repo: str, number: int, head_sha: str, login: str,
-    log: Callable[[str], None], prefix: str, kwargs: Dict[str, Any], note: str,
-) -> str:
-    """``note``, after dismissing the approver's approvals of ``head_sha``: they cover a diff that was not reviewed."""
-    mine = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
-            if review.get("commit_id") == head_sha]
-    if not mine:
-        return note
-    dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine,
-                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
-    if failures:
-        log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]}: {failures[0]}")
-        return f"{note} An earlier approval by {login} could not be dismissed ({failures[0]}): dismiss it by hand."
-    log(f"{prefix}: dismissed {dismissed} approval(s) by {login} of {head_sha[:12]}: {note}")
-    return f"{note} Dismissed {dismissed} earlier approval(s) by {login} of this head."
+#: Waits before settlement starts again when the review scope at a moved base
+#: could not be checked (the head's approval is already taken back by then): a
+#: 5xx usually passes within seconds, and a scope found the same approves again.
+SCOPE_RETRY_DELAYS = (2.0, 5.0)
+
+
+def _status(exc: Exception) -> Optional[int]:
+    """The HTTP status of a GitHub failure: ``status_code`` (the service's client) or ``status`` (gh)."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def is_rate_limited(exc: Exception) -> bool:
+    """A GitHub rate limit: 429, or a 403 that names a rate limit or the abuse detection that
+    throttles too. Its window is longer than a retry's wait."""
+    status = _status(exc)
+    text = str(exc).lower()
+    return status == 429 or (status == 403 and ("rate limit" in text or "abuse detection" in text))
+
+
+def _failure(exc: Exception) -> str:
+    """What a note may say about a failed GitHub call: its HTTP status, never the response text."""
+    status = _status(exc)
+    return f"HTTP {status}" if status is not None else exc.__class__.__name__
+
+
+class _ScopeUnknown(Exception):
+    """The review scope at the pull request's base could not be checked on this try (the head's
+    approval already taken back on the first one): settle starts over."""
+
+    def __init__(self, note: str, dismissed: List[int]) -> None:
+        super().__init__(note)
+        self.dismissed = dismissed  # the review ids this settlement dismissed
+
+
+def _count(value: Any) -> Optional[int]:
+    """A count GitHub sent as a JSON integer, else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _head(pr: Dict[str, Any]) -> str:
@@ -606,14 +632,13 @@ def settle(
     reasons: List[str],
     files_total: Optional[int],
     reviewed_diff: str,
-    stored: Any,
     current_pr: Callable[[], Dict[str, Any]],
     current_files: Callable[[], List[Dict[str, Any]]],
     reviewer_login: Callable[[], str],
     approval_gate: Callable[[], Optional[str]],
     version: str,
     log: Callable[[str], None],
-    stored_readable: bool = True,
+    read_stored: Callable[[], Tuple[Any, bool]],
     runner: Callable[..., Any] = subprocess.run,
     reviewed_base: str = "",
     scope_base: str = "",
@@ -627,8 +652,11 @@ def settle(
 
     The approval is for exactly what was reviewed: ``head_sha`` on ``base_ref``
     with the diff ``reviewed_diff`` (diff_identity of the files the review
-    listed). ``stored_readable`` False means the dashboard's choices could not
-    be read: the switch is then off (dismissal still runs). ``reviewed_base``
+    listed). ``read_stored`` reads the dashboard's choices, ``(stored, readable)``, on
+    every try (a switch turned off during a retry's wait is honored); readable
+    False means they could not be read: the switch is then off (dismissal still
+    runs). It does not raise: a read that fails is ``(None, False)``
+    (DashboardRecorder.read_setting). ``reviewed_base``
     (set when the review read a file from the diff of its base and head, not
     from GitHub's list) is the base commit that diff was of: the pull request
     must still have it, since GitHub's list alone does not show that change.
@@ -637,12 +665,52 @@ def settle(
     ``scope_holds(new base)`` must say that scope still applies there.
     """
     prefix = f"{repo} pr #{number}"
-    try:
+    wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
+    identity: Dict[str, str] = {}  # the key and account of the first try: a retry reads neither again
+
+    def attempt(dismissed: Optional[List[int]] = None) -> str:
+        choices, readable = read_stored()  # the dashboard's switch, read on every try
         return _settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
-            stored, current_pr, current_files, reviewer_login, approval_gate, version, log, stored_readable,
-            runner, prefix, reviewed_base, scope_base, scope_holds,
+            choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
+            runner, prefix, reviewed_base, scope_base, scope_holds, wrote=wrote, identity=identity,
+            dismissed=dismissed,
         )
+
+    def suffix() -> str:
+        return (f" Dismissed {len(dismissed)} earlier approval(s) of this head while its review scope could not "
+                "be checked.") if dismissed else ""
+
+    try:
+        try:
+            return attempt()
+        except _ScopeUnknown as unknown:
+            note, dismissed = str(unknown), list(unknown.dismissed)
+        for retry, delay in enumerate(SCOPE_RETRY_DELAYS, 1):
+            time.sleep(delay)
+            try:
+                return attempt(dismissed) + suffix()
+            except _ScopeUnknown as unknown:
+                note = str(unknown)
+                dismissed.extend(unknown.dismissed)
+            except Exception as exc:  # noqa: BLE001 - nothing stands: try again, unless a write may have landed
+                log(f"{prefix}: WARNING settling the approval again failed ({_failure(exc)})")
+                if wrote["approval"]:
+                    # Every check passed, scope included, and the approval POST was sent: it is not
+                    # sent again. A refusal (4xx) is final; anything else may have landed.
+                    status = _status(exc)
+                    if isinstance(exc, ApproverError) and status is not None and status < 500 and status not in (408, 429):
+                        return (f"The review scope was confirmed on a retry, but GitHub refused the approval of "
+                                f"{head_sha[:12]} (HTTP {status}): no approval was posted." + suffix())
+                    return (f"The review scope was confirmed on a retry, but the approval of {head_sha[:12]} could "
+                            f"not be confirmed ({_failure(exc)}): check the pull request's reviews before "
+                            "retriggering." + suffix())
+                note += f" Trying again failed ({_failure(exc)})."
+                if is_rate_limited(exc) or retry == len(SCOPE_RETRY_DELAYS):
+                    # The retries end before a try could list the reviews again.
+                    return (note + " An approval of this head GitHub listed late may still stand: check the pull "
+                            "request's reviews." + suffix())
+        return note + suffix()
     except ApproverError as exc:
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
@@ -675,23 +743,110 @@ def _settle(
     reviewed_base: str = "",
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
+    *,
+    wrote: Dict[str, bool],
+    identity: Dict[str, str],
+    dismissed: Optional[List[int]] = None,
 ) -> str:
+    """settle, one try. A scope that cannot be checked takes the head's approval back, then raises
+    _ScopeUnknown to try again, unless the dismissal failed or GitHub rate-limits. On a retry
+    (``dismissed``: the review ids taken back so far) every take-back skips those reviews, and they
+    do not count as approvals should GitHub still list them so, while an approval GitHub lists only
+    now is taken back like any other. ``wrote["approval"]`` is set before an approval POST, so a try
+    that fails after it is not repeated. ``identity`` keeps the first try's key and account: a retry
+    takes back that account's approvals with them, but posts a new approval only while that key is
+    still the one configured."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
-    if not reasons and not settings["enabled"] and settings["source"] != "unreadable":
-        return ""
-    token, problem = _usable_token(config, config_dir, prefix, log)
-    if problem:
-        return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
-    if token is None:
-        # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
-        if not reasons and settings["enabled"]:
-            log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
-                f"at {token_path(config, config_dir)} (approver set)")
+    switched_off = not reasons and not settings["enabled"] and settings["source"] != "unreadable"
+    if switched_off and dismissed is None:
         return ""
     gh_bin = str(config.get("gh_bin", "gh"))
     kwargs = {"runner": runner}
-    login = approver_login(gh_bin, token, **kwargs)
-    current = current_pr()
+    if identity:
+        token, login = identity["token"], identity["login"]
+    else:
+        token, problem = _usable_token(config, config_dir, prefix, log)
+        if problem:
+            return f"Not approved: {problem}." if not reasons else f"Earlier approvals were not checked: {problem}."
+        if token is None:
+            # The operator's to fix (doctor and the dashboard say so), not the PR author's: log only.
+            if not reasons and settings["enabled"]:
+                log(f"{prefix}: not approved: auto-approve is on but no approver key is set "
+                    f"at {token_path(config, config_dir)} (approver set)")
+            return ""
+        login = approver_login(gh_bin, token, **kwargs)
+        identity.update(token=token, login=login)
+
+    def standing(review: Dict[str, Any]) -> bool:
+        # A review this settlement dismissed is not standing, whatever GitHub still lists.
+        return review.get("commit_id") == head_sha and review.get("id") not in (dismissed or [])
+
+    def take_back(note: str, try_again: bool = False) -> str:
+        """``note``, after dismissing the approver's approvals of the head: they cover a diff that was
+        not reviewed, or one whose scope is unknown. On a retry too: one GitHub listed late is still
+        this head's (the scheduler settles one pull request at a time), and reviews this settlement
+        already dismissed are skipped. ``try_again``: an unknown scope, settled again unless the
+        dismissal failed."""
+        def may_still_stand(failure: str) -> str:
+            return (f"{note} An earlier approval by {login} may still stand ({failure}): check the pull request's "
+                    "reviews and dismiss it by hand.")
+
+        try:
+            listed = list_reviews(gh_bin, token, repo, number, **kwargs)
+        except ApproverError as exc:
+            log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
+            return may_still_stand(f"the pull request's reviews could not be listed ({_failure(exc)})")
+        mine = [review for review in _mine_approved(listed, login) if standing(review)]
+        count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
+                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+        if failures:
+            log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]} ({failures[0]})")
+            return may_still_stand(f"the dismissal failed ({failures[0]})")
+        if count:
+            log(f"{prefix}: dismissed {count} approval(s) by {login} of {head_sha[:12]}: {note}")
+        if try_again:
+            raise _ScopeUnknown(note, [int(review["id"]) for review in mine])  # list_reviews keeps int ids only
+        return f"{note} Dismissed {count} earlier approval(s) by {login} of this head." if count else note
+
+    def scope_unknown(why: str, rate_limited: bool = False) -> str:
+        """Unknown is not the same scope: take this head's approval back now (nothing would check
+        it again), then try again (settle owns how often) unless GitHub rate-limits."""
+        return take_back(f"Not approved: {why}; retrigger the review to approve it.", try_again=not rate_limited)
+
+    def read_failed(what: str, exc: Exception) -> str:
+        """A read that failed: raised on the first try; on a retry unknown, so late approvals are taken
+        back and the retries go on, unless GitHub rate-limits."""
+        if dismissed is None:
+            raise exc
+        log(f"{prefix}: WARNING {what} could not be read again ({_failure(exc)})")
+        return scope_unknown(f"{what} could not be read again ({_failure(exc)})", is_rate_limited(exc))
+
+    def refuse(note: str) -> str:
+        """``note`` for a head that is not approved. On a retry the scope went unchecked: an
+        approval of this head GitHub lists only now is taken back too."""
+        return note if dismissed is None else take_back(note)
+
+    if dismissed is not None and (switched_off or settings["source"] == "unreadable"):
+        # A retry whose switch is off, or cannot be read: nothing is approved, but an approval of
+        # this head GitHub lists only now still had its scope go unchecked.
+        why = "auto-approve was turned off" if switched_off else "the dashboard's auto-approve choices could not be read"
+        return take_back(f"Not approved: {why} while the review scope could not be checked.")
+
+    try:
+        current = current_pr()
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        return read_failed("the pull request", exc)
+    if dismissed is not None and not (isinstance(current, dict)
+                                      and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))
+                                      and _count(current.get("changed_files")) is not None
+                                      and isinstance(current.get("state"), str)
+                                      and isinstance(current.get("draft"), bool)):
+        # A retry's answer that is not the pull request's shape is unknown: the checks below need
+        # its state, draft flag and changed-file count (against GitHub's 3,000-file cap).
+        return scope_unknown("GitHub's answer for the pull request was malformed")
+    if dismissed is not None and not _head(current):
+        # A retry's answer without a head is unknown, not a moved head.
+        return scope_unknown("GitHub's answer named no head commit")
     moved = _head(current) != head_sha or current.get("state") not in (None, "open")
     if reasons:
         # A failing head takes back every approval the approver gave on the PR,
@@ -700,62 +855,87 @@ def _settle(
             return ""
         mine = _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
         message = f"Review of Legends: {head_sha[:12]} did not pass ({'; '.join(reasons)})."
-        dismissed, failures = _dismiss_all(gh_bin, token, repo, number, mine, message, **kwargs)
-        if dismissed:
-            log(f"{prefix}: dismissed {dismissed} approval(s) by {login}: {head_sha[:12]} did not pass")
+        count, failures = _dismiss_all(gh_bin, token, repo, number, mine, message, **kwargs)
+        if count:
+            log(f"{prefix}: dismissed {count} approval(s) by {login}: {head_sha[:12]} did not pass")
         if failures:
             log(f"{prefix}: WARNING could not dismiss an approval by {login}: {failures[0]}")
             return (f"An earlier approval by {login} could not be dismissed ({failures[0]}); "
                     "dismiss it by hand, this head did not pass.")
-        return f"Dismissed {dismissed} earlier approval(s) by {login}: this head did not pass." if dismissed else ""
+        return f"Dismissed {count} earlier approval(s) by {login}: this head did not pass." if count else ""
     if settings["source"] == "unreadable":
         # The dashboard may have switched this repository off; unknown is not on.
         log(f"{prefix}: not approved: the dashboard's auto-approve choices could not be read")
         return "Not approved: the dashboard's auto-approve choices could not be read."
-    reviewer = str(reviewer_login() or "")
+    try:
+        reviewer = str(reviewer_login() or "")
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        return read_failed("the posting account", exc)
     if reviewer and reviewer.lower() == login.lower():
-        return f"Not approved: the approver key belongs to {login}, the account that posts the reviews."
+        return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     if pr_author and pr_author.lower() == login.lower():
-        return f"Not approved: {login} (the approver account) opened this pull request."
+        return refuse(f"Not approved: {login} (the approver account) opened this pull request.")
     if moved:
-        return "Not approved: the pull request moved on since this review (new head, closed or merged)."
+        return refuse("Not approved: the pull request moved on since this review (new head, closed or merged).")
+    if not _base(current):
+        # GitHub's answer names no base branch: unknown, not a retarget.
+        return scope_unknown("GitHub did not name the pull request's base branch")
     if _base(current) != base_ref:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
+        return take_back(f"Not approved: the pull request now targets {_base(current)}, not the reviewed {base_ref}.")
     if current.get("draft") is True:
-        return "Not approved: the pull request is a draft."
-    # GitHub lists at most 3000 files of a pull request: a list shorter than
-    # its count was not reviewed whole.
-    changed = current.get("changed_files")
-    if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
-        return f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts."
-    # The same head can carry another diff (a stacked parent landed in the base).
-    if diff_identity(current_files()) != reviewed_diff:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               "Not approved: the pull request's diff changed since this review (its base moved).")
+        return refuse("Not approved: the pull request is a draft.")
+    # The base and its scope come before the file list: a scope that cannot be read yet costs
+    # no listing of every changed file on each try.
     current_base = str((current.get("base") or {}).get("sha") or "")
+    if (reviewed_base or scope_holds is not None) and not current_base:
+        # Unknown, not moved: taken back, and read again on the next try.
+        return scope_unknown("GitHub did not name the pull request's base commit")
     if reviewed_base and current_base != reviewed_base:
-        return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                               "Not approved: the pull request's base moved since this review read a file "
-                               "from the diff of the old base.")
-    if scope_base and scope_holds is not None and current_base and current_base != scope_base:
+        return take_back("Not approved: the pull request's base moved since this review read a file "
+                         "from the diff of the old base.")
+    # scope_base "" (the review's pull request named no base commit): the scope it used is read
+    # at the base named now, like a moved one.
+    if scope_holds is not None and current_base != scope_base:
         try:
             holds = scope_holds(current_base)
-        except Exception:  # noqa: BLE001 - unknown is not the same scope
-            holds = False
+        except Exception as exc:  # noqa: BLE001 - unknown: tried again, then taken as changed
+            log(f"{prefix}: WARNING the review scope at {current_base[:12]} could not be read ({_failure(exc)})")
+            return scope_unknown(f"the repository's review scope at the new base {current_base[:12]} could not be "
+                                 f"read ({_failure(exc)})", is_rate_limited(exc))
         if not holds:
-            return _take_back_head(gh_bin, token, repo, number, head_sha, login, log, prefix, kwargs,
-                                   "Not approved: the pull request's base moved since this review, and the "
-                                   "repository's review scope there is not the one this review used.")
+            return take_back("Not approved: the pull request's base moved since this review, and the "
+                             "repository's review scope there is not the one this review used.")
+    # GitHub lists at most 3000 files of a pull request: a list shorter than
+    # its count was not reviewed whole.
+    changed = _count(current.get("changed_files"))
+    if changed is not None and (files_total is None or changed > files_total):
+        return refuse(f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts.")
+    # The same head can carry another diff (a stacked parent landed in the base).
+    try:
+        diff_now = diff_identity(current_files())  # a listing that cannot be fingerprinted is unread too
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        return read_failed("the changed files", exc)
+    if diff_now != reviewed_diff:
+        return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).
-    problem = approval_gate()
+    try:
+        problem = approval_gate()
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        return read_failed("the approval gate", exc)
     if problem:
-        return f"Not approved: {problem}."
-    if any(review.get("commit_id") == head_sha
-           for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
+        return refuse(f"Not approved: {problem}.")
+
+    if any(standing(review) for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
+    if dismissed is not None:
+        # The first try's key still takes approvals back, but a new approval needs the key the
+        # operator has configured now: removed or replaced during the wait, nothing is posted.
+        configured, _ = _usable_token(config, config_dir, prefix, log)
+        if configured != token:
+            return refuse("Not approved: the approver key was removed or replaced during the retries.")
+    wrote["approval"] = True
     try:
         posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
     except ApproverError as exc:
@@ -764,17 +944,19 @@ def _settle(
         # The outcome is unknown (a timeout, a reset, a 5xx): find the approval if it landed.
         try:
             found = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
-                     if review.get("commit_id") == head_sha]
+                     if standing(review)]
         except ApproverError as again:
-            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome: {exc}; {again}")
-            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); check the PR's "
-                    "reviews and dismiss it by hand if it landed.")
+            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome "
+                f"({_failure(exc)}; listing: {_failure(again)})")
+            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({_failure(exc)}); check the "
+                    "PR's reviews and dismiss it by hand if it landed.")
         if not found:
             # GitHub may not list it yet: still unknown. A review of the next head
             # dismisses it if it landed (withdraw_stale).
-            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome: {exc}; not listed yet")
-            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({exc}); it is not listed "
-                    "yet: check the PR's reviews and dismiss it by hand if it landed on a head that moved.")
+            log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome ({_failure(exc)}); "
+                "not listed yet")
+            return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({_failure(exc)}); it is not "
+                    "listed yet: check the PR's reviews and dismiss it by hand if it landed on a head that moved.")
         posted = found[-1]
     log(f"{prefix}: approved {head_sha[:12]} as {login}")
     # A push, a retarget or a base that moved between the checks above and the
@@ -790,7 +972,7 @@ def _settle(
         elif diff_identity(current_files()) != reviewed_diff:
             why = "the pull request's diff changed"
     except Exception as exc:  # noqa: BLE001 - unknown is treated as moved
-        why = f"the pull request could not be read again ({exc})"
+        why = f"the pull request could not be read again ({_failure(exc)})"
     if why:
         posted_id = posted.get("id")
         try:
@@ -799,9 +981,9 @@ def _settle(
             dismiss(gh_bin, token, repo, number, posted_id,
                     f"Review of Legends: {why} while {head_sha[:12]} was being approved.", **kwargs)
         except ApproverError as exc:
-            log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it: {exc}")
-            return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn ({exc}): "
-                    "dismiss it by hand.")
+            log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it ({_failure(exc)})")
+            return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn "
+                    f"({_failure(exc)}): dismiss it by hand.")
         log(f"{prefix}: withdrew the approval of {head_sha[:12]}: {why}")
         return f"Approval withdrawn: {why} while {head_sha[:12]} was being approved."
     url = str(posted.get("html_url") or "")

@@ -29,7 +29,7 @@ import dataclasses
 import json
 import posixpath
 import re
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 # Why a file is not in the diff the agents read. The first five are review
 # scope decisions; the last three are what the diff itself could not carry.
@@ -168,6 +168,7 @@ GENERATED_HEADER_LINES = 5
 GENERATED_HEADER_CHARS = 300
 _HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_LINE = re.compile(r"^[^\n]*", re.MULTILINE)
 
 # The repository's own scope file, read at the pull request's base commit.
 REPO_CONFIG_PATH = ".github/rol.config"
@@ -279,53 +280,44 @@ def has_generated_header(
     context lines); for a ``removed`` file, whose every line is deleted, the
     old side is. With ``base_only`` the notice must be in the file after the
     change and, unless the file is new (``new_file``: GitHub lists it as added),
-    before it too:
-    a pull request cannot take an existing hand-written file out of its own
-    review by writing a generator's notice into it, a generated file whose
-    notice the change rewrites (a version bump) stays generated, and one whose
-    notice the change removes is reviewed.
+    before it too (by the old side's lines): a pull request cannot take an
+    existing hand-written file out of its own review by writing a generator's
+    notice into it, a generated file whose notice the change rewrites (a
+    version bump) stays generated, and one whose notice the change removes is
+    reviewed.
+
+    One pass reads the sides the answer needs. The pattern runs only on lines
+    in the header, and the scan stops as soon as the answer is known: every
+    side it needs has the notice or is past the header (hunks come in
+    ascending order, so no later line can be in it), or one has neither.
     """
-    if base_only and not removed:
-        return _base_generated_header(patch, first_lines, new_file)
-    line = None
-    # split, not splitlines: a U+2028 inside a diff line must not shift the count.
-    for raw in patch.split("\n"):
-        hunk = _HUNK.match(raw)
-        if hunk:
-            line = int(hunk.group(1 if removed else 2))
-            continue
-        # Past the top of the file, the rest of the hunk is too: wait for the next one.
-        if line is None or line > first_lines or raw.startswith("\\") or raw.startswith("+" if removed else "-"):
-            continue
-        if GENERATED_HEADER.match(raw[1:1 + GENERATED_HEADER_CHARS]):
-            return True
-        line += 1
-    return False
-
-
-def _base_generated_header(patch: str, first_lines: int, new_file: bool) -> bool:
-    """has_generated_header with ``base_only``: the notice must be there after the change, and
-    have been there before it (by the old side's lines), unless the file is new."""
-    old_line = new_line = None
-    before = after = False
-    for raw in patch.split("\n"):
+    # A side the answer does not need starts out satisfied.
+    before = not (removed or (base_only and not new_file))
+    after = removed
+    old_line = new_line = None  # set together by the first hunk header
+    # Lazily, one line at a time: an early stop leaves the rest unread. Only "\n" ends a line
+    # (not splitlines): a U+2028 inside a diff line must not shift the count.
+    for line in _LINE.finditer(patch):
+        raw = line.group()
         hunk = _HUNK.match(raw)
         if hunk:
             old_line, new_line = int(hunk.group(1)), int(hunk.group(2))
+        elif old_line is not None and not raw.startswith("\\"):
+            kind = raw[:1]
+            old_top = kind != "+" and old_line <= first_lines
+            new_top = kind != "-" and new_line <= first_lines
+            if (old_top or new_top) and GENERATED_HEADER.match(raw[1:1 + GENERATED_HEADER_CHARS]):
+                before = before or old_top
+                after = after or new_top
+            if kind != "+":
+                old_line += 1
+            if kind != "-":
+                new_line += 1
+        else:
             continue
-        if old_line is None or new_line is None or raw.startswith("\\"):
-            continue
-        kind = raw[:1]
-        if GENERATED_HEADER.match(raw[1:1 + GENERATED_HEADER_CHARS]):
-            if kind != "+" and old_line <= first_lines:
-                before = True
-            if kind != "-" and new_line <= first_lines:
-                after = True
-        if kind != "+":
-            old_line += 1
-        if kind != "-":
-            new_line += 1
-    return after and (before or new_file)
+        if (before and after) or (not before and old_line > first_lines) or (not after and new_line > first_lines):
+            break
+    return before and after
 
 
 @dataclasses.dataclass(frozen=True)
@@ -347,11 +339,18 @@ class Scope:
     excluded: tuple  # (path, reason)
 
 
-def file_reason(file_info: dict[str, Any], settings: ScopeSettings) -> str | None:
+def file_reason(
+    file_info: dict[str, Any], settings: ScopeSettings, trust_header: Callable[[], bool] = lambda: True
+) -> str | None:
     """Why the review leaves this file out, or None when the agents read it.
 
     Order: a secret path always; then the operator's ``exclude``; then
-    ``include``, which beats every category; then the categories.
+    ``include``, which beats every category; then the categories. A
+    generator's notice in the patch makes an existing file generated only when
+    ``trust_header()`` says so: GitHub's patch is three-dot, its old side the
+    merge base, not the base branch now. It is asked only then, when the notice
+    alone would leave an existing file out (service.review_pr asks GitHub for
+    the merge base, once).
     """
     path = str(file_info.get("filename") or "")
     previous = str(file_info.get("previous_filename") or "")
@@ -372,16 +371,18 @@ def file_reason(file_info: dict[str, Any], settings: ScopeSettings) -> str | Non
         status = file_info.get("status")
         if category == GENERATED and has_generated_header(
             str(file_info.get("patch") or ""), removed=status == "removed", base_only=True, new_file=status == "added"
-        ):
+        ) and (status == "added" or trust_header()):
             return GENERATED
     return None
 
 
-def select_files(files: Iterable[dict[str, Any]], settings: ScopeSettings) -> Scope:
+def select_files(
+    files: Iterable[dict[str, Any]], settings: ScopeSettings, trust_header: Callable[[], bool] = lambda: True
+) -> Scope:
     reviewed = []
     excluded = []
     for file_info in files:
-        reason = file_reason(file_info, settings)
+        reason = file_reason(file_info, settings, trust_header)
         if reason is None:
             reviewed.append(file_info)
         else:
@@ -503,20 +504,29 @@ JSON_MAX_DEPTH = 100
 #: or escapes inside a string. A character class never backtracks, so the scan
 #: is one linear pass even over an unterminated string.
 _JSON_DEPTH_CHARS = re.compile(r'[\[\]{}"\\]')
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
 def json_text_deeper_than(text: str, limit: int) -> bool:
     """Whether JSON text opens more than ``limit`` lists and objects inside each other.
 
-    Read from the text, before ``json.loads``: the whole input counts (a
+    Read from the text, before ``json.loads``: the whole root value counts (a
     member a later duplicate key replaces too), memory stays constant, nothing
     recurses, and the time is linear in the text. Brackets inside strings do
-    not count. Text that is not valid JSON is left to ``json.loads``.
+    not count, and the scan ends where the root value closes (``json.loads``
+    rejects anything after it). This is not a syntax check: only brackets
+    outside strings count, so malformed text that goes past the limit is
+    reported as too deep before ``json.loads`` sees it. Text within the limit,
+    valid or not, is left to ``json.loads``, and so is text whose root is not a
+    list or an object (``null [[[...``): nothing after a scalar is part of it.
     """
+    start = _JSON_SPACE.match(text).end()  # an index, not a copy of the text
+    if text[start:start + 1] not in ("[", "{"):
+        return False
     depth = 0
     in_string = False
     escaped_at = -1  # the index a backslash in a string escapes
-    for match in _JSON_DEPTH_CHARS.finditer(text):
+    for match in _JSON_DEPTH_CHARS.finditer(text, start):
         at, char = match.start(), match.group()
         if in_string:
             if at == escaped_at:
@@ -533,6 +543,8 @@ def json_text_deeper_than(text: str, limit: int) -> bool:
                 return True
         elif char in "]}":
             depth -= 1
+            if depth == 0:
+                return False
     return False
 
 
@@ -563,15 +575,15 @@ def parse_repo_config(text: str) -> dict[str, Any]:
     return _block({key: raw[key] for key in REPO_CONFIG_KEYS if key in raw}, where)
 
 
-def describe_repo_config(block: dict[str, Any], settings: ScopeSettings | None = None) -> str:
+def describe_repo_config(block: dict[str, Any], settings: ScopeSettings) -> str:
     """What a repository's scope file asks for, in a few words (the review's header line).
 
-    With ``settings`` (the scope in effect) the comment switch says what the
-    review did, and when the service's config overrode the file.
+    ``settings`` is the scope in effect: the comment switch says what the review
+    did, and when the service's config overrode the file.
     """
     parts = []
     if "exclude_comments" in block:
-        effective = block["exclude_comments"] if settings is None else settings.exclude_comments
+        effective = settings.exclude_comments
         part = "comment text not reviewed" if effective else "comments reviewed"
         if effective != block["exclude_comments"]:
             part += " (the service config overrides the file)"
