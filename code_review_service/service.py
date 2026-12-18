@@ -3614,8 +3614,10 @@ def read_repository_config(client: Any, base_sha: str) -> tuple[dict[str, Any] |
         return None, f"`{path}` at the base commit was not used: {code_span(str(exc)[:300])}"
 
 
-def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | None, config: dict[str, Any]) -> bool:
-    """Whether ``.github/rol.config`` at ``base_sha`` gives the same scope in effect as ``used`` did (None: no file).
+def same_repository_config(
+    client: Any, base_sha: str, used: review_scope.ScopeSettings, config: dict[str, Any]
+) -> bool:
+    """Whether ``.github/rol.config`` at ``base_sha`` gives the scope in effect ``used`` (the review's).
 
     The scope in effect is compared (review_scope.settings_for, with the
     service's ``config``), not the file's text: a key the config overrides, or
@@ -3625,7 +3627,7 @@ def same_repository_config(client: Any, base_sha: str, used: dict[str, Any] | No
     block, note = read_repository_config(client, base_sha)
     if block is None and note:
         return False
-    return review_scope.settings_for(config, client.repo, block) == review_scope.settings_for(config, client.repo, used)
+    return review_scope.settings_for(config, client.repo, block) == used
 
 
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
@@ -3648,9 +3650,6 @@ def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any
             f"({_redacted_detail(str(exc))[:200]}); "
             "reviewing files a generator's notice alone would leave out")
         return False
-    if merge_base != base_sha:
-        log(f"{client.repo} pr #{number}: the branch forked at {merge_base[:12] or 'an unknown commit'}, not the "
-            f"base {base_sha[:12]}: reviewing files a generator's notice alone would leave out")
     return merge_base == base_sha
 
 
@@ -8024,7 +8023,7 @@ def review_pr(
                 # The scope came from the repository's file at the review's base: a moved base
                 # approves only where that file still says the same.
                 scope_base=base_sha,
-                scope_holds=lambda base: same_repository_config(client, base, repo_config, config),
+                scope_holds=lambda base: same_repository_config(client, base, scope_settings, config),
                 read_stored=approval_choices,  # read on every try
                 current_pr=lambda: client.get_pr(number),
                 current_files=lambda: client.list_files(number),

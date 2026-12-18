@@ -31,7 +31,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 #: Dashboard store key of the operator's per-repository choices:
 #: ``{"repositories": {"owner/name": {"enabled": bool}}}``.
@@ -748,7 +748,8 @@ def _settle(
     do not count as approvals should GitHub still list them so, while an approval GitHub lists only
     now is taken back like any other. ``wrote["approval"]`` is set before an approval POST, so a try
     that fails after it is not repeated. ``identity`` keeps the first try's key and account: a retry
-    acts as the account whose approvals it took back, and reads neither again."""
+    takes back that account's approvals with them, but posts a new approval only while that key is
+    still the one configured."""
     settings = repository_settings(config, repo, stored, readable=stored_readable)
     switched_off = not reasons and not settings["enabled"] and settings["source"] != "unreadable"
     if switched_off and dismissed is None:
@@ -904,12 +905,24 @@ def _settle(
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).
-    problem = approval_gate()
+    try:
+        problem = approval_gate()
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        if dismissed is None:
+            raise
+        log(f"{prefix}: WARNING the approval gate could not be read again ({_failure(exc)})")
+        return scope_unknown(f"the approval gate could not be read again ({_failure(exc)})", is_rate_limited(exc))
     if problem:
         return refuse(f"Not approved: {problem}.")
 
     if any(standing(review) for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)):
         return f"Already approved by {login} at {head_sha[:12]}."
+    if dismissed is not None:
+        # The first try's key still takes approvals back, but a new approval needs the key the
+        # operator has configured now: removed or replaced during the wait, nothing is posted.
+        configured, _ = _usable_token(config, config_dir, prefix, log)
+        if configured != token:
+            return refuse("Not approved: the approver key was removed or replaced during the retries.")
     wrote["approval"] = True
     try:
         posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)

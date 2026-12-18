@@ -396,10 +396,9 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         plain = _Client(self.files())
         self.run_review(plain)
         plain.merge_base.assert_not_called()
-        named = _Client([added, _file("ApiClient/Generated/Client.cs", patch=patch), _file("src/B.cs")],
-                        rol_config=json.dumps({"generated": ["ApiClient/Generated/**"]}), merge_base="a" * 40)
-        seen = self.run_review(named)
-        named.merge_base.assert_not_called()
+        globbed = _Client([added, named, _file("src/B.cs")], rol_config=rol, merge_base="a" * 40)
+        seen = self.run_review(globbed)
+        globbed.merge_base.assert_not_called()
         self.assertEqual(seen[0]["not_read"], {"src/New.g.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
 
     def test_the_approval_reads_the_scope_at_the_pull_request_s_new_base(self) -> None:
@@ -428,7 +427,7 @@ class SameRepositoryConfigTest(unittest.TestCase):
         used = {"exclude_comments": True}
 
         def same(client: _Client, used: dict | None) -> bool:
-            return svc.same_repository_config(client, "e" * 40, used, {})
+            return svc.same_repository_config(client, "e" * 40, scope.settings_for({}, "acme-corp/app", used), {})
 
         self.assertTrue(same(_Client([], rol_config='{"exclude_comments": true}'), used))
         self.assertFalse(same(_Client([], rol_config='{"exclude_comments": false}'), used))
@@ -442,7 +441,7 @@ class SameRepositoryConfigTest(unittest.TestCase):
     def test_the_scope_in_effect_is_compared_not_the_file_s_text(self) -> None:
         # The service config sets exclude_comments for this repository: the file's value changes nothing.
         config = {"review_scope": {"repositories": {"acme-corp/app": {"exclude_comments": False}}}}
-        used = {"exclude_comments": True}
+        used = scope.settings_for(config, "acme-corp/app", {"exclude_comments": True})  # the review's scope
         self.assertTrue(svc.same_repository_config(_Client([], rol_config='{"exclude_comments": false}'),
                                                    "e" * 40, used, config))
         self.assertFalse(svc.same_repository_config(_Client([], rol_config='{"generated": ["x/**"]}'),
