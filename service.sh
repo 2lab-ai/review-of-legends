@@ -334,7 +334,7 @@ bootstrap_plist() {
         return 2
     fi
     if ! plist_is_ours "$1"; then
-        err "$PLIST was replaced by another process during the install; unloading the job launchd loaded from it"
+        err "$PLIST was replaced by another process during the install; unloading $LABEL again"
         boot_out "$LABEL" || true
         return 2
     fi
@@ -358,24 +358,39 @@ replace_file() {
     python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
 }
 
-# Fails, saying why, unless $PLIST is absent or a plist this install may
-# replace and put back: a regular file (a link would be cut by the rename),
-# this user's, writable by nobody else (launchd would not load it).
-plist_problem() {
+# Copy the installed plist into file $1 so it can go back; print "none" when
+# there is no plist. It must be a regular file (a link would be cut by the
+# rename), this user's, writable by nobody else (launchd would not load it),
+# and readable: it is opened without following links and checked on that
+# descriptor, then copied from it. Fails, saying why, otherwise.
+save_plist() {
     python3 -I -c '
-import os, stat, sys
-path = sys.argv[1]
+import errno, os, stat, sys
+path, copy = sys.argv[1], sys.argv[2]
 try:
-    meta = os.lstat(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except FileNotFoundError:
+    print("none")
     sys.exit(0)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.exit("%s is not a regular file (a symbolic link); put the plist itself there before installing" % path)
+    sys.exit("cannot keep a copy of %s: %s" % (path, exc))
+meta = os.fstat(fd)
 if stat.S_ISDIR(meta.st_mode):
     sys.exit("%s is a directory; remove it before installing" % path)
 if not stat.S_ISREG(meta.st_mode):
-    sys.exit("%s is not a regular file (a symbolic link?); put the plist itself there before installing" % path)
+    sys.exit("%s is not a regular file; put the plist itself there before installing" % path)
 if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
     sys.exit("%s must be owned by this user and writable by nobody else; fix it before installing" % path)
-' "$PLIST"
+with os.fdopen(fd, "rb") as handle:
+    try:
+        data = handle.read()
+        with open(copy, "wb") as out:
+            out.write(data)
+    except OSError as exc:
+        sys.exit("cannot keep a copy of %s: %s" % (path, exc))
+' "$PLIST" "$1"
 }
 
 # Whether $PLIST is still the plist this install writes for domain $1.
@@ -554,18 +569,20 @@ cmd_install() {
     local domain backup="" rc=0
     domain="$(loaded_domain "$LABEL" strict)" || return 1
     [[ -n "$domain" ]] || domain="$(install_domain)"
-    local problem
-    if ! problem="$(plist_problem 2>&1)"; then
-        err "$problem"
+    # The installed plist is kept aside, to go back if the old job does not leave.
+    local saved
+    if ! backup="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")"; then
+        err "cannot keep a copy of $PLIST in $LAUNCH_AGENTS_DIR"
         return 1
     fi
-    # The installed plist is kept aside, to go back if the old job does not leave.
-    if [[ -f "$PLIST" ]]; then
-        if ! backup="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.XXXXXX")" || ! cp "$PLIST" "$backup"; then
-            [[ -z "$backup" ]] || rm -f "$backup"
-            err "cannot keep a copy of $PLIST"
-            return 1
-        fi
+    if ! saved="$(save_plist "$backup" 2>&1)"; then
+        rm -f "$backup"
+        err "$saved"
+        return 1
+    fi
+    if [[ "$saved" == none ]]; then
+        rm -f "$backup"
+        backup=""
     fi
     # Published (in one step) before anything is unloaded: a write that fails
     # (a full or read-only disk, an immutable plist) leaves the job running.
@@ -577,8 +594,7 @@ cmd_install() {
         # The old job is still listed: its plist goes back, unless another
         # process has replaced this install's plist meanwhile.
         if ! plist_is_ours "$domain"; then
-            [[ -z "$backup" ]] || rm -f "$backup"
-            err "$PLIST was replaced by another process during the install; left as it is"
+            err "$PLIST was replaced by another process during the install; left as it is${backup:+ (the old plist is at $backup)}"
         elif [[ -n "$backup" ]]; then
             replace_file "$backup" "$PLIST" || err "cannot put the old plist back; it is at $backup"
         else
@@ -698,6 +714,9 @@ cmd_stop() {
             return 1
         fi
         (( rc == 0 )) || warn "dashboard stop failed; stopping $LABEL all the same"
+    elif [[ -f "$DASHBOARD_PLIST" ]]; then
+        err "$DASHBOARD_PLIST is installed but $DASHBOARD_SCRIPT is missing; stopping $LABEL all the same"
+        rc=1
     fi
     info "Stopping $LABEL..."
     # Only a positive "not found" counts as not loaded: a failed probe goes on

@@ -959,8 +959,7 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
                  "left as it is" % (target, LABEL))
         return completed
     if read_or_none(destination) != intended:
-        warn("%s was replaced by another process during the install; unloading the job launchd loaded from it"
-             % destination)
+        warn("%s was replaced by another process during the install; unloading %s again" % (destination, LABEL))
         boot_out(LABEL)
         fail("%s was replaced by another process during the install" % destination)
     return completed
@@ -970,27 +969,59 @@ def bootstrap_into(target: str, destination: Path, intended: bytes) -> subproces
 BOOTSTRAP_SECONDS = 30
 
 
-def replaceable_plist(destination: Path) -> Optional[bytes]:
-    """The bytes of the plist an install is about to replace (None when there
-    is none), so they can go back. It must be a regular file (replacing a link
-    would cut it), this user's and writable by nobody else (launchd would not
-    load it, and its bytes must not come back as this user's), and readable;
-    otherwise the install stops here, before anything is written."""
+def save_plist(destination: Path) -> Optional[Path]:
+    """A private copy, beside it, of the plist an install is about to replace,
+    so it can go back (None when there is none). It must be a regular file
+    (replacing a link would cut it), this user's and writable by nobody else
+    (launchd would not load it, and its bytes must not come back as this
+    user's), and readable; it is opened without following links and checked
+    on that descriptor. Otherwise the install stops here, before anything is
+    written."""
     try:
-        meta = os.lstat(str(destination))
+        fd = os.open(str(destination), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        fail("cannot read %s: %s" % (destination, exc))
-    if not stat.S_ISREG(meta.st_mode):
-        fail("%s is not a regular file (a symbolic link?); put the plist itself there before installing" % destination)
-    if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
-        fail("%s must be owned by this user and writable by nobody else; fix it before installing" % destination)
-    try:
-        return destination.read_bytes()
-    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail("%s is not a regular file (a symbolic link); put the plist itself there before installing" % destination)
         # It could still be replaced, and then not put back.
         fail("cannot keep a copy of %s: %s" % (destination, exc))
+    meta = os.fstat(fd)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+        os.close(fd)
+        if not stat.S_ISREG(meta.st_mode):
+            fail("%s is not a regular file; put the plist itself there before installing" % destination)
+        fail("%s must be owned by this user and writable by nobody else; fix it before installing" % destination)
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            data = handle.read()
+        except OSError as exc:
+            fail("cannot keep a copy of %s: %s" % (destination, exc))
+    try:
+        fd, name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        fail("cannot keep a copy of %s: %s" % (destination, exc))
+    return Path(name)
+
+
+def restore_plist(destination: Path, intended: bytes, saved: Optional[Path]) -> None:
+    """After a failed unload: the plist that was there goes back (``saved``
+    renamed over it, or this install's removed when there was none), unless
+    another process has replaced this install's meanwhile. A copy that does not
+    go back stays where it is, and the warning says where."""
+    if read_or_none(destination) != intended:
+        warn("%s was replaced by another process during the install; left as it is%s"
+             % (destination, "" if saved is None else " (the old plist is at %s)" % saved))
+        return
+    try:
+        if saved is None:
+            destination.unlink()
+        else:
+            os.replace(str(saved), str(destination))
+    except OSError as exc:
+        warn("cannot put the old plist back (%s)%s" % (exc, "" if saved is None else "; it is at %s" % saved))
 
 
 def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str, Any]] = None) -> None:
@@ -1018,35 +1049,33 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         fail("launchd domain %s does not exist here; run install to write the plist for this host" % target_domain)
     if destination.is_dir():
         fail("%s is a directory; remove it before installing" % destination)
-    previous: Optional[bytes] = None
-    if spec is not None:
-        previous = replaceable_plist(destination)
+    saved = save_plist(destination) if spec is not None else None
     if spec is not None:
         intended = plistlib.dumps(spec)
         try:
             write_bytes(intended, destination)
         except OSError as exc:
+            if saved is not None:
+                with contextlib.suppress(OSError):
+                    saved.unlink()
             fail("cannot write %s: %s" % (destination, exc))
         info("launchd job written: %s" % destination)
     else:
         intended = destination.read_bytes()
+        try:
+            plistlib.loads(intended)
+        except Exception:  # plistlib raises several types for bad bytes
+            fail("%s cannot be read; run install to rewrite it" % destination)
     try:
         boot_out(LABEL)
     except BaseException:
         if spec is not None:
-            # The old job is still listed: the plist that was there goes back,
-            # unless another process has replaced this install's meanwhile.
-            if read_or_none(destination) != intended:
-                warn("%s was replaced by another process during the install; left as it is" % destination)
-            else:
-                try:
-                    if previous is None:
-                        destination.unlink()
-                    else:
-                        write_bytes(previous, destination)
-                except OSError as exc:
-                    warn("cannot put the old plist back (%s); %s is this install's" % (exc, destination))
+            # The old job is still listed: the plist that was there goes back.
+            restore_plist(destination, intended, saved)
         raise
+    if saved is not None:
+        with contextlib.suppress(OSError):
+            saved.unlink()
     completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0 and target_domain == gui_domain():
         warn("launchctl bootstrap %s failed (%s); installing into %s"
