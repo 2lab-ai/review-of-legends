@@ -196,6 +196,10 @@ LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
 #: every other endpoint shares: a read a page gave up on (it does not stop the thread) can
 #: hold one of these, never a worker that saves or other pages need. More reads wait here.
 LIMITS_READS = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rol-limits-read")
+#: A read that waited this long for one of those threads is skipped when its turn comes:
+#: the page gave it up after as long (READ_SECONDS in dashboard/limits-handlers.js), so no
+#: one is waiting, and fresh reads queued behind it are not held up by it.
+LIMITS_READ_STALE_SECONDS = 20
 #: The limits' source when the config cannot be read and no dashboard override decides.
 SOURCE_UNKNOWN = "unknown"
 #: A review-limits PUT/DELETE answers with what the write did, not a read after it; a page
@@ -2023,7 +2027,14 @@ def create_app(
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
         try:
-            config, config_error, stored = await asyncio.wrap_future(LIMITS_READS.submit(_read_limits_sources))
+            submitted = time.monotonic()
+
+            def read_unless_stale() -> tuple:
+                if time.monotonic() - submitted > LIMITS_READ_STALE_SECONDS:
+                    raise TimeoutError("the review limits read waited too long; skipped")
+                return _read_limits_sources()
+
+            config, config_error, stored = await asyncio.wrap_future(LIMITS_READS.submit(read_unless_stale))
         except Exception:  # noqa: BLE001 - any store failure means the same here
             raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None

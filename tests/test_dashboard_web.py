@@ -3636,12 +3636,63 @@ class ReviewLimitsSettingsTest(AppTestCase):
         # A config read that hangs or fails cannot keep a landed write from answering.
         client = self.make_client()
         identity = self.login(client)
-        with mock.patch.object(svc, "load_config", side_effect=AssertionError("a write read the config")):
+        with mock.patch.object(svc, "load_config", side_effect=AssertionError("a write read the config")) as loader:
             put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
                              headers=self.limits_headers(identity))
             self.assertEqual((put.status_code, put.json()["source"]), (200, "dashboard"), put.text)
             deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
             self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "unknown"), deleted.text)
+        self.assertEqual(loader.call_count, 0, "not a config read that failed quietly: none at all")
+
+    def test_stalled_limits_reads_queue_on_their_threads_and_never_delay_a_write(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        release = threading.Event()
+        entered: list = []
+        real_load = svc.load_config
+
+        def load(path):
+            if threading.current_thread().name.startswith("rol-limits-read"):
+                entered.append(threading.current_thread().name)
+                release.wait(10)
+            return real_load(path)
+
+        results: list = []
+
+        def get() -> None:
+            results.append(client.get("/api/settings/review-limits").status_code)
+
+        with mock.patch.object(svc, "load_config", side_effect=load):
+            readers = [threading.Thread(target=get) for _ in range(3)]
+            try:
+                for reader in readers[:2]:
+                    reader.start()
+                for _ in range(200):
+                    if len(entered) == 2:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(len(entered), 2, "both limits threads are stalled in the config read")
+                readers[2].start()
+                time.sleep(0.2)
+                self.assertEqual(len(entered), 2, "a third read waits for a limits thread")
+                put = client.put("/api/settings/review-limits", content=json.dumps({"max_diff_chars": 400000}),
+                                 headers=self.limits_headers(identity))
+                self.assertEqual(put.status_code, 200, "the write answers while the reads are stalled")
+            finally:
+                release.set()
+                for reader in readers:
+                    if reader.is_alive() or reader.ident is not None:
+                        reader.join(timeout=10)
+        self.assertEqual(sorted(results), [200, 200, 200])
+
+    def test_a_read_that_waited_past_the_page_s_deadline_is_skipped(self) -> None:
+        client = self.make_client()
+        self.login(client)
+        with mock.patch.object(dashboard_web, "LIMITS_READ_STALE_SECONDS", -1), \
+                mock.patch.object(svc, "load_config", side_effect=AssertionError("a stale read ran")) as loader:
+            read = client.get("/api/settings/review-limits")
+        self.assertEqual(read.status_code, 503)
+        self.assertEqual(loader.call_count, 0)
 
     def test_a_read_sees_an_override_set_while_it_read_the_config(self) -> None:
         # The GET reads the config first and the store after it: an override another admin sets

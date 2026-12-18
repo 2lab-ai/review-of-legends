@@ -22,18 +22,24 @@ export const READ_SECONDS = 20;
  *  until the read after the write's answer ends. `change` (the last write's outcome)
  *  survives a failed read until the next successful read, which settles it, or an edit.
  *  `error` is a read's (with Reload; it stays until a read answers), `actionError` a
- *  failed save's or reset's (until the next one). */
+ *  failed save's or reset's (until the next one). `lostWrite`: a write that got no answer;
+ *  the next successful read checks whether it shows what that write asked for. */
 export function emptyLimitsModel() {
   return {
     limits: null, draft: null, loading: false, saving: null, error: null, actionError: null, notice: null,
-    change: null, readAgain: false, readAbort: null,
+    change: null, lostWrite: null, readAgain: false, readAbort: null,
   };
 }
 
-const STALLED_READ = {
-  title: 'The review limit in effect is taking long to read',
-  detail: null,
-  recovery: 'Reload to read it again.',
+/** A read error, with Reload. */
+const readError = (title, detail = null) => ({ title, detail, recovery: 'Reload to read it again.', retryable: true });
+
+/** A save or reset that got no answer, when the read after it does not show what it asked:
+ *  it may still take effect (or may never have arrived). */
+const UNCONFIRMED_WRITE = {
+  title: 'The change was not confirmed',
+  detail: 'Its answer never arrived, so it may still take effect. The limit in effect now is shown.',
+  recovery: 'Reload to check again, or save again if it is still needed.',
   retryable: true,
 };
 
@@ -49,9 +55,14 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
-    // A write that got no answer ("cannot reach the server"): this read did reach it, and
-    // shows what is in effect now (the draft stays; Save says whether it matches).
-    if (model.actionError && model.actionError.status === 0) model.actionError = null;
+    // A write that got no answer ("cannot reach the server"): this read did reach it. If it
+    // shows what the write asked for, nothing is left to say; if not, the write's outcome is
+    // unknown, which replaces the connection error. Nothing is claimed either way, and the
+    // draft stays.
+    if (model.lostWrite) {
+      model.actionError = model.lostWrite(limits) ? null : UNCONFIRMED_WRITE;
+      model.lostWrite = null;
+    }
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
@@ -106,17 +117,12 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
           showInEffect(model, limits);
           model.error = null;
         } else {
-          unconfirmed(model, {
-            title: 'The review limit in effect could not be read',
-            detail: limits.error,
-            recovery: 'Reload to read it again.',
-            retryable: true,
-          });
+          unconfirmed(model, readError('The review limit in effect could not be read', limits.error));
         }
       }
     } catch (error) {
       if (abort.signal.aborted && abort.signal.reason === 'timeout') {
-        if (current()) unconfirmed(model, STALLED_READ);
+        if (current()) unconfirmed(model, readError('The review limit in effect is taking long to read'));
       } else {
         // A stale read's failure still reaches session handling (401), not the model.
         handleError(error, current() ? (described) => {
@@ -166,6 +172,7 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
     if (model.saving) return;
     model.saving = saving;
     model.actionError = null;
+    model.lostWrite = null;
     model.notice = null;
     model.change = null;
     render();
@@ -179,6 +186,11 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       });
       // No answer at all (status 0): the write may have landed. A read now shows what is in
       // effect, without claiming what became of the write.
+      if (!error.status) {
+        model.lostWrite = saving === 'reset'
+          ? (limits) => limits.source !== 'dashboard'
+          : (limits) => outcome(limits, false).confirmed;
+      }
       model.saving = null;
       if (!error.status && getModel() === model) read(model);
       else render();

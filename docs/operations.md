@@ -1632,8 +1632,12 @@ before it; that read says what became of the write, and a later write by another
 own setting event's read answers. Each read is given up after 20 seconds, so the form waits at most
 20 seconds from a write's answer. On the server, a `GET` reads the config and the store on two threads of its
 own, not the pool other endpoints share (a page that gave a read up does not stop it); more reads wait
-for one of them. When a save or reset gets no answer at all, the page reads at once: it shows what is
-in effect and keeps the draft, without claiming what became of the write. The page sends `X-Limits-Answer: write`
+for one of them, and a read that waited longer than the page waits (20 seconds) is skipped when its
+turn comes. These reads are not rate-limited per session: an account that floods them slows only
+other review-limits reads, never a save or another page. When a save or reset gets no answer at all,
+the page reads at once and shows what is in effect, keeping the draft; if that read does not show what
+the write asked for, the page says the change was not confirmed (it may still take effect), without
+claiming either outcome. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as
 the value in effect) gets 409 and a request to reload. When the config cannot be read and no
 dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page

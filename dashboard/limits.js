@@ -17,8 +17,11 @@ function wholeNumber(value, fallback) {
  *  loses digits past 2**53 and is Infinity past ~1.8e308; the config may set any positive
  *  integer), else a number small enough to be exact; null when neither is one. */
 function count(value, digits) {
-  if (typeof digits === 'string' && /^[1-9]\d*$/.test(digits)) return digits;
   const exact = wholeNumber(value, null);
+  if (typeof digits === 'string' && /^[1-9]\d*$/.test(digits)) {
+    // Both given: where the number is exact, they must agree, or neither is believed.
+    return exact === null || String(exact) === digits ? digits : null;
+  }
   return exact === null ? null : String(exact);
 }
 
