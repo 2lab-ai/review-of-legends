@@ -96,6 +96,11 @@ def describe_source(source: str) -> str:
     }.get(source, "default")
 
 
+#: The not-read reasons of a file GitHub's list sent no whole patch for: none, a cut one, or none
+#: with a patch recovered from the pull request's diff that could not be verified.
+GITHUB_SENT_NO_WHOLE_PATCH = frozenset({"no-patch", "cut-patch", "unverified"})
+
+
 def stacked_pr_advice(
     reasons: Iterable[str], diff_chars: int, max_diff_chars: int, source: str, at_least: bool = False
 ) -> List[str]:
@@ -112,12 +117,12 @@ def stacked_pr_advice(
     causes = []
     if "budget" in found:
         # A file GitHub sent no whole patch for counts only what was sent: the size is a floor.
-        at_least_text = "at least " if at_least or found & {"no-patch", "cut-patch"} else ""
+        at_least_text = "at least " if at_least or found & GITHUB_SENT_NO_WHOLE_PATCH else ""
         causes.append(
             f"the diff of the files it reviews is {at_least_text}{diff_chars:,} characters and this review reads up to "
             f"{max_diff_chars:,} (`max_diff_chars`, {describe_source(source)})"
         )
-    if found & {"no-patch", "cut-patch"}:
+    if found & GITHUB_SENT_NO_WHOLE_PATCH:
         causes.append("GitHub does not send the whole diff of a file this large")
     split = [
         "Split it into **stacked pull requests**: smaller parts, each built on the one before it, "
@@ -125,7 +130,7 @@ def stacked_pr_advice(
         # Also when GitHub's limit alone cut the review: a part GitHub sends whole is still cut past this one.
         f"Keep each part under {max_diff_chars:,} characters of diff.",
     ]
-    if found & {"no-patch", "cut-patch"}:
+    if found & GITHUB_SENT_NO_WHOLE_PATCH:
         split.append("Spread a large file's change over several parts too, so GitHub sends that file's whole "
                      "diff in each part.")
     # A squash commit is not an ancestor of the next part's branch: its diff would hold both parts,

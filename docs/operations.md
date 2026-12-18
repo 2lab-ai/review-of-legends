@@ -367,8 +367,8 @@ a JSON object at `.github/rol.config`:
   its auto-approval, the service reads the file at the new base and approves only if the scope in
   effect there is the same (the config's overrides applied). A review whose pull request named no
   base commit used the service's scope alone; the base named at approval is checked against that.
-  - When the scope cannot be checked (the file read fails, or GitHub names no base, also when a file
-    came from the diff of the old base), the approver's approval of that head is dismissed at once,
+  - When the scope cannot be checked (the file read fails, or GitHub names no base), the approver's
+    approval of that head is dismissed at once,
     so nothing unchecked stands whatever happens next. When the reviews cannot be listed or a
     dismissal fails, the note says an approval may still stand and asks for a check by hand.
   - The approval is then settled again from the start after 2 and then 5 seconds, from a fresh read
@@ -420,18 +420,62 @@ its tags with an effect (`@deprecated`, `@internal`) are code.
   180,000 characters, filled in GitHub's file order). The dashboard's Settings page shows the value in
   effect and lets an admin replace it (see *Review limits on the dashboard*);
 - `GitHub sent no patch (the diff is too large)` — lines changed, but neither GitHub's file list nor the
-  diff of the reviewed commits carries a usable patch. GitHub's file list leaves out the patch of a
-  large file even in a small pull request (a 104 KB, 1,476-line added file, for one); the daemon then
-  fetches the whole diff of exactly the commits it reviews once (`compare/<base>...<head>`,
-  `Accept: application/vnd.github.v3.diff`) and reads those files from it. A patch is used only when
-  every hunk is whole, its added and its deleted lines each equal GitHub's counts for the file, and its
-  `index` line names the blob GitHub's file list gives; and only when the pull request, read again
-  after the diff, still has the base and head the review started with. Auto-approve of such a review
-  also requires that the base has not moved since. Listed here: a file that
-  diff does not carry, whose part of it is not UTF-8 or appears twice (a type change), or a diff
-  GitHub refuses to send (the daemon log says so);
+  pull request's diff carries a usable patch. GitHub's file list leaves out the patch of a large file
+  even in a small pull request (a 104 KB, 1,476-line added file, for one); when such a file is in the
+  review scope (by its path), the daemon fetches the pull request's whole diff once (`pulls/<n>`,
+  `Accept: application/vnd.github.v3.diff`: the comparison the file list comes from) and reads those
+  files from it. No diff is fetched for files the scope leaves out by path. The pull request is read
+  just before and just after that diff. The read before must show the base, head and base branch
+  the review started with, and its `updated_at` must lie at least 2 seconds behind GitHub's clock
+  (the response's `Date`; `updated_at` has second precision). A pull request updated just now is read
+  again after a wait of at most 4 seconds, twice at most; an `updated_at` ahead of GitHub's clock
+  fills nothing.
+  A patch is used only when the read after shows the same base, head, base branch and `updated_at`
+  (no retarget, push or other edit while the diff was read), every hunk is whole, its added and its
+  deleted lines each equal GitHub's counts for the file, and its `index` line names the blob GitHub's
+  file list gives.
+  Each filled patch is then checked against the two reviewed commits, whose git trees (`git/trees`;
+  a symlink's own blob, never its target's) give the file's blob at the merge base of the base and
+  head commits (`compare/<base>...<head>`) and at the head: the patch's `index` line must name both
+  (an added file absent at the merge base, a removed one at the head), with the same file modes,
+  and, as the `index` line abbreviates blob IDs, the patch must turn the merge base's file into the
+  head's line for line (both blobs are read, 32 MB at most per review). A branch moved and moved back
+  while the diff was served need not touch `updated_at`; fixed commits cannot move. A patch that
+  does not pass, or cannot be checked, is dropped again: no agent reads it, no comment is placed on
+  it, and the file is listed as `unverified` below (the daemon log names both blobs and the merge
+  base). A directory at the path, or a file in the way above it, counts as no file there (a file
+  replaced by a directory, or the reverse), as does a path below a submodule; a submodule at the
+  path does not. A path listed twice is not checked.
+  The merge base must be a full commit ID; the check relies on GitHub's answers being for the
+  objects it asks for, as the rest of the review relies on the file list and the diff. The first lookup that fails (a throttle, a missing commit,
+  an answer of another shape) leaves the remaining fills unverified with no further requests, as does
+  a check past 60 seconds (each request gets what is left of that time as its timeout). A
+  file that needs more than 40 trees, a tree answer over 1 MB, 100,000 tree entries in all or the
+  blob bytes left stays unverified; later files are still checked from what is cached. The whole
+  recovery (the reads of the pull request, its diff and the check) runs in a thread of its own: at 60
+  seconds the review goes on with what was verified by then, whatever it was waiting for (DNS, a
+  proxy, TLS). At most four such threads run at once across reviews; a review that finds none free
+  does not fill. A thread stuck in the network (a proxy or a body that trickles in under the socket
+  timeout, or a redirect followed after the deadline) keeps its slot until its connection gives
+  up: the limit is four such threads, and the
+  reviews meanwhile go on without filling. Recovery is also skipped, and no recovery request sent,
+  while the GitHub API quota last seen is under 1,000 requests, so the reviews themselves come first
+  (with a token whose hourly limit is 1,000, recovery is therefore off). The comparison that names
+  the merge base is read up to 8 MB. A renamed file must be gone at
+  the head and new at the merge base; shallow paths are checked first. The files' texts are compared as bytes, so an unchanged line outside the hunks need
+  not be UTF-8. A renamed file's patch must come from the old path
+  the file list names. A review that filled a file says so in its
+  header (`Recovered from the pull request's diff: …`) and is never auto-approved: an approval rests only
+  on GitHub's own per-file patches, and such a review takes back the approver's earlier approvals
+  like a failing one.
+  Listed here: a file that diff does not carry, whose part is not UTF-8 or appears twice (a type
+  change), a pull request that changed while its diff was read, or a diff GitHub refuses to send (the
+  daemon log says so);
 - `GitHub's patch is shorter than the change (cut by GitHub)` — the patch carries fewer added and
   deleted lines than GitHub counts for the file;
+- `GitHub sent no patch, and the pull request's diff for it could not be verified against the
+  reviewed commits` — the fill above found a patch, but its old side did not match the file at the
+  reviewed merge base or could not be checked;
 - `no text diff (binary file)`. A rename with no change has nothing to read and is not listed.
 
 The files that make a review partial are listed first. When the diff budget, or a missing or cut
@@ -654,7 +698,8 @@ outcome is unknown):
 
 - **Passes:** the service reads the PR again with the App. It approves only when all of these hold:
   the head is still the reviewed commit; the PR still targets the reviewed base; the PR is open
-  and not a draft; GitHub counts no more changed files than the review read; the changed files and
+  and not a draft; every file the agents read came with GitHub's own patch (none was read from the
+  pull request's diff); GitHub counts no more changed files than the review read; the changed files and
   their patches are still the ones reviewed (a retarget or a stacked parent that landed changes
   them under the same head); the base branch drops stale approvals (above); and the approver key
   belongs to neither the PR's author nor the account that posts the reviews. When the base or the

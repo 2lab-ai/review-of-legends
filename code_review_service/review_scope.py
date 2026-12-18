@@ -32,7 +32,9 @@ import re
 from typing import Any, Callable, Iterable
 
 # Why a file is not in the diff the agents read. The first five are review
-# scope decisions; the last three are what the diff itself could not carry.
+# scope decisions; the next three are what the diff itself could not carry;
+# the last is a file GitHub sent no patch for whose patch in the pull
+# request's diff could not be verified against the reviewed commits.
 SECRET = "secret"
 CONFIGURED = "configured"
 GENERATED = "generated"
@@ -42,11 +44,12 @@ BUDGET = "budget"
 NO_PATCH = "no-patch"
 BINARY = "binary"
 CUT_PATCH = "cut-patch"
+UNVERIFIED = "unverified"
 
 CATEGORIES = (GENERATED, DOCUMENTATION, VENDORED)
 DEFAULT_EXCLUDE_CATEGORIES = CATEGORIES
 # Reasons that make a review partial: a file it chose to review, it did not read.
-PARTIAL_REASONS = frozenset({BUDGET, NO_PATCH, CUT_PATCH})
+PARTIAL_REASONS = frozenset({BUDGET, NO_PATCH, CUT_PATCH, UNVERIFIED})
 
 REASON_TEXT = {
     SECRET: "secret path, left out of every prompt",
@@ -58,6 +61,7 @@ REASON_TEXT = {
     NO_PATCH: "GitHub sent no patch (the diff is too large)",
     BINARY: "no text diff (binary file)",
     CUT_PATCH: "GitHub's patch is shorter than the change (cut by GitHub)",
+    UNVERIFIED: "GitHub sent no patch, and the pull request's diff for it could not be verified against the reviewed commits",
 }
 
 SECRET_PATTERNS = (
@@ -390,8 +394,12 @@ def select_files(
     return Scope(tuple(reviewed), tuple(excluded))
 
 
-def files_not_read(scope: Scope, shown: Iterable[str]) -> list:
+def files_not_read(scope: Scope, shown: Iterable[str], unverified: Iterable[str] = ()) -> list:
     """Every changed file the agents did not read in full: ``[(path, reason)]``.
+
+    ``unverified`` names files GitHub sent no patch for whose patch in the pull
+    request's diff could not be verified against the reviewed commits: the
+    agents did not read them, and they are listed as ``unverified``.
 
     ``shown`` is the set of files whose whole patch was in the agents' diff
     (diff_and_shown_files). A reviewed file outside it was cut by the diff
@@ -405,9 +413,13 @@ def files_not_read(scope: Scope, shown: Iterable[str]) -> list:
     length still names them.
     """
     seen = frozenset(shown)
+    doubtful = frozenset(unverified)
     missing = list(scope.excluded)
     for file_info in scope.reviewed:
         path = str(file_info.get("filename") or "<unknown>")
+        if path in doubtful and not file_info.get("patch"):
+            missing.append((path, UNVERIFIED))
+            continue
         if path in seen:
             if patch_incomplete(file_info):
                 missing.append((path, CUT_PATCH))
