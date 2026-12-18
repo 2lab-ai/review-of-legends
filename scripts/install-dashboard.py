@@ -195,7 +195,9 @@ def fail(message: str) -> "NoReturn":  # type: ignore[valid-type]
 def run(
     cmd: Sequence[str], check: bool = True, capture: bool = False, timeout: Optional[float] = None
 ) -> subprocess.CompletedProcess:
-    """Thin ``subprocess.run`` wrapper so tests can patch one seam."""
+    """Thin ``subprocess.run`` wrapper so tests can patch one seam. The command
+    inherits the label locks this process holds (hold_label_lock): a launchctl
+    call still running after this process is killed keeps the lock until it ends."""
     return subprocess.run(
         list(cmd),
         check=check,
@@ -203,6 +205,7 @@ def run(
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
         timeout=timeout,
+        pass_fds=tuple(_LABEL_LOCKS.values()),
     )
 
 
@@ -720,34 +723,20 @@ def build_plist(root: Path, venv_dir: Path, settings_file: Path, target_domain: 
     return spec
 
 
-def stage_plist(data: bytes, destination: Path) -> Path:
-    """Write ``data`` to a new private file (mode 0600) beside ``destination``
-    and return it; ``os.replace`` publishes it."""
+def write_bytes(data: bytes, destination: Path) -> None:
+    """Replace ``destination`` with ``data`` in one step: a new private file
+    (mode 0600) beside it, then ``os.replace``; the new file goes either way."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=".dashboard-plist.")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         os.chmod(tmp_name, 0o600)
-    except BaseException:
-        os.unlink(tmp_name)
-        raise
-    return Path(tmp_name)
-
-
-def publish(staged: Path, destination: Path) -> None:
-    """``os.replace`` ``staged`` onto ``destination``; the staged file goes either way."""
-    try:
-        os.replace(str(staged), str(destination))
+        os.replace(tmp_name, str(destination))
     except BaseException:
         with contextlib.suppress(OSError):
-            staged.unlink()
+            os.unlink(tmp_name)
         raise
-
-
-def write_bytes(data: bytes, destination: Path) -> None:
-    """Replace ``destination`` with ``data`` in one step."""
-    publish(stage_plist(data, destination), destination)
 
 
 def write_plist(spec: Dict[str, Any], destination: Path) -> None:
@@ -912,9 +901,9 @@ def hold_label_lock(label: str) -> None:
     """One install, start, stop or uninstall of ``label`` at a time on this host:
     a second one would unload the first one's job between its bootout and its
     bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
-    file per label, held until this process exits, however it exits; the fd is
-    not inherited by the commands this process runs. service.sh takes the same
-    lock for the daemon's label."""
+    file per label, held until this process exits, however it exits, and while
+    a command it started (run) still runs. service.sh takes the same lock for
+    the daemon's label."""
     directory = lock_dir()
     path = directory / ("%s.lock" % label)
     if str(path) in _LABEL_LOCKS:
@@ -948,33 +937,29 @@ def hold_label_lock(label: str) -> None:
 
 
 def bootstrap_into(target: str, destination: Path, intended: bytes) -> subprocess.CompletedProcess:
-    """``launchctl bootstrap`` of ``destination`` into ``target``. When launchd
-    refuses because another process loaded the label after the wait (a host's
-    own recovery job, say), that registration may come from another plist:
-    ``intended`` (this install's bytes) is written back first, then that job
-    is unloaded and ``destination`` bootstrapped once more, so the job always
-    runs what this install wrote; a plist that differs from ``intended`` after
-    a bootstrap fails the install. A bootstrap that does not answer within
-    BOOTSTRAP_SECONDS fails the install: it may still land, so there is no
-    unload and no fallback after it."""
+    """``launchctl bootstrap`` of ``destination`` into ``target``; returns a
+    refusal with the label loaded nowhere (the caller may fall back to
+    ``user/``). Any other failure fails the install: a bootstrap that does not
+    answer within BOOTSTRAP_SECONDS (it may still land: no unload, no
+    fallback); a label another process loaded meanwhile (an install does not
+    compete with another loader: that job is left as it is, see
+    docs/operations.md); a plist that is not ``intended`` after the bootstrap
+    (another process replaced it: the job launchd loaded from it is unloaded
+    again)."""
     completed = bootstrap_once(target, destination)
-    # Did another process load the label meanwhile? Time for one probe per
-    # domain: a stalled gui/ print must not leave user/ unasked.
-    if completed.returncode != 0 and label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS) == "loaded":
-        # It is unloaded only where the wait can confirm it gone: both domains must answer.
-        loaded_domains(LABEL, strict=True)
-        # That process may have left its own plist at destination, or moved it
-        # away: ours goes back first (a write that fails leaves that job
-        # running), then that job is unloaded.
-        if read_or_none(destination) != intended:
-            try:
-                write_bytes(intended, destination)
-            except OSError as exc:
-                fail("cannot write %s: %s" % (destination, exc))
-        warn("%s was loaded by another process during the install; unloading it again" % LABEL)
+    if completed.returncode != 0:
+        # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
+        presence = label_presence(LABEL, time.monotonic() + 2 * PROBE_SECONDS)
+        if presence == "loaded":
+            fail("%s was loaded by another process during the install; left as it is" % LABEL)
+        if presence != "absent":
+            fail("launchctl bootstrap %s failed, and launchctl cannot tell whether %s was loaded meanwhile; "
+                 "left as it is" % (target, LABEL))
+        return completed
+    if read_or_none(destination) != intended:
+        warn("%s was replaced by another process during the install; unloading the job launchd loaded from it"
+             % destination)
         boot_out(LABEL)
-        completed = bootstrap_once(target, destination)
-    if completed.returncode == 0 and read_or_none(destination) != intended:
         fail("%s was replaced by another process during the install" % destination)
     return completed
 
@@ -1018,7 +1003,13 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         fail("%s is a directory; remove it before installing" % destination)
     # ``intended``: the bytes this run means launchd to load, taken before
     # anything is published (never read back from the path).
-    previous = read_or_none(destination)
+    try:
+        previous: Optional[bytes] = destination.read_bytes()
+    except FileNotFoundError:
+        previous = None
+    except OSError as exc:
+        # It could still be replaced, and then not put back.
+        fail("cannot keep a copy of %s: %s" % (destination, exc))
     if spec is not None:
         intended = plistlib.dumps(spec)
         try:
@@ -1032,12 +1023,16 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         boot_out(LABEL)
     except BaseException:
         if spec is not None:
-            # The old job is still listed: the plist that was there goes back.
-            with contextlib.suppress(OSError):
-                if previous is None:
-                    destination.unlink()
-                else:
-                    write_bytes(previous, destination)
+            # The old job is still listed: the plist that was there goes back,
+            # unless another process has replaced this install's meanwhile.
+            if read_or_none(destination) != intended:
+                warn("%s was replaced by another process during the install; left as it is" % destination)
+            else:
+                with contextlib.suppress(OSError):
+                    if previous is None:
+                        destination.unlink()
+                    else:
+                        write_bytes(previous, destination)
         raise
     completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0 and target_domain == gui_domain():
@@ -1047,7 +1042,10 @@ def bootstrap_job(destination: Path, target_domain: str, spec: Optional[Dict[str
         spec = plistlib.loads(intended)
         spec["LimitLoadToSessionType"] = session_type(target_domain)
         intended = plistlib.dumps(spec)
-        write_bytes(intended, destination)
+        try:
+            write_bytes(intended, destination)
+        except OSError as exc:
+            fail("cannot write %s: %s" % (destination, exc))
         completed = bootstrap_into(target_domain, destination, intended)
     if completed.returncode != 0:
         fail("launchctl bootstrap %s failed: %s" % (target_domain, (completed.stdout or "").strip()))

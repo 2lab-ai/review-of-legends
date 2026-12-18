@@ -121,17 +121,28 @@ install_domain() {
 
 # The domain label $1 is loaded in now; nothing when it is not loaded. A
 # domain that does not answer does not stop the search; the function fails
-# only when no domain has the label and one did not answer.
+# only when no domain has the label and one did not answer. With $2 "strict"
+# both domains must answer (loaded, or not found): it fails, saying which did
+# not, otherwise. A domain launchctl cannot read now is one the wait after a
+# bootout could not confirm either, so install checks this before it writes
+# or unloads anything.
 loaded_domain() {
-    local candidate out unknown=0
+    local candidate out loaded="" unknown=0
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         if out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)"; then
-            echo "$candidate"
-            return 0
+            [[ -n "$loaded" ]] || loaded="$candidate"
+            [[ "${2:-}" == strict ]] || break
+        elif ! not_loaded_answer "$out"; then
+            if [[ "${2:-}" == strict ]]; then
+                # stderr: callers read the domain from stdout.
+                err "launchctl print $candidate/$1 failed: ${out//$'\n'/ }; $1 left as it is" >&2
+                return 1
+            fi
+            unknown=1
         fi
-        not_loaded_answer "$out" || unknown=1
     done
-    (( ! unknown ))
+    echo "$loaded"
+    [[ -n "$loaded" ]] || (( ! unknown ))
 }
 
 # Seconds on a clock that wall-clock adjustments do not move, the same in
@@ -146,24 +157,24 @@ monotonic_now() {
     echo "$now"
 }
 
-# Whether the monotonic deadline $1 has passed. A clock that cannot be read
-# counts as passed, so no wait outlives it.
-deadline_passed() {
-    local now
-    now="$(monotonic_now)" || return 0
-    (( now >= $1 ))
-}
-
 # Run launchctl for at most $1 seconds. macOS has no timeout(1): python3's
 # subprocess.run kills launchctl (SIGKILL, which it cannot ignore) at the
 # limit. Its output (stdout and stderr together) is passed on only when it
 # finished: a probe cut off says only that, so a partial "Could not find
-# service" cannot pass for an answer.
+# service" cannot pass for an answer. launchctl gets the label lock's
+# descriptor (9, take_label_lock) when it is open: a call still running after
+# this shell is killed keeps the lock until it ends.
 launchctl_within() {
     python3 -I -c '
-import subprocess, sys
+import os, subprocess, sys
 try:
-    done = subprocess.run(sys.argv[2:], timeout=float(sys.argv[1]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    os.fstat(9)
+    lock = (9,)
+except OSError:
+    lock = ()
+try:
+    done = subprocess.run(sys.argv[2:], timeout=float(sys.argv[1]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          pass_fds=lock)
 except subprocess.TimeoutExpired:
     print("launchctl did not answer within %s s" % sys.argv[1])
     sys.exit(124)
@@ -211,94 +222,52 @@ label_presence() {
 # a second one would unload the first one's job between its bootout and its
 # bootstrap, so it is refused at once. The lock is the kernel's (flock) on a
 # file per label in LOCK_DIR, a directory of this user's own, closed to
-# others. A python3 holder takes it and keeps it while this shell runs; the
-# EXIT trap ends it. If the shell is killed, the holder keeps the lock while
-# commands the shell started (its process group) still run, at most
-# LOCK_GRACE_SECONDS (every launchctl call is bounded below that), then lets
-# go. No other process has the lock's descriptor. The holder answers on a
-# pipe only this shell reads ("held", or why not).
+# others. This shell holds it on descriptor 9 for as long as it runs: flock
+# belongs to the open file, which python3 locks and leaves open here (the
+# "exec 9>file; flock 9" pattern). The commands it starts inherit it, and
+# launchctl_within hands it on to launchctl, so a launchctl call still running
+# after this shell is killed keeps the lock until it ends.
 LOCK_DIR="$HOME/.review-of-legends-locks"
-LOCK_HOLDER=""
-LOCK_GRACE_SECONDS=35
 take_label_lock() {
-    local answer=""
-    # exec: the holder is this shell's own child (bash 3.2 would put a
-    # subshell in between), so it can tell when the shell is gone.
-    exec 8< <(exec python3 -I -c '
-import errno, fcntl, os, stat, sys, time
-directory, label, installer, grace = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
-if os.getppid() != installer:
-    sys.exit(1)  # the installer is gone already: take nothing
-group = os.getpgrp()  # the installer and the commands it starts
-os.setsid()  # out of that group, to watch it
-path = os.path.join(directory, label + ".lock")
+    local path="$LOCK_DIR/$1.lock" answer
+    if ! answer="$(python3 -I -c '
+import os, stat, sys
+directory = sys.argv[1]
 try:
-    try:
-        os.mkdir(directory, 0o700)
-    except FileExistsError:
-        pass
-    meta = os.lstat(directory)
-    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-        print("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)"
-              % directory, flush=True)
-        sys.exit(1)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        print("%s is not a regular file" % path, flush=True)
-        sys.exit(1)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.mkdir(directory, 0o700)
+except FileExistsError:
+    pass
+except OSError as exc:
+    sys.exit("cannot use the lock directory %s: %s" % (directory, exc))
+meta = os.lstat(directory)
+if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+    sys.exit("cannot use the lock directory %s: it must be a directory of this user, closed to others (mode 0700)"
+             % directory)
+' "$LOCK_DIR" 2>&1)"; then
+        err "$answer"
+        return 1
+    fi
+    if ! { exec 9>>"$path"; } 2>/dev/null; then
+        err "cannot open the lock file $path"
+        return 1
+    fi
+    if ! answer="$(python3 -I -c '
+import errno, fcntl, os, stat, sys
+path, label = sys.argv[1], sys.argv[2]
+try:
+    meta, held = os.lstat(path), os.fstat(9)
+    if not stat.S_ISREG(meta.st_mode) or (meta.st_dev, meta.st_ino) != (held.st_dev, held.st_ino):
+        sys.exit("%s is not a regular file" % path)
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError as exc:
     if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-        print("another install, start or stop of %s is running (lock %s)" % (label, path), flush=True)
-    else:
-        print("cannot lock %s: %s" % (path, exc), flush=True)
-    sys.exit(1)
-print("held", flush=True)
-while os.getppid() == installer:
-    time.sleep(0.2)
-deadline = time.monotonic() + grace
-while time.monotonic() < deadline:
-    try:
-        os.killpg(group, 0)
-    except OSError:
-        break  # nothing the installer started is left
-    time.sleep(0.2)
-' "$LOCK_DIR" "$1" "$$" "$LOCK_GRACE_SECONDS" </dev/null 2>/dev/null)
-    LOCK_HOLDER=$!
-    # The holder only opens files: its answer comes at once (30 s at most).
-    read -r -t 30 answer <&8 || true
-    exec 8<&-
-    if [[ "$answer" == held ]]; then
-        trap release_label_lock EXIT
-        return 0
+        sys.exit("another install, start or stop of %s is running (lock %s)" % (label, path))
+    sys.exit("cannot lock %s: %s" % (path, exc))
+' "$path" "$1" 2>&1)"; then
+        exec 9>&-
+        err "$answer"
+        return 1
     fi
-    kill "$LOCK_HOLDER" 2>/dev/null || true
-    err "${answer:-the lock for $1 could not be taken}"
-    return 1
-}
-
-release_label_lock() {
-    kill "$LOCK_HOLDER" 2>/dev/null || true
-    wait "$LOCK_HOLDER" 2>/dev/null || true
-}
-
-# Prints the domain label $1 is loaded in (nothing when none), and fails,
-# unloading nothing, unless launchctl answers for it in both domains (loaded,
-# or not found). A domain it cannot read now is one the wait after a bootout
-# could not confirm either: the job would be taken down and never started
-# again. Install runs this before it writes or unloads anything.
-launchd_answers() {
-    local candidate out loaded=""
-    for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
-        if out="$(launchctl_within "$PROBE_SECONDS" print "$candidate/$1" 2>&1)"; then
-            [[ -n "$loaded" ]] || loaded="$candidate"
-        elif ! not_loaded_answer "$out"; then
-            # stderr: callers read the domain from stdout.
-            err "launchctl print $candidate/$1 failed: ${out//$'\n'/ }; $1 left as it is" >&2
-            return 1
-        fi
-    done
-    echo "$loaded"
 }
 
 # Unload label $1 from both domains, and wait until launchd no longer lists it.
@@ -310,7 +279,7 @@ launchd_answers() {
 # and a wall-clock step does not move it.
 BOOTOUT_WAIT_SECONDS=60
 boot_out() {
-    local candidate deadline observed presence=unknown
+    local candidate deadline observed now presence=unknown
     # Checked before anything is unloaded: without a clock the wait has no deadline.
     if ! monotonic_now >/dev/null; then
         err "python3 cannot read the monotonic clock; $1 left loaded"
@@ -320,12 +289,12 @@ boot_out() {
     for candidate in "$GUI_DOMAIN" "$USER_DOMAIN"; do
         launchctl_within "$PROBE_SECONDS" bootout "$candidate/$1" >/dev/null 2>&1 || true
     done
-    # A clock lost since the check above ends the wait at once (deadline_passed).
+    # A clock lost since the check above ends the wait at once.
     deadline=$(( $(monotonic_now || echo 0) + BOOTOUT_WAIT_SECONDS ))
     # One deadline for every probe: each gets only what is left of the wait.
     while observed="$(label_presence "$1" "$deadline")"; [[ "$observed" != absent ]]; do
         [[ "$observed" == expired ]] || presence="$observed"
-        if [[ "$observed" == expired ]] || deadline_passed "$deadline"; then
+        if [[ "$observed" == expired ]] || ! now="$(monotonic_now)" || (( now >= deadline )); then
             if [[ "$presence" == loaded ]]; then
                 err "$1 is still loaded ${BOOTOUT_WAIT_SECONDS}s after launchctl bootout"
             else
@@ -337,43 +306,35 @@ boot_out() {
     done
 }
 
-# Bootstrap $PLIST into domain $1. When launchd refuses because another
-# process loaded the label after the wait (a host's own recovery job, say),
-# that registration may come from another plist: it is unloaded again and this
-# plist bootstrapped once more, so the job always runs what this install
-# wrote. Returns 1 when launchd refuses the bootstrap, 2 when the other
-# registration did not leave (boot_out has said why).
+# Bootstrap $PLIST into domain $1. Returns 1 when launchd refuses it and the
+# label is loaded nowhere (the caller may fall back to user/), 2 on any other
+# failure, said here: the bootstrap did not answer (it may still land: no
+# unload, no fallback); another process loaded the label meanwhile (an install
+# does not compete with another loader: that job is left as it is, see
+# docs/operations.md); or $PLIST was replaced while launchd read it (the job
+# launchd loaded from it is unloaded again).
 BOOTSTRAP_SECONDS=30
 bootstrap_plist() {
     local rc=0
     launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
-    if (( rc == 0 )); then
-        plist_is_ours "$1" || return 2
-        return 0
-    fi
-    # A bootstrap that does not answer may still land: no unload, no fallback.
     if (( rc == 124 )); then
         err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
         return 2
     fi
-    # Did another process load the label meanwhile? Time for one probe per
-    # domain: a stalled gui/ print must not leave user/ unasked.
-    [[ "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" == loaded ]] || return 1
-    # It is unloaded only where the wait can confirm it gone: both domains must answer.
-    launchd_answers "$LABEL" >/dev/null || return 2
-    # That process may have left its own plist at $PLIST: ours goes back first
-    # (a write that fails leaves that job running), then that job is unloaded.
-    publish_plist "$1" || return 2
-    warn "$LABEL was loaded by another process during the install; unloading it again"
-    boot_out "$LABEL" || return 2
-    rc=0
-    launchctl_within "$BOOTSTRAP_SECONDS" bootstrap "$1" "$PLIST" || rc=$?
-    if (( rc == 124 )); then
-        err "launchctl bootstrap $1 did not answer within ${BOOTSTRAP_SECONDS}s"
+    if (( rc != 0 )); then
+        # Time for one probe per domain: a stalled gui/ print must not leave user/ unasked.
+        case "$(label_presence "$LABEL" "$(( $(monotonic_now || echo 0) + 2 * PROBE_SECONDS ))")" in
+            absent) return 1 ;;
+            loaded) err "$LABEL was loaded by another process during the install; left as it is" ;;
+            *) err "launchctl bootstrap $1 failed, and launchctl cannot tell whether $LABEL was loaded meanwhile; left as it is" ;;
+        esac
         return 2
     fi
-    (( rc == 0 )) || return 1
-    plist_is_ours "$1" || return 2
+    if ! plist_is_ours "$1"; then
+        err "$PLIST was replaced by another process during the install; unloading the job launchd loaded from it"
+        boot_out "$LABEL" || true
+        return 2
+    fi
 }
 
 # Write this install's plist for domain $1 to $PLIST in one step (a private
@@ -394,13 +355,9 @@ replace_file() {
     python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
 }
 
-# Whether $PLIST is still the plist this install writes for domain $1: a
-# process that swapped it in while launchd read it must not pass for us.
+# Whether $PLIST is still the plist this install writes for domain $1.
 plist_is_ours() {
-    if ! cmp -s <(generate_plist "$1") "$PLIST"; then
-        err "$PLIST was replaced by another process during the install"
-        return 1
-    fi
+    cmp -s <(generate_plist "$1") "$PLIST"
 }
 
 # The domain the installed plist was written for: user/ when it may load in
@@ -572,7 +529,7 @@ cmd_install() {
     # be able to see both domains, or the job would stay down. The answer also
     # says where the job is.
     local domain backup="" rc=0
-    domain="$(launchd_answers "$LABEL")" || return 1
+    domain="$(loaded_domain "$LABEL" strict)" || return 1
     [[ -n "$domain" ]] || domain="$(install_domain)"
     if [[ -d "$PLIST" ]]; then
         err "$PLIST is a directory; remove it before installing"
@@ -593,8 +550,12 @@ cmd_install() {
         return 1
     fi
     if ! boot_out "$LABEL"; then
-        # The old job is still listed: its plist goes back.
-        if [[ -n "$backup" ]]; then
+        # The old job is still listed: its plist goes back, unless another
+        # process has replaced this install's plist meanwhile.
+        if ! plist_is_ours "$domain"; then
+            [[ -z "$backup" ]] || rm -f "$backup"
+            err "$PLIST was replaced by another process during the install; left as it is"
+        elif [[ -n "$backup" ]]; then
             replace_file "$backup" "$PLIST" || err "cannot put the old plist back; it is at $backup"
         else
             rm -f "$PLIST"
