@@ -28,6 +28,8 @@ would persist the authorization code).
 from __future__ import annotations
 
 import argparse
+import asyncio
+import concurrent.futures
 import contextlib
 import datetime as dt
 import hmac
@@ -188,6 +190,23 @@ UNREADABLE_REPOSITORIES = (
     "changed. Repair or delete the 'repositories' row in the dashboard store, then try again."
 )
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
+#: The review limits could not be read (nothing was written: a write answers from itself).
+LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
+#: A review-limits GET reads the config and the store on these two threads, not the pool
+#: every other endpoint shares: a read a page gave up on (it does not stop the thread) can
+#: hold one of these, never a worker that saves or other pages need. More reads wait here.
+LIMITS_READS = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rol-limits-read")
+#: A read that waited this long for one of those threads is skipped when its turn comes:
+#: the page gave it up after as long (READ_SECONDS in dashboard/limits-handlers.js), so no
+#: one is waiting, and fresh reads queued behind it are not held up by it.
+LIMITS_READ_STALE_SECONDS = 20
+#: The limits' source when the config cannot be read and no dashboard override decides.
+SOURCE_UNKNOWN = "unknown"
+#: A review-limits PUT/DELETE answers with what the write did, not a read after it; a page
+#: from before that change takes the answer as the value in effect and never reads again.
+#: The current page sends this header (value "write"); a write without it asks for a reload.
+LIMITS_ANSWER_HEADER = "x-limits-answer"
+LIMITS_PAGE_OUTDATED = "This page is out of date: reload it before changing the review limits."
 AUTO_APPROVE_SETTINGS_UNREADABLE = (
     "The auto-approve choices saved here could not be read, so the service approves nothing until they can be "
     "(a failing review still dismisses earlier approvals)."
@@ -1982,49 +2001,75 @@ def create_app(
 
     # ----------------------------------------------------------- review limits
     # How many characters of diff the agents read (store key review_limits.SETTING).
-    # Every session reads what is in effect and where it comes from; the admin
-    # sets a value or hands it back to config/reviewer.json (DELETE). The daemon
-    # reads it at the start of every review attempt.
-    async def _limits_payload(active_store: Any) -> Dict[str, Any]:
+    # Every session reads what is in effect and where it comes from; the admin sets a
+    # value or hands it back to config/reviewer.json (DELETE); the daemon reads it at
+    # the start of every review attempt. A store that cannot be read fails the GET
+    # (503): it cannot tell whether an override is in effect. The ``*_text`` fields
+    # keep the digits of a value JavaScript numbers cannot hold.
+    def _attribution(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Who set a dashboard value and when (``row``: its store row; None: no dashboard value)."""
+        row = row if isinstance(row, dict) else {}
+        return {"updated_at": sanitize_text(row.get("updated_at"), 64) or None,
+                "updated_by": sanitize_text(row.get("updated_by"), 254) or None}
+
+    def _read_limits_sources(submitted: float) -> tuple:
+        """``(config, config_error, stored)``. The config first, the store after: an override
+        set while the config was read is seen. A store failure raises, and so does a read that
+        waited for its thread longer than the page waits (``submitted``: when it was queued)."""
+        if time.monotonic() - submitted > LIMITS_READ_STALE_SECONDS:
+            raise TimeoutError("the review limits read waited too long; skipped")
+        config: Optional[Dict[str, Any]] = None
+        config_error = None
+        try:
+            config = svc.load_config(paths["config_path"])
+        except (svc.ServiceError, ValueError) as exc:
+            config_error = sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
+        stored = store.get_setting(review_limits.SETTING) if store is not None else None
+        return config, config_error, stored
+
+    async def get_review_limits(request: Request) -> Response:
+        session = await require_session(request)
+        try:
+            config, config_error, stored = await asyncio.get_running_loop().run_in_executor(
+                LIMITS_READS, _read_limits_sources, time.monotonic())
+        except Exception:  # noqa: BLE001 - any store failure means the same here
+            raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
+        value = stored.get("value") if isinstance(stored, dict) else None
+        chars, source = review_limits.effective(config or {}, value if isinstance(value, dict) else None)
+        if config is None and source != review_limits.SOURCE_DASHBOARD:
+            # The config cannot be read and no dashboard value decides: no value at all
+            # rather than the built-in default passed off as the config's (an older page
+            # shows the error). The body says "unknown" and the range, so this page can
+            # offer a blank form: a dashboard value decides without the config.
+            return _json({"error": config_error, "source": SOURCE_UNKNOWN, "min": review_limits.MIN_MAX_DIFF_CHARS,
+                          "max": review_limits.MAX_MAX_DIFF_CHARS}, status_code=503)
         payload: Dict[str, Any] = {
             "min": review_limits.MIN_MAX_DIFF_CHARS,
             "max": review_limits.MAX_MAX_DIFF_CHARS,
             "default": review_limits.DEFAULT_MAX_DIFF_CHARS,
-            "updated_at": None,
-            "updated_by": None,
+            **_attribution(stored if source == review_limits.SOURCE_DASHBOARD else None),
         }
-        try:
-            config = await current_config()
-        except (svc.ServiceError, ValueError) as exc:
-            config = {}
-            payload["error"] = sanitize_text(f"config max_diff_chars unavailable: {exc}", 300)
-        payload["config_max_diff_chars"] = review_limits.config_max_diff_chars(config)
-        stored = None
-        if active_store is not None:
-            try:
-                stored = await run_in_threadpool(active_store.get_setting, review_limits.SETTING)
-            except Exception:  # noqa: BLE001 - the config answer stands without the store
-                payload["error"] = STORE_READ_FAILED
-        value = stored.get("value") if isinstance(stored, dict) else None
-        chars, source = review_limits.effective(config, value if isinstance(value, dict) else None)
-        payload["max_diff_chars"] = chars
-        payload["source"] = source
-        if source == review_limits.SOURCE_DASHBOARD and isinstance(stored, dict):
-            payload["updated_at"] = sanitize_text(stored.get("updated_at"), 64) or None
-            payload["updated_by"] = sanitize_text(stored.get("updated_by"), 254) or None
-        return payload
-
-    async def get_review_limits(request: Request) -> Response:
-        session = await require_session(request)
-        payload = await _limits_payload(store)
+        if config_error:
+            payload["error"] = config_error
+        config_chars = None if config is None else review_limits.config_max_diff_chars(config)
+        payload.update(
+            config_max_diff_chars=config_chars,
+            config_max_diff_chars_text=None if config_chars is None else str(config_chars),
+            max_diff_chars=chars, max_diff_chars_text=str(chars), source=source,
+        )
         if session.get("role") != dashboard_auth.ADMIN_ROLE:
             # Who changed it is the admins' business; a viewer sees the value and its source.
             payload["updated_by"] = None
         return _json(payload)
 
+    def require_limits_answer(request: Request) -> None:
+        if request.headers.get(LIMITS_ANSWER_HEADER) != "write":
+            raise HTTPException(status_code=409, detail=LIMITS_PAGE_OUTDATED)
+
     async def put_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
+        require_limits_answer(request)
         active_store = require_store()
         body = await _read_json_object(request)
         try:
@@ -2032,17 +2077,22 @@ def create_app(
         except ValueError as exc:
             raise _bad_request(sanitize_text(str(exc), 300)) from None
         try:
-            await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
+            row = await run_in_threadpool(active_store.set_setting, review_limits.SETTING, value, session["email"])
         except ValueError:
             raise _bad_request("the review limits were rejected by the store") from None
-        return _json(await _limits_payload(active_store))
+        # What this write did, and nothing read after it (not even the config).
+        chars = value["max_diff_chars"]
+        return _json({"max_diff_chars": chars, "max_diff_chars_text": str(chars),
+                      "source": review_limits.SOURCE_DASHBOARD, **_attribution(row)})
 
     async def delete_review_limits(request: Request) -> Response:
         session = await require_admin(request)
         require_mutation_guards(request, session)
+        require_limits_answer(request)
         active_store = require_store()
         await run_in_threadpool(active_store.delete_setting, review_limits.SETTING, session["email"])
-        return _json(await _limits_payload(active_store))
+        # The override is gone; which value is in effect now is for the read after it to say.
+        return _json({"max_diff_chars": None, "max_diff_chars_text": None, "source": SOURCE_UNKNOWN})
 
     # ---------------------------------------------------------- agent settings
     # Per-agent prompt, required flag and model (store key ``agent:<id>``). Every

@@ -30,13 +30,6 @@ SOURCE_CONFIG = "config"
 SOURCE_DEFAULT = "default"
 
 
-def _whole_number(value: Any, where: str) -> int:
-    # bool is an int in Python: true must not read as 1 character.
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{where} must be a whole number of characters")
-    return value
-
-
 def _config_number(value: Any) -> int:
     """The config's value as a number, as ``int()`` read it before this setting existed
     (``"400000"``, ``"+400_000"``, ``400000.0``); never a boolean."""
@@ -51,21 +44,14 @@ def _config_number(value: Any) -> int:
     return number
 
 
-def validate_config(config: Dict[str, Any]) -> None:
-    """Raise ValueError when ``config.max_diff_chars`` is set and not a positive whole number."""
-    if "max_diff_chars" not in config:
-        return
-    if _config_number(config["max_diff_chars"]) < 1:
-        raise ValueError("config.max_diff_chars must be at least 1")
-
-
 def config_max_diff_chars(config: Dict[str, Any]) -> int:
-    """The config's limit (validated at load), or the default when it sets none."""
-    try:
-        value = _config_number(config.get("max_diff_chars"))
-    except ValueError:
-        return DEFAULT_MAX_DIFF_CHARS
-    return value if value > 0 else DEFAULT_MAX_DIFF_CHARS
+    """The config's limit, or the default when it sets none. ValueError when it
+    is set and not a positive whole number: load_config calls this to validate."""
+    # An explicit null still fails: only a missing key means the default.
+    number = _config_number(config.get("max_diff_chars", DEFAULT_MAX_DIFF_CHARS))
+    if number < 1:
+        raise ValueError("config.max_diff_chars must be at least 1")
+    return number
 
 
 def validate_stored(value: Any) -> Dict[str, int]:
@@ -77,7 +63,10 @@ def validate_stored(value: Any) -> Dict[str, int]:
         raise ValueError("unknown fields: " + ", ".join(unknown))
     if "max_diff_chars" not in value:
         raise ValueError("send max_diff_chars")
-    chars = _whole_number(value["max_diff_chars"], "max_diff_chars")
+    chars = value["max_diff_chars"]
+    # bool is an int in Python: true must not read as 1 character.
+    if isinstance(chars, bool) or not isinstance(chars, int):
+        raise ValueError("max_diff_chars must be a whole number of characters")
     if not MIN_MAX_DIFF_CHARS <= chars <= MAX_MAX_DIFF_CHARS:
         raise ValueError(
             f"max_diff_chars must be from {MIN_MAX_DIFF_CHARS:,} to {MAX_MAX_DIFF_CHARS:,} characters"
@@ -108,36 +97,45 @@ def describe_source(source: str) -> str:
 
 
 def stacked_pr_advice(
-    reasons: Iterable[str], diff_chars: int, max_diff_chars: int, source: str
+    reasons: Iterable[str], diff_chars: int, max_diff_chars: int, source: str, at_least: bool = False
 ) -> List[str]:
     """The review body's lines telling the author to split a pull request too large to read in full.
 
     ``reasons`` are the not-read reasons of the files the review meant to read
-    and did not (review_scope.PARTIAL_REASONS); none means no advice. The
+    and did not (review_scope.PARTIAL_REASONS; a partial review has one). The
     numbers say which limit was passed: this deployment's ``max_diff_chars``, or
-    GitHub's own limit on one file's patch.
+    GitHub's own limit on one file's patch. ``at_least``: a reviewed file's patch
+    is shorter than its change (review_scope.patch_incomplete), so ``diff_chars``
+    counts only what GitHub sent.
     """
     found = set(reasons)
-    if not found:
-        return []
     causes = []
     if "budget" in found:
         # A file GitHub sent no whole patch for counts only what was sent: the size is a floor.
-        at_least = "at least " if found & {"no-patch", "cut-patch"} else ""
+        at_least_text = "at least " if at_least or found & {"no-patch", "cut-patch"} else ""
         causes.append(
-            f"the diff of the files it reviews is {at_least}{diff_chars:,} characters and this review reads up to "
+            f"the diff of the files it reviews is {at_least_text}{diff_chars:,} characters and this review reads up to "
             f"{max_diff_chars:,} (`max_diff_chars`, {describe_source(source)})"
         )
     if found & {"no-patch", "cut-patch"}:
         causes.append("GitHub does not send the whole diff of a file this large")
     split = [
         "Split it into **stacked pull requests**: smaller parts, each built on the one before it, "
-        "reviewed and merged in order."
+        "reviewed and merged in order.",
+        # Also when GitHub's limit alone cut the review: a part GitHub sends whole is still cut past this one.
+        f"Keep each part under {max_diff_chars:,} characters of diff.",
     ]
-    if "budget" in found:
-        split.append(f"Keep each part under {max_diff_chars:,} characters of diff.")
     if found & {"no-patch", "cut-patch"}:
         split.append("Spread a large file's change over several parts too, so GitHub sends that file's whole "
                      "diff in each part.")
+    # A squash commit is not an ancestor of the next part's branch: its diff would hold both parts,
+    # and a plain rebase replays the merged part's own commits. What has to happen is said in words,
+    # not as git commands: the safe form of each command depends on the author's own git setup
+    # (push mappings, leases, submodules, updateRefs), which a review comment cannot see.
+    split.append("If a part is squash-merged, move only the next part's own commits onto the updated base, "
+                 "leaving out every commit the squash already includes (also ones merged in from the earlier "
+                 "part); a rebase drops merge commits, so check that changes made in a merge survive. Then "
+                 "update that pull request's branch, retarget the pull request to that base, and restack the "
+                 "parts after it the same way, so each diff holds only its own change.")
     split.append("Every part then gets a full review.")
     return ["**Too large to review in full:** " + "; ".join(causes) + ".", " ".join(split)]

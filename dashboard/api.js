@@ -31,6 +31,12 @@ function shaQuery(name, sha) {
   return typeof sha === 'string' && sha !== '' ? `?${name}=${encodeURIComponent(sha)}` : '';
 }
 
+/** Sent with a review-limits PUT/DELETE whose caller takes the answer as an
+ *  acknowledgement and reads the limits in effect after it (limits-handlers.js asks
+ *  for it). The server refuses a write without it: a caller that predates that would
+ *  take the answer as the value in effect (dashboard_web.py). */
+const LIMITS_ANSWER = { 'X-Limits-Answer': 'write' };
+
 export class ApiClient {
   constructor({ fetchImpl, basePath = '' } = {}) {
     this.fetchImpl = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -51,8 +57,8 @@ export class ApiClient {
     return promise;
   }
 
-  async request(path, { method = 'GET', body = null, csrf = false } = {}) {
-    const headers = { Accept: 'application/json' };
+  async request(path, { method = 'GET', body = null, csrf = false, headers: extra = {}, signal = null } = {}) {
+    const headers = { Accept: 'application/json', ...extra };
     let payload;
     if (body !== null) {
       headers['Content-Type'] = 'application/json';
@@ -73,6 +79,7 @@ export class ApiClient {
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
+        signal,
       });
     } catch (cause) {
       throw new ApiError(0, { message: 'network request failed', body: null, code: 'network' });
@@ -148,19 +155,24 @@ export class ApiClient {
     return this.request('/api/settings/model-policy', { method: 'DELETE', csrf: true });
   }
 
-  /** How many characters of diff the agents read, and where the value comes from. */
-  reviewLimits() {
-    return this.get('/api/settings/review-limits');
+  /** How many characters of diff the agents read, and where the value comes from.
+   *  Not deduplicated like `get`: the read after a write must not be answered by one
+   *  that started before it. `signal` aborts a read a newer one replaced. */
+  reviewLimits({ signal = null } = {}) {
+    return this.request('/api/settings/review-limits', { method: 'GET', signal });
   }
 
-  /** Admin: `{ max_diff_chars }`, a whole number in the server's range. */
-  putReviewLimits(limits) {
-    return this.request('/api/settings/review-limits', { method: 'PUT', body: limits, csrf: true });
+  /** Admin: `{ max_diff_chars }`, a whole number in the server's range. `acknowledgement`:
+   *  the caller takes the answer as an acknowledgement (LIMITS_ANSWER); it must opt in. */
+  putReviewLimits(limits, { acknowledgement = false } = {}) {
+    return this.request('/api/settings/review-limits',
+      { method: 'PUT', body: limits, csrf: true, headers: acknowledgement ? LIMITS_ANSWER : {} });
   }
 
-  /** Admin: hand the value back to config/reviewer.json. */
-  deleteReviewLimits() {
-    return this.request('/api/settings/review-limits', { method: 'DELETE', csrf: true });
+  /** Admin: hand the value back to config/reviewer.json (`acknowledgement` as for a PUT). */
+  deleteReviewLimits({ acknowledgement = false } = {}) {
+    return this.request('/api/settings/review-limits',
+      { method: 'DELETE', csrf: true, headers: acknowledgement ? LIMITS_ANSWER : {} });
   }
 
   agentSettings() {

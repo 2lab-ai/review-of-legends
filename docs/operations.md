@@ -413,9 +413,17 @@ into stacked pull requests (smaller parts, each built on the one before it, revi
 order), with the numbers that decided it. Past the diff budget
 it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
 diff of the files it reviews is 274,012 characters and this review reads up to 180,000
-(`max_diff_chars`, config/reviewer.json)*, and asks
-for parts under that limit. For a file GitHub sends no whole patch for, it asks to spread that
-file's change over several parts, so GitHub sends the file's whole diff in each.
+(`max_diff_chars`, config/reviewer.json)*; the size reads *at least* when GitHub sent a reviewed
+file's patch short or not at all, since only what GitHub sent is counted. It always asks for parts
+under that limit. For a file GitHub sends no whole patch for, it also asks to spread that file's
+change over several parts, so GitHub sends the file's whole diff in each. A part that is
+squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
+next part's own commits onto the updated base, leaving out every commit the squash already includes
+(also ones merged in from the earlier part), check that changes made in a merge survive (a rebase
+drops merge commits), update that pull request's branch,
+retarget it to that base, and restack the parts after it: otherwise its diff holds both parts again.
+It says this in words, not as git commands: the safe form of each command depends on the author's
+own git setup, which a review comment cannot see.
 
 A name that looks generated or like documentation is not proof: the patterns also leave out code
 named `*.min.js` or `*.md`. Such a file is still named on the review, so the people reading it see
@@ -1610,7 +1618,33 @@ The Settings page's **Review limits** section shows how many characters of diff 
 admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use config** hands it back
 to `config/reviewer.json`. The daemon reads the value at the start of every review attempt: a
 running attempt keeps the limit it started with. API: `GET`, `PUT {"max_diff_chars": N}` and
-`DELETE /api/settings/review-limits` (store key `review_limits`). A stored value out of range is
+`DELETE /api/settings/review-limits` (store key `review_limits`). A store that cannot be read fails
+the `GET` (503) instead of showing the config's value; the page then marks the value it showed as
+*last known* and keeps what the admin typed; **Use config** waits for a successful read, since a
+last-known override may have been replaced already. A `PUT` or `DELETE` answers only with what that write
+did (a `DELETE` with `source` `unknown`), reading neither the store nor the config after it; the
+page takes that answer as an acknowledgement, starts a read at once, and keeps the form busy until
+that read says which limit is in effect (at most 20 seconds; then it asks for a reload and does not
+send the write again). A `GET` reads the config before the store. A page keeps one read in flight: an ordinary
+read (Reload, a setting event, opening Settings) waits behind one in flight and runs once after it;
+the one read after a write does not wait, aborts the one in flight and covers the reads asked for
+before it; that read says what became of the write, and a later write by another admin shows when its
+own setting event's read answers. Each read is given up after 20 seconds, so the form waits at most
+20 seconds from a write's answer. On the server, a `GET` reads the config and the store on two threads of its
+own, not the pool other endpoints share (a page that gave a read up does not stop it); more reads wait
+for one of them, and a read that waited longer than the page waits (20 seconds) is skipped when its
+turn comes. These reads are not rate-limited per session, and their queue is not bounded beyond that: while
+the store stalls, each read asked for (a tab asks for one at a time, a new one at most every 20
+seconds) waits on the server until a thread frees, then is skipped if stale. An account that floods
+them slows only other review-limits reads, never a save or another page. When a save or reset gets no answer at all
+(or a gateway's 502 or 504), the page reads at once and shows what is in effect, keeping the draft
+(not sent again unedited until a read has shown what is in effect); until a read shows what the
+write asked for, the page says the change was not confirmed (it may still take effect), without
+claiming either outcome. The page sends `X-Limits-Answer: write`
+with both; a write without it (a page loaded before this behaviour, which would take the answer as
+the value in effect) gets 409 and a request to reload. When the config cannot be read and no
+dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page
+offers a blank form: a dashboard value decides without the config. A stored value out of range is
 ignored, and the config applies. The config's own `max_diff_chars` must be a positive whole number
 (anything `int()` reads, such as digits in a string, is accepted as before); anything else fails at
 startup.
