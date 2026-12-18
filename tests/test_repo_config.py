@@ -556,6 +556,17 @@ class RepositoryFileTest(unittest.TestCase):
             self.assertEqual("https://api.github.com/repos/acme-corp/app/compare/%s...%s?per_page=1&page=2"
                              % ("b" * 40, "h" * 40), urlopen.call_args.args[0].full_url)
 
+    def test_a_rate_limited_compare_call_fails_the_merge_base_check(self) -> None:
+        # Through the real client: GitHub's 403 rate-limit answer keeps its status and wording, so the
+        # merge-base check re-raises it (the attempt is retried) instead of reviewing more.
+        throttled = svc.urllib.error.HTTPError(
+            "https://api.github.com", 403, "Forbidden", {},
+            io.BytesIO(b'{"message": "API rate limit exceeded for installation ID 1."}'))
+        with mock.patch.object(svc.urllib.request, "urlopen", side_effect=throttled):
+            with self.assertRaisesRegex(svc.ServiceError, "rate limit") as caught:
+                svc.patches_start_at_base(self._client(), "b" * 40, "h" * 40, 5)
+        self.assertEqual(caught.exception.status_code, 403)
+
     def test_the_limit_is_in_bytes_not_characters(self) -> None:
         # 21,845 Hangul syllables (3 bytes each) plus one byte: 65,536 bytes, far fewer characters.
         at_limit = ("가" * 21845 + "x").encode("utf-8")

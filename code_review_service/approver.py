@@ -607,6 +607,11 @@ class _ScopeUnknown(Exception):
         self.dismissed = dismissed  # the review ids this settlement dismissed
 
 
+def _count(value: Any) -> Optional[int]:
+    """A count GitHub sent as a JSON integer, else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _head(pr: Dict[str, Any]) -> str:
     return str(((pr.get("head") or {}).get("sha")) or "")
 
@@ -826,8 +831,10 @@ def _settle(
         log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
         return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
     if dismissed is not None and not (isinstance(current, dict)
-                                      and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))):
-        # A retry's answer that is not the pull request's shape is unknown.
+                                      and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))
+                                      and _count(current.get("changed_files")) is not None):
+        # A retry's answer that is not the pull request's shape (its changed-file count included:
+        # the check against GitHub's 3,000-file cap needs it) is unknown.
         return scope_unknown("GitHub's answer for the pull request was malformed")
     if dismissed is not None and not _head(current):
         # A retry's answer without a head is unknown, not a moved head.
@@ -852,7 +859,13 @@ def _settle(
         # The dashboard may have switched this repository off; unknown is not on.
         log(f"{prefix}: not approved: the dashboard's auto-approve choices could not be read")
         return "Not approved: the dashboard's auto-approve choices could not be read."
-    reviewer = str(reviewer_login() or "")
+    try:
+        reviewer = str(reviewer_login() or "")
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        if dismissed is None:
+            raise
+        log(f"{prefix}: WARNING the posting account could not be read again ({_failure(exc)})")
+        return scope_unknown(f"the posting account could not be read again ({_failure(exc)})", is_rate_limited(exc))
     if reviewer and reviewer.lower() == login.lower():
         return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     if pr_author and pr_author.lower() == login.lower():
@@ -889,8 +902,8 @@ def _settle(
                              "repository's review scope there is not the one this review used.")
     # GitHub lists at most 3000 files of a pull request: a list shorter than
     # its count was not reviewed whole.
-    changed = current.get("changed_files")
-    if isinstance(changed, int) and not isinstance(changed, bool) and (files_total is None or changed > files_total):
+    changed = _count(current.get("changed_files"))
+    if changed is not None and (files_total is None or changed > files_total):
         return refuse(f"Not approved: the review read {files_total or 0} of the {changed} changed files GitHub counts.")
     # The same head can carry another diff (a stacked parent landed in the base).
     try:

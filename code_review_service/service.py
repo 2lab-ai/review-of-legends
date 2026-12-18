@@ -3625,9 +3625,7 @@ def same_repository_config(
     used there is not the same: unknown is not the same scope.
     """
     block, note = read_repository_config(client, base_sha)
-    if block is None and note:
-        return False
-    return review_scope.settings_for(config, client.repo, block) == used
+    return not note and review_scope.settings_for(config, client.repo, block) == used
 
 
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
@@ -3642,7 +3640,7 @@ def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any
     if not (base_sha and head_sha):
         return False
     try:
-        merge_base = client.merge_base(base_sha, head_sha)
+        return client.merge_base(base_sha, head_sha) == base_sha
     except Exception as exc:  # noqa: BLE001 - reviewing more is the safe side
         if approver.is_rate_limited(exc):
             raise
@@ -3650,7 +3648,6 @@ def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any
             f"({_redacted_detail(str(exc))[:200]}); "
             "reviewing files a generator's notice alone would leave out")
         return False
-    return merge_base == base_sha
 
 
 def fill_missing_patches(

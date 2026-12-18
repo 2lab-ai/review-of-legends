@@ -378,11 +378,11 @@ a JSON object at `.github/rol.config`:
   - Every retry lists the reviews again: whatever ends it without an approval (a scope still
     unknown, a mismatch in scope, diff or base, or any other refusal) takes back an approval of the
     head that still stands, one GitHub listed late included, and skips the ones already taken back.
-    On a retry, a pull request, file-list or approval-gate read that fails, or an answer that names
-    no head or no base or is malformed, is unknown too. Retries take approvals back with the first try's approver
+    On a retry, a pull request, file-list, posting-account or approval-gate read that fails, or an
+    answer that names no head, no base or no changed-file count, or is malformed, is unknown too. Retries take approvals back with the first try's approver
     key and account, but post a new approval only while that key is still the one configured. A
-    retry that ends before it can list the reviews (the posting account cannot be read, say) says
-    that an approval listed late may still stand. A try reads the
+    retry that ends before it can list the reviews (the listing itself fails, say) says that an
+    approval listed late may still stand. A try reads the
     base and its scope before the list of changed files. The auto-approve switch is read on every
     try: a retry that finds it turned off, or cannot read it, approves nothing. A try that fails after sending an approval is not repeated, and a rate limit
     (429, or a 403 naming a rate limit or abuse detection) ends the retries. A scope still unknown
