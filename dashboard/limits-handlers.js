@@ -49,14 +49,13 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
   function showInEffect(model, limits) {
     const shown = model.limits;
     model.limits = limits;
+    // A write that got no answer ("cannot reach the server"): this read did reach it, and
+    // shows what is in effect now (the draft stays; Save says whether it matches).
+    if (model.actionError && model.actionError.status === 0) model.actionError = null;
     if (model.change) {
       const outcome = model.change.judge(limits);
       model.notice = outcome.notice;
-      if (outcome.confirmed) {
-        model.draft = null;
-        // A write whose answer was lost did land: its error no longer holds.
-        model.actionError = null;
-      }
+      if (outcome.confirmed) model.draft = null;
       model.change = null;
     } else if (model.notice && shown && ['maxDiffCharsText', 'source', 'updatedAt', 'updatedBy']
       .some((key) => shown[key] !== limits[key])) {
@@ -178,12 +177,10 @@ export function createLimitHandlers({ getModel, api, render, handleError, coales
       handleError(error, (described) => {
         model.actionError = described;
       });
-      // No answer at all (status 0): the write may have landed. A read now says what became
-      // of it, as after an answer, and clears this error if it did.
-      const lost = !error.status;
-      if (lost) model.change = { judge: (limits) => outcome(limits, false), unverified: null, blocksResend: false };
+      // No answer at all (status 0): the write may have landed. A read now shows what is in
+      // effect, without claiming what became of the write.
       model.saving = null;
-      if (lost && getModel() === model) read(model);
+      if (!error.status && getModel() === model) read(model);
       else render();
       return;
     }

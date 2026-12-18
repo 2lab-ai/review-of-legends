@@ -192,36 +192,10 @@ UNREADABLE_REPOSITORIES = (
 STORE_READ_FAILED = "The dashboard store could not be read, so nothing was changed; try again."
 #: The review limits could not be read (nothing was written: a write answers from itself).
 LIMITS_READ_FAILED = "The dashboard store could not be read; try again."
-LIMITS_READ_BUSY = "The review limits are still being read; try again in a moment."
-#: A review-limits GET reads the config and the store on these threads, not the pool every
-#: other endpoint shares: a read a page gave up on (it does not stop the thread) cannot hold
-#: a worker that saves or other pages need. While this many are still running or waiting,
-#: a GET answers 503 at once instead of queueing more.
-LIMITS_READ_WORKERS = 2
-LIMITS_READS = concurrent.futures.ThreadPoolExecutor(max_workers=LIMITS_READ_WORKERS,
-                                                     thread_name_prefix="rol-limits-read")
-_limits_reads_lock = threading.Lock()
-_limits_reads_pending = 0
-
-
-def _submit_limits_read(fn: Callable[[], Any]) -> Optional["concurrent.futures.Future[Any]"]:
-    """Run ``fn`` on LIMITS_READS, or None when LIMITS_READ_WORKERS reads are already pending.
-    A read counts until it is done or cancelled before it ran (the future's done callback,
-    which fires exactly once either way), never until its request merely went away."""
-    global _limits_reads_pending
-    with _limits_reads_lock:
-        if _limits_reads_pending >= LIMITS_READ_WORKERS:
-            return None
-        _limits_reads_pending += 1
-
-    def done(_future: Any) -> None:
-        global _limits_reads_pending
-        with _limits_reads_lock:
-            _limits_reads_pending -= 1
-
-    future = LIMITS_READS.submit(fn)
-    future.add_done_callback(done)
-    return future
+#: A review-limits GET reads the config and the store on these two threads, not the pool
+#: every other endpoint shares: a read a page gave up on (it does not stop the thread) can
+#: hold one of these, never a worker that saves or other pages need. More reads wait here.
+LIMITS_READS = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rol-limits-read")
 #: The limits' source when the config cannot be read and no dashboard override decides.
 SOURCE_UNKNOWN = "unknown"
 #: A review-limits PUT/DELETE answers with what the write did, not a read after it; a page
@@ -2048,11 +2022,8 @@ def create_app(
 
     async def get_review_limits(request: Request) -> Response:
         session = await require_session(request)
-        future = _submit_limits_read(_read_limits_sources)
-        if future is None:
-            raise HTTPException(status_code=503, detail=LIMITS_READ_BUSY)
         try:
-            config, config_error, stored = await asyncio.wrap_future(future)
+            config, config_error, stored = await asyncio.wrap_future(LIMITS_READS.submit(_read_limits_sources))
         except Exception:  # noqa: BLE001 - any store failure means the same here
             raise HTTPException(status_code=503, detail=LIMITS_READ_FAILED) from None
         value = stored.get("value") if isinstance(stored, dict) else None

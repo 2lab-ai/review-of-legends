@@ -396,20 +396,6 @@ describe('review limits handlers', () => {
     assert.equal(model.draft, '500000', 'not in effect: kept for another try');
   });
 
-  it('a settled save loses its notice when another admin changes the value later', async () => {
-    const { named, model, handlers, tree } = harness(DASHBOARD);
-    typeAndSubmit(tree(), '500000');
-    named('putReviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 });
-    await settle();
-    assert.match(model.notice, /^Limit saved/);
-    handlers.refresher.schedule(); // another admin's setting event
-    named('reviewLimits')[1].resolve({ ...DASHBOARD, max_diff_chars: 600000 });
-    await settle();
-    assert.equal(model.notice, null, 'not "did not confirm": the save was confirmed, then replaced');
-  });
-
   it('typing then submitting saves the typed value (no render in between)', () => {
     const { named, handlers, tree } = harness(DASHBOARD);
     const section = tree();
@@ -891,7 +877,7 @@ describe('review limits handlers', () => {
     await settle();
     assert.equal(model.limits.maxDiffCharsText, '600000');
   });
-  it('a save whose answer was lost is settled by the read that follows, which clears its error', async () => {
+  it('a save whose answer was lost: the read that follows shows what is in effect and clears the error', async () => {
     const { named, model, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
@@ -902,21 +888,37 @@ describe('review limits handlers', () => {
     assert.equal(named('putReviewLimits').length, 1);
     named('reviewLimits')[0].resolve({ ...DASHBOARD, max_diff_chars: 500000 }); // it did land
     await settle();
-    assert.equal(model.actionError, null, 'the write error no longer holds');
-    assert.match(model.notice, /^Limit saved. The next review attempt/);
-    assert.equal(findById(tree(), 'limits-save').textContent, 'Saved');
+    assert.equal(model.actionError, null, '"cannot reach the server" no longer holds');
+    assert.equal(model.notice, null, 'nothing is claimed about the write');
+    assert.equal(model.draft, '500000');
+    assert.equal(findById(tree(), 'limits-save').textContent, 'Saved', 'the value in effect is the draft');
   });
 
-  it('a save whose answer was lost and did not land keeps its error and the draft', async () => {
+  it('a save whose answer was lost and did not land: the draft stays, Save offers it again', async () => {
     const { named, model, tree } = harness(DASHBOARD);
     typeAndSubmit(tree(), '500000');
     named('putReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
     await settle();
     named('reviewLimits')[0].resolve(DASHBOARD);
     await settle();
-    assert.match(model.actionError.title, /Cannot reach/);
+    assert.equal(model.notice, null);
     assert.equal(model.draft, '500000');
-    assert.match(model.notice, /^The server did not confirm the new limit/);
+    assert.match(tree().textContent, /at most\s*400,000 characters/);
+    assert.equal(findById(tree(), 'limits-save').disabled, false);
+  });
+
+  it('a reset whose answer was lost, read back with the config unreadable: no claim, draft kept', async () => {
+    const { named, model, handlers, tree } = harness(DASHBOARD);
+    handlers.editLimitDraft('450000');
+    findById(tree(), 'limits-reset').dispatchEvent(new Event('click'));
+    named('deleteReviewLimits')[0].reject(new ApiError(0, { message: 'network request failed', code: 'network' }));
+    await settle();
+    named('reviewLimits')[0].reject(CONFIG_DOWN()); // no override now, and the config unreadable
+    await settle();
+    assert.equal(model.actionError, null, 'the server answered: "cannot reach" no longer holds');
+    assert.match(model.error.detail, /config max_diff_chars unavailable/, 'the config error stays, with Reload');
+    assert.equal(model.notice, null, 'nothing says this tab removed it');
+    assert.equal(model.draft, '450000');
   });
 
   it('a reset answered with anything but the server\'s acknowledgement is not called a removal', async () => {

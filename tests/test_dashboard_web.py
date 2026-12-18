@@ -3471,7 +3471,8 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(client.get("/api/settings/review-limits").json()["source"], "dashboard")
         deleted = client.delete("/api/settings/review-limits", headers=self.limits_headers(identity))
         self.assertEqual(deleted.status_code, 200, deleted.text)
-        self.assertEqual((deleted.json()["max_diff_chars"], deleted.json()["source"]), (None, "unknown"))
+        # The whole acknowledgement the page checks: both counts present and null, no error.
+        self.assertEqual(deleted.json(), {"max_diff_chars": None, "max_diff_chars_text": None, "source": "unknown"})
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         fresh = client.get("/api/settings/review-limits").json()
         self.assertEqual((fresh["max_diff_chars"], fresh["source"]), (250000, "config"))
@@ -3612,9 +3613,9 @@ class ReviewLimitsSettingsTest(AppTestCase):
         self.assertEqual(self.store.calls_named("delete_setting")[-1][1][0], "review_limits")
         self.assertEqual(client.get("/api/settings/review-limits").status_code, 503)
 
-    def test_reads_run_on_their_own_bounded_threads_and_fail_fast_past_the_bound(self) -> None:
-        # A read the page gave up on keeps its thread until the store answers: it holds one of
-        # the limits' own threads, never a shared worker, and past the bound a GET is a fast 503.
+    def test_reads_run_on_their_own_threads_not_the_shared_pool(self) -> None:
+        # A read a page gave up on keeps its thread until the store answers: one of the limits'
+        # own two threads, never a worker another endpoint needs.
         threads: list = []
 
         class Recording(FakeDashboardStore):
@@ -3627,34 +3628,9 @@ class ReviewLimitsSettingsTest(AppTestCase):
         client = self.make_client()
         self.login(client)
         self.assertEqual(client.get("/api/settings/review-limits").status_code, 200)
-        self.assertTrue(threads and threads[0].startswith("rol-limits-read"), threads)
-        release = threading.Event()
-        held = [dashboard_web._submit_limits_read(lambda: release.wait(5)) for _ in range(dashboard_web.LIMITS_READ_WORKERS)]
-        try:
-            self.assertTrue(all(held))
-            busy = client.get("/api/settings/review-limits")
-            self.assertEqual((busy.status_code, busy.json()["error"]), (503, dashboard_web.LIMITS_READ_BUSY))
-            self.assertEqual(len(threads), 1, "the busy GET did not read the store")
-        finally:
-            release.set()
-        for future in held:
-            future.result(timeout=5)
-        self.assertEqual(client.get("/api/settings/review-limits").status_code, 200, "the permits came back")
-
-    def test_a_read_cancelled_before_it_ran_returns_its_place(self) -> None:
-        release = threading.Event()
-        held = [dashboard_web._submit_limits_read(lambda: release.wait(5)) for _ in range(dashboard_web.LIMITS_READ_WORKERS)]
-        try:
-            # Both threads busy: pretend one place was queued behind them, then cancelled.
-            with mock.patch.object(dashboard_web, "LIMITS_READ_WORKERS", dashboard_web.LIMITS_READ_WORKERS + 1):
-                queued = dashboard_web._submit_limits_read(lambda: None)
-                self.assertIsNotNone(queued)
-                self.assertTrue(queued.cancel(), "it had not started")
-                self.assertIsNotNone(dashboard_web._submit_limits_read(lambda: None), "its place was returned")
-        finally:
-            release.set()
-        for future in held:
-            future.result(timeout=5)
+        self.assertEqual(len(threads), 1)
+        self.assertTrue(threads[0].startswith("rol-limits-read"), threads)
+        self.assertEqual(dashboard_web.LIMITS_READS._max_workers, 2)
 
     def test_a_write_answers_without_reading_the_config(self) -> None:
         # A config read that hangs or fails cannot keep a landed write from answering.

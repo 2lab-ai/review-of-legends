@@ -1631,9 +1631,9 @@ the one read after a write does not wait, aborts the one in flight and covers th
 before it; that read says what became of the write, and a later write by another admin shows when its
 own setting event's read answers. Each read is given up after 20 seconds, so the form waits at most
 20 seconds from a write's answer. On the server, a `GET` reads the config and the store on two threads of its
-own, not the pool other endpoints share; while two such reads are still running (a page that gave a
-read up does not stop it), a `GET` answers 503 at once. A save or reset whose answer never arrived is
-settled by a read the page starts right away, which clears the error if the write did land. The page sends `X-Limits-Answer: write`
+own, not the pool other endpoints share (a page that gave a read up does not stop it); more reads wait
+for one of them. When a save or reset gets no answer at all, the page reads at once: it shows what is
+in effect and keeps the draft, without claiming what became of the write. The page sends `X-Limits-Answer: write`
 with both; a write without it (a page loaded before this behaviour, which would take the answer as
 the value in effect) gets 409 and a request to reload. When the config cannot be read and no
 dashboard value is set, the `GET` answers 503 with `source` `unknown` and the range, and the page
