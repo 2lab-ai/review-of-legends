@@ -376,6 +376,16 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         # A compare answer without a merge base is not the base either.
         unnamed = _Client(files, rol_config=rol, merge_base="")
         self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
+        # The pull request names no base commit: there is nothing to compare the fork point with, so
+        # no compare call is made and the notice alone hides nothing.
+        self.BASE = ""
+        try:
+            unnamed_base = _Client(files, merge_base="")
+            seen = self.run_review(unnamed_base)
+        finally:
+            del self.BASE
+        unnamed_base.merge_base.assert_not_called()
+        self.assertIn("+if (user.IsAdmin) return true;", seen[0]["diff"])
         # A rate limit on the compare call fails the attempt: the review could not be posted under it.
         for text in ("API rate limit exceeded", "You have triggered an abuse detection mechanism"):
             limited = svc.ServiceError("GitHub API GET failed: 403 " + text)

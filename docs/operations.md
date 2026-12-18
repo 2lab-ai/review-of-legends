@@ -380,7 +380,9 @@ a JSON object at `.github/rol.config`:
     head that still stands, one GitHub listed late included, and skips the ones already taken back.
     On a retry, a pull request, file-list, posting-account or approval-gate read that fails, or an
     answer without a head, a base, a changed-file count, a state or a draft flag (or with one of the
-    wrong type), is unknown too. Retries take approvals back with the first try's approver
+    wrong type), is unknown too. Values are taken as GitHub sends them: an answer GitHub does not
+    send (a number as a commit sha, a zero or negative count beside a longer file list) is outside
+    what settlement guards against. Retries take approvals back with the first try's approver
     key and account, but post a new approval only while that key is still the one configured. A
     retry that ends before it can list the reviews (the listing itself fails, say) says that an
     approval listed late may still stand. A try reads the

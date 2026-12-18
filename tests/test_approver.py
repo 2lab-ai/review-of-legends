@@ -891,33 +891,23 @@ class SettleTest(unittest.TestCase):
                 if not posts:
                     self.assertIn("the changed files could not be read again (HTTP 429)", note)
 
-    def test_an_answer_with_a_base_commit_but_no_branch_is_unknown(self) -> None:
-        # The base names its commit but not its branch: unknown, not a retarget and not "main". The
-        # approval is taken back and nothing is posted until an answer names the reviewed branch.
-        self.key()
-        no_ref = dict(self.pr, base={"sha": "e" * 40})
-        fake = self.approved_at_head()
-        with mock.patch.object(approver.time, "sleep"):
-            note = self.settle_scope(fake, no_ref, mock.Mock(return_value=True))
-        self.assertIn("GitHub did not name the pull request's base branch", note)
-        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
-        self.assertEqual(fake.posts(), [])
-        fake = self.approved_at_head()
-        with mock.patch.object(approver.time, "sleep"):
-            note = self.settle_scope(fake, [no_ref, dict(self.pr, base={"ref": "main", "sha": "e" * 40})],
-                                     mock.Mock(return_value=True))
-        self.assertIn("Approved by approver-bot", note)
-
     def test_an_answer_without_a_base_branch_is_unknown_not_a_retarget(self) -> None:
-        # GitHub's answer has no base (or base: null) once: read again, the branch is main, and the
-        # head is approved again.
+        # The base names its commit but not its branch, or there is no base at all (or base: null):
+        # unknown, not a retarget and not "main". The approval is taken back and nothing is posted until
+        # an answer names the reviewed branch; then the head is approved again after one wait.
         self.key()
-        for empty in ({}, None):
-            with self.subTest(base=empty):
+        named = dict(self.pr, base={"ref": "main", "sha": "e" * 40})
+        for base in ({"sha": "e" * 40}, {}, None):
+            with self.subTest(base=base):
+                unnamed = dict(self.pr, base=base)
                 fake = self.approved_at_head()
-                answers = [dict(self.pr, base=empty), dict(self.pr, base={"ref": "main", "sha": "e" * 40})]
+                with mock.patch.object(approver.time, "sleep"):
+                    note = self.settle_scope(fake, unnamed, mock.Mock(return_value=True))
+                self.assertIn("GitHub did not name the pull request's base", note)
+                self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+                self.assertEqual(fake.posts(), [])
                 with mock.patch.object(approver.time, "sleep") as sleep:
-                    note = self.settle_scope(fake, answers, mock.Mock(return_value=True))
+                    note = self.settle_scope(self.approved_at_head(), [unnamed, named], mock.Mock(return_value=True))
                 sleep.assert_called_once()
                 self.assertIn("Approved by approver-bot", note)
 
@@ -1598,6 +1588,13 @@ class ReviewPrWiringTest(unittest.TestCase):
                                side_effect=[(on, True), (off, True)]) as read_setting:
             self.assertEqual([calls[0]["read_stored"]() for _ in range(2)], [(on, True), (off, True)])
         self.assertEqual([call.args[-1] for call in read_setting.call_args_list], [approver.SETTING] * 2)
+        # A configured dashboard whose store is attached: both choices come back readable.
+        _, calls, _ = self._review([], dashboard=True)
+        with mock.patch.object(svc.dashboard_execution.DashboardRecorder, "has_store",
+                               new_callable=mock.PropertyMock, return_value=True), \
+                mock.patch.object(svc.dashboard_execution.DashboardRecorder, "read_setting",
+                                  side_effect=[(on, True), (off, True)]):
+            self.assertEqual([calls[0]["read_stored"]() for _ in range(2)], [(on, True), (off, True)])
 
     def test_an_earlier_approval_left_standing_is_said_when_no_review_is_posted(self) -> None:
         note = "An approval by approver-bot of an earlier commit could not be dismissed (HTTP 403); dismiss it by hand."

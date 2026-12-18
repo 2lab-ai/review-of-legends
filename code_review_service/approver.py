@@ -655,7 +655,8 @@ def settle(
     listed). ``read_stored`` reads the dashboard's choices, ``(stored, readable)``, on
     every try (a switch turned off during a retry's wait is honored); readable
     False means they could not be read: the switch is then off (dismissal still
-    runs). ``reviewed_base``
+    runs). It does not raise: a read that fails is ``(None, False)``
+    (DashboardRecorder.read_setting). ``reviewed_base``
     (set when the review read a file from the diff of its base and head, not
     from GitHub's list) is the base commit that diff was of: the pull request
     must still have it, since GitHub's list alone does not show that change.
@@ -812,6 +813,14 @@ def _settle(
         it again), then try again (settle owns how often) unless GitHub rate-limits."""
         return take_back(f"Not approved: {why}; retrigger the review to approve it.", try_again=not rate_limited)
 
+    def read_failed(what: str, exc: Exception) -> str:
+        """A read that failed: raised on the first try; on a retry unknown, so late approvals are taken
+        back and the retries go on, unless GitHub rate-limits."""
+        if dismissed is None:
+            raise exc
+        log(f"{prefix}: WARNING {what} could not be read again ({_failure(exc)})")
+        return scope_unknown(f"{what} could not be read again ({_failure(exc)})", is_rate_limited(exc))
+
     def refuse(note: str) -> str:
         """``note`` for a head that is not approved. On a retry the scope went unchecked: an
         approval of this head GitHub lists only now is taken back too."""
@@ -826,10 +835,7 @@ def _settle(
     try:
         current = current_pr()
     except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
-        if dismissed is None:
-            raise
-        log(f"{prefix}: WARNING the pull request could not be read again ({_failure(exc)})")
-        return scope_unknown(f"the pull request could not be read again ({_failure(exc)})", is_rate_limited(exc))
+        return read_failed("the pull request", exc)
     if dismissed is not None and not (isinstance(current, dict)
                                       and all(isinstance(current.get(key) or {}, dict) for key in ("head", "base"))
                                       and _count(current.get("changed_files")) is not None
@@ -864,10 +870,7 @@ def _settle(
     try:
         reviewer = str(reviewer_login() or "")
     except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
-        if dismissed is None:
-            raise
-        log(f"{prefix}: WARNING the posting account could not be read again ({_failure(exc)})")
-        return scope_unknown(f"the posting account could not be read again ({_failure(exc)})", is_rate_limited(exc))
+        return read_failed("the posting account", exc)
     if reviewer and reviewer.lower() == login.lower():
         return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     if pr_author and pr_author.lower() == login.lower():
@@ -911,10 +914,7 @@ def _settle(
     try:
         diff_now = diff_identity(current_files())  # a listing that cannot be fingerprinted is unread too
     except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
-        if dismissed is None:
-            raise
-        log(f"{prefix}: WARNING the changed files could not be read again ({_failure(exc)})")
-        return scope_unknown(f"the changed files could not be read again ({_failure(exc)})", is_rate_limited(exc))
+        return read_failed("the changed files", exc)
     if diff_now != reviewed_diff:
         return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
     # Only where GitHub itself drops the approval on the next push, in every
@@ -923,10 +923,7 @@ def _settle(
     try:
         problem = approval_gate()
     except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
-        if dismissed is None:
-            raise
-        log(f"{prefix}: WARNING the approval gate could not be read again ({_failure(exc)})")
-        return scope_unknown(f"the approval gate could not be read again ({_failure(exc)})", is_rate_limited(exc))
+        return read_failed("the approval gate", exc)
     if problem:
         return refuse(f"Not approved: {problem}.")
 
