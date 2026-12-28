@@ -149,6 +149,11 @@ class RepoToolsTest(unittest.TestCase):
             tools._git = lambda args, limit=10, run=tools._git: run(args, limit)
             self.assertEqual(tools.call("list_files", {"glob": "*.py"}), ("the repository could not be listed; use search", True))
         run = self.tools._git
+        self.tools._git = lambda args, **more: (0, run(args, **more)[1], True)
+        text, failed = self.tools.call("search", {"pattern": "country", "glob": "*.sql"})
+        self.assertTrue(failed, "a cut search that shows nothing is not an empty one")
+        self.assertIn("more specific", text)
+        self.assertIn("src/firewall.py:1", self.tools.call("search", {"pattern": "country"})[0])
         self.tools._git = lambda args, **more: (128, b"", False) if args[:2] == ["cat-file", "blob"] else run(args, **more)
         self.assertEqual(self.tools.call("read_file", {"path": "long.txt"}), ("long.txt could not be read", True))
 
@@ -271,6 +276,21 @@ class VerdictTest(unittest.TestCase):
                       "+    payload = country_rules(rules)\n+    send(mode, payload)",
                       "payload  = country_rules(rules)"):
             self.assertEqual(self.read(self.verdict("refuted", quote))[1].evidence, (("src/firewall.py", 7),), quote)
+
+    def test_the_findings_own_quote_is_no_evidence_against_it(self) -> None:
+        texts = {"src/firewall.py": FIREWALL}
+        own = claim(1, existing_code=f"def country_rules(rules):\n    {self.QUOTE}")
+        for evidence, kind in (
+            ([self.QUOTE], fc.UNSURE), (["+    " + self.QUOTE], fc.UNSURE),
+            ([self.QUOTE, "payload = country_rules(rules)"], fc.REFUTED),
+        ):
+            answer = {**self.verdict("refuted"), "evidence": [{"path": "src/firewall.py", "quote": quote} for quote in evidence]}
+            self.assertEqual(fc.read_verdicts({"verdicts": [answer]}, [own], texts.get)[1].kind, kind, evidence)
+
+    def test_a_reason_is_text_in_the_comment_and_not_markup(self) -> None:
+        text = fc.plain('see ![x](https://attacker.example/p.png) and [docs](https://attacker.example) <img src="y">')
+        self.assertNotIn("](", text)
+        self.assertNotIn("<img", text)
 
     def test_without_evidence_in_the_code_the_finding_stays(self) -> None:
         for item in (
@@ -478,6 +498,13 @@ class ReviewPrCheckTest(unittest.TestCase):
                 self.assertEqual([item["model"] for item in tlr._Handler.requests], ["m-1", "m-1", "m-2", "m-2"])
                 self.assertEqual(tlr._Handler.requests[2]["messages"], tlr._Handler.requests[0]["messages"])
 
+    def test_a_fallback_that_gave_the_first_verdict_does_not_confirm_it(self) -> None:
+        down = (500, b'{"type":"error","error":{"type":"api_error","message":"down"}}')
+        body, status, _ = self.review([down, *self.reply(self.REFUTED)])
+        self.assertEqual((status, len(self.comments)), ("success", 0), body)
+        # m-1 is down, m-2 gives the first verdict; m-1, back up, the second. Never m-2 twice.
+        self.assertEqual([item["model"] for item in tlr._Handler.requests], ["m-1", "m-2", "m-2", "m-1", "m-1"])
+
     def test_with_one_model_a_refuted_finding_is_lowered_and_not_left_out(self) -> None:
         body, status, _ = self.review(self.reply(self.REFUTED), model_policy={"model": "m-1", "fallback_models": []})
         self.assertEqual((status, len(self.comments), len(tlr._Handler.requests)), ("success", 1, 2))
@@ -504,9 +531,13 @@ class ReviewPrCheckTest(unittest.TestCase):
                 self.assertIn("the check read no code", body)
 
     def test_no_model_confirms_itself(self) -> None:
-        self.assertEqual(svc.second_opinion_ladder({"model": "a", "effort": "high", "fallback_models": ["b", "c"]}),
-                         {"model": "b", "effort": "high", "fallback_models": ["c"]})
-        self.assertIsNone(svc.second_opinion_ladder({"model": "a", "fallback_models": []}))
+        policy = {"model": "a[1m]", "effort": "high", "fallback_models": ["b", "c"]}
+        for answered, order in (("a", ["b", "c"]), ("a[1m]", ["b", "c"]), ("b", ["c", "a[1m]"]), ("c", ["b", "a[1m]"])):
+            ladder = svc.second_opinion_ladder(policy, answered)
+            self.assertEqual([ladder["model"], *ladder["fallback_models"]], order, answered)
+            self.assertEqual(ladder["effort"], "high")
+        self.assertIsNone(svc.second_opinion_ladder({"model": "a", "fallback_models": []}, "a"))
+        self.assertIsNone(svc.second_opinion_ladder({"model": "a", "fallback_models": ["a[1m]"]}, "a"))
         down = (500, b'{"type":"error","error":{"type":"api_error","message":"down"}}')
         body, status, _ = self.review([*self.reply(self.REFUTED)[:2], down])
         self.assertEqual((status, len(self.comments)), ("failure", 1))

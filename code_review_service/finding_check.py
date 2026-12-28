@@ -269,6 +269,12 @@ def _squeeze(text: str) -> str:
     return " ".join(text.split())
 
 
+def _within(quote: str, code: Any) -> bool:
+    """Whether ``quote`` says nothing but what ``code`` already says, spacing aside."""
+    wanted = _squeeze(_DIFF_PLUS.sub("", _LINE_NUMBER.sub("", quote)))
+    return isinstance(code, str) and bool(wanted) and wanted in _squeeze(code)
+
+
 def _title_words(title: Any) -> frozenset:
     return frozenset(re.findall(r"\w+", re.sub(r"^\s*\[?P\d\]?", "", str(title or "")).lower()))
 
@@ -328,7 +334,7 @@ def read_verdicts(
     ``file_text`` gives a file's text at the reviewed commit, or None. A claim
     the answer leaves out, names twice with different verdicts, or softens
     without a quote that is really there comes back UNSURE, with the reason.
-    So does one whose verdict does not repeat its title: it may have been
+    The finding's own quote is no evidence against it: the reviewer had it. So does one whose verdict does not repeat its title: it may have been
     meant for another finding.
     """
     found: Dict[int, Verdict] = {}
@@ -354,6 +360,8 @@ def read_verdicts(
                 continue
             path, quote = quoted.get("path"), quoted.get("quote")
             text = file_text(path) if isinstance(path, str) and isinstance(quote, str) else None
+            if isinstance(quote, str) and _within(quote, by_number[number].raw.get("existing_code")):
+                continue
             line = find_quote(text, quote) if text is not None else None
             if line is not None and (path, line) not in evidence:
                 evidence.append((path, line))
@@ -381,6 +389,11 @@ def second_opinion(first: Verdict, second: Verdict) -> Verdict:
     if second.kind == OVERSTATED:
         return second
     return Verdict(UNSURE, "two checks did not agree")
+
+
+def plain(text: str) -> str:
+    """A model's sentence as text in a comment: no HTML, and no Markdown link or image that would load or lead anywhere."""
+    return html.escape(text, quote=False).replace("](", "] (")
 
 
 def lowered_instead(first: Verdict) -> Verdict:
@@ -428,7 +441,7 @@ def _lowered(raw: Dict[str, Any], verdict: Verdict, strip_title: Callable[[str],
     title = strip_title(" ".join(str(raw.get("title") or "").split()))
     # Text, not markup: the reason is the model's, and an open tag would take in the rest of the comment.
     note = (f"Lowered to P{LOWERED_PRIORITY} after a check against the repository: "
-            f"{html.escape(verdict.reason, quote=False)} ({places(verdict.evidence)})")
+            f"{plain(verdict.reason)} ({places(verdict.evidence)})")
     body = str(raw.get("body") or "").strip()
     return {
         **raw,

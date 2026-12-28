@@ -4908,6 +4908,7 @@ def run_finding_check(
         for claim in ranked[int(settings["max_findings"]):]
     }
     metas: list[dict[str, Any]] = []
+    answered_by: dict[int, str] = {}  # claim id -> the model that gave its first verdict
     seconds = int(settings["timeout_seconds"])  # for both rounds together
     started = time.monotonic()
     ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
@@ -4921,7 +4922,7 @@ def run_finding_check(
                 for done in [
                     pool.submit(
                         _check_batch, f"finding-check-{round_name}{index}", group, config, config_dir, source_dir, repo, pr,
-                        files, tools, artifact_root, models, deadline, language, metas,
+                        files, tools, artifact_root, models, deadline, language, metas, answered_by,
                     )
                     for index, group in enumerate(finding_check.batches(asked), start=1)
                 ]:
@@ -4932,13 +4933,16 @@ def run_finding_check(
         # Until the second round agrees, a finding the first would leave out counts as raised.
         verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
         doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
-        others = second_opinion_ladder(ladder)
-        if doubted and others is None:
-            verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in doubted})
-        elif doubted:
-            second = check("second-", doubted, others, started + seconds)
+        # By the model that answered, not the one that was asked: a fallback may have stood in.
+        for number, model in enumerate(sorted({answered_by[claim.id] for claim in doubted}), start=1):
+            asked = [claim for claim in doubted if answered_by[claim.id] == model]
+            others = second_opinion_ladder(ladder, model)
+            if others is None:
+                verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in asked})
+                continue
+            second = check(f"second-{number}-", asked, others, started + seconds)
             verdicts.update({
-                claim.id: finding_check.second_opinion(first[claim.id], second[claim.id]) for claim in doubted
+                claim.id: finding_check.second_opinion(first[claim.id], second[claim.id]) for claim in asked
             })
     except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
         log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
@@ -4950,24 +4954,33 @@ def run_finding_check(
     return finding_check.apply(results, claims, verdicts, strip_priority_prefix)
 
 
-def second_opinion_ladder(policy: dict[str, Any]) -> dict[str, Any] | None:
-    """The ladder of the second opinion: the fallback models alone; None without one.
+def second_opinion_ladder(policy: dict[str, Any], answered: str) -> dict[str, Any] | None:
+    """The policy's models but ``answered``, the one that gave the first verdict, fallbacks first; None without one.
 
     No model confirms itself: asked again in a new conversation, the first model
     repeated each of the 3 mistakes another model caught.
     """
-    fallbacks = [str(model) for model in policy.get("fallback_models") or []]
-    if not fallbacks:
+    def name(model: Any) -> str:
+        return re.sub(r"\[[^\]]*\]$", "", str(model))  # "m[1m]" is m with a larger context
+
+    others = [
+        str(model) for model in [*(policy.get("fallback_models") or []), policy.get("model")]
+        if model and name(model) != name(answered)
+    ]
+    if not others:
         return None
-    return {**policy, "model": fallbacks[0], "fallback_models": fallbacks[1:]}
+    return {**policy, "model": others[0], "fallback_models": others[1:]}
 
 
 def _check_batch(
     name: str, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
     pr: dict[str, Any], files: list[dict[str, Any]], tools: repo_tools.RepoTools, artifact_root: Path | None,
-    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]],
+    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]], answered_by: dict[int, str],
 ) -> dict[int, finding_check.Verdict]:
-    """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE."""
+    """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE.
+
+    ``answered_by`` gets the model that answered for each claim it had no entry for.
+    """
     def undecided(why: str) -> dict[int, finding_check.Verdict]:
         log(f"{repo} pr #{pr.get('number')}: {name}: {why}; its findings stay as raised")
         return {claim.id: finding_check.Verdict(finding_check.UNSURE, why) for claim in claims}
@@ -5016,6 +5029,8 @@ def _check_batch(
             # An answer from the diff alone is what the reviewer already gave. A list of
             # files, or a call that was refused, showed no code either.
             return undecided("the check read no code")
+        for claim in claims:
+            answered_by.setdefault(claim.id, str(meta.get("model") or policy.get("model")))
         answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
     except subprocess.TimeoutExpired:
         return undecided("the check ran out of time")
@@ -7140,7 +7155,7 @@ def finding_check_section(outcomes: list[finding_check.Outcome]) -> list[str]:
         entry = (
             f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
             f"{html.escape(display_title(finding.title), quote=False)} — _{label}_: "
-            f"{html.escape(item.verdict.reason, quote=False)} ({finding_check.places(item.verdict.evidence)})"
+            f"{finding_check.plain(item.verdict.reason)} ({finding_check.places(item.verdict.evidence)})"
         )
         if used + len(entry) > MAX_CHECKED_OUT_CHARS:
             break

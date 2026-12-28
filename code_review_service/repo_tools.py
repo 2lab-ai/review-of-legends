@@ -156,9 +156,7 @@ class RepoTools:
 
     def file_text(self, path: str) -> str:
         """The text of ``path`` at the commit. ToolError when it is secret, missing, binary or too large."""
-        path = str(path).strip()
-        if path.startswith("./"):
-            path = path[2:]
+        path = str(path).strip().removeprefix("./")
         if not path or "\0" in path:
             raise ToolError("give a path from the repository root")
         if review_scope.is_secret_path(path):
@@ -245,6 +243,9 @@ class RepoTools:
             total += 1
             if len(out) < MAX_MATCHES:
                 out.append(f"{path}:{parts[1]}: {_clip(parts[2].strip())}")
+        if not out and cut:
+            # What was read ends before any match that counts: "no matches" would be a guess.
+            raise ToolError("too many matches elsewhere to see any under that glob; search for something more specific")
         if not out:
             return NO_MATCHES
         if total > len(out) or cut:
