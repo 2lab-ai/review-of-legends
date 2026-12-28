@@ -1,7 +1,7 @@
 """P0/P1 findings are checked against the repository before they are posted.
 
 A production release (2026-12-23): 44 of 55 P1 findings were closed as wrong,
-30 of them because the answer was in code the diff did not show. These tests
+about two thirds of them because the answer was in code the diff did not show. These tests
 pin what the check may do (lower or leave out a finding, with evidence that is
 really in the reviewed commit) and what it may never do (lose a finding
 because a run failed, or because a model made its evidence up).

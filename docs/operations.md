@@ -287,8 +287,8 @@ findings placed by quoted code, moved to another file, placed by line, and left 
 
 Reviewer agents read the diff, with about three lines of context around each change, and cannot open
 a file. A P0/P1 therefore often rests on a guess about code nobody showed them. On one production
-release 44 of 55 P1 findings were closed as wrong; for 30 of them the answer was in code outside the
-diff, and the agents' confidence was the same for right and wrong ones.
+release 44 of 55 P1 findings were closed as wrong; for about two thirds of them the answer was in code
+outside the diff, and the agents' confidence was the same for right and wrong ones.
 
 After the agents finish, each P0/P1 goes to one more model run that can open the repository at the
 reviewed commit. It answers with a verdict, a reason and quoted lines:

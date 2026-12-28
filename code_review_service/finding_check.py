@@ -3,8 +3,8 @@
 The reviewer agents read the diff alone, three lines of context around each
 change, and cannot open a file. A blocking finding therefore often rests on a
 guess about code nobody showed them: on one production release 44 of 55 P1
-findings were closed as wrong, and for 30 of them the answer was in code
-outside the diff. Their confidence does not tell the wrong ones apart (0.94
+findings were closed as wrong, and for about two thirds of them the answer was
+in code outside the diff. Their confidence does not tell the wrong ones apart (0.94
 against 0.95).
 
 So each P0/P1 goes to one more model run that can open the repository at the
