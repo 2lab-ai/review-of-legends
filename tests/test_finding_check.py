@@ -279,7 +279,7 @@ class VerdictTest(unittest.TestCase):
         return fc.read_verdicts({"verdicts": list(items)}, [claim(n) for n in range(1, claims + 1)], texts.get)
 
     def verdict(self, kind: str, quote: str = QUOTE, path: str = "src/firewall.py", **more) -> dict:
-        return {"id": 1, "title": "t", "verdict": kind, "reason": "only country rules", "evidence": [{"path": path, "quote": quote}], **more}
+        return {"id": 1, "title": "t", "observation": "false", "verdict": kind, "reason": "only country rules", "evidence": [{"path": path, "quote": quote}], **more}
 
     def test_evidence_in_the_file_carries_the_verdict_and_gets_its_real_line(self) -> None:
         for kind in ("refuted", "overstated", "by_design"):
@@ -440,7 +440,7 @@ class ConfigTest(unittest.TestCase):
 class ReviewPrCheckTest(unittest.TestCase):
     """review_pr with the real runner, a real git clone and a fake model behind HTTP."""
 
-    REFUTED = {"id": 1, "title": "Other firewall rules are lost", "verdict": "refuted", "reason": "Address rules never enter this list.",
+    REFUTED = {"id": 1, "title": "Other firewall rules are lost", "observation": "false", "verdict": "refuted", "reason": "Address rules never enter this list.",
                "evidence": [{"path": "src/firewall.py", "quote": VerdictTest.QUOTE}]}
 
     def setUp(self) -> None:
@@ -728,9 +728,16 @@ class ReviewerPromptTest(unittest.TestCase):
         self.assertIn("records a decision", prompt)
 
     def test_a_true_observation_is_lowered_and_not_refuted(self) -> None:
-        """Later releases: 3 findings people called true but harmless were left out as refuted."""
-        prompt = fc.render_prompt("o/r", {"number": 1}, [claim()], [])
-        self.assertIn("When the observation is true and only the harm does not follow", prompt)
+        """Seen on real findings: "the missing check is real, but another bug hides it for now", refuted."""
+        texts = {"src/firewall.py": FIREWALL}
+        item = {"id": 1, "title": "t", "verdict": "refuted", "reason": "hidden for now",
+                "evidence": [{"path": "src/firewall.py", "quote": VerdictTest.QUOTE}]}
+        for observation, kind in (("false", fc.REFUTED), (False, fc.REFUTED), ("False ", fc.REFUTED), ("true", fc.OVERSTATED),
+                                  (True, fc.OVERSTATED), ("partly", fc.OVERSTATED), (None, fc.OVERSTATED)):
+            found = fc.read_verdicts({"verdicts": [{**item, "observation": observation}]}, [claim()], texts.get)[1]
+            self.assertEqual((found.kind, found.reason), (kind, "hidden for now"), observation)
+        found = fc.read_verdicts({"verdicts": [{**item, "observation": "true", "verdict": "by_design"}]}, [claim()], texts.get)[1]
+        self.assertEqual(found.kind, fc.BY_DESIGN, "a documented decision is true by definition")
 
     def test_the_summary_is_told_which_findings_did_not_hold(self) -> None:
         outcome = fc.Outcome(claim(1, title="[P1] Rules are lost"), fc.Verdict(fc.REFUTED, "They are not.", (("a", 1),)))

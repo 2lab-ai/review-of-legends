@@ -13,7 +13,7 @@ reviewed commit (repo_tools, read only) and says what holds:
 - ``confirmed``  posted as raised;
 - ``unsure``     posted as raised;
 - ``overstated`` the observation holds, the impact does not: posted as a P2;
-- ``refuted``    the code does not do that: not posted;
+- ``refuted``    what it says about the code is false: not posted;
 - ``by_design``  it does, and the repository says why on purpose: not posted.
 
 Everything that would soften a finding needs evidence: lines quoted from a
@@ -21,6 +21,10 @@ file, which this module looks up in the reviewed commit itself. No evidence, a
 quote that is not there, a failed or missing answer: the finding stays exactly
 as the reviewer raised it. What was lowered or not posted is listed on the
 review with the reason and the place, so nothing disappears without a trace.
+
+A finding whose observation is true is never ``refuted``, however harmless: the
+answer says so apart from its verdict, and read_verdicts makes it a P2. On real
+findings a checker left out four that were true and only hidden by another bug.
 
 Leaving a finding out takes two models: a second one, not told the first
 verdict, must also find that it does not hold (second_opinion). On findings of
@@ -231,7 +235,8 @@ Verdicts:
   says the change is split into parts. Name what bounds it or what it would take.
 - "refuted": what the finding says about the code is false. Code decides this, not a comment that
   claims it. When the observation is true and only the harm does not follow, or not here, or not yet,
-  the verdict is "overstated": the author should still see it.
+  the verdict is "overstated": the author should still see it. So it is when another defect hides the
+  harm for now.
 - "by_design": the behaviour is as described, and a comment or document in the repository gives the
   reason it was chosen, and that reason holds in the code. Never for a security hole or for lost or
   corrupted data: nobody accepts those in a comment.
@@ -255,6 +260,7 @@ Answer with only this JSON object, one verdict per finding id:
       "trigger": "what starts the failure, and what you opened to see whether it can happen here",
       "decision": "the comment or document that speaks about this behaviour (path, what it says), or none and where you looked",
       "bounded_by": "what repairs or limits the harm, or none and where you looked",
+      "observation": "true or false: is what the finding says about the code itself true, whatever follows from it",
       "verdict": "confirmed|overstated|refuted|by_design|unsure",
       "reason": "one or two plain sentences for the author: what the code really does",
       "evidence": [{{"path": "relative/file/path", "quote": "the deciding line(s)"}}]
@@ -385,6 +391,9 @@ def read_verdicts(
             verdict = Verdict(UNSURE, "the check gave no evidence that is in the code")
         else:
             verdict = Verdict(kind, reason, tuple(evidence))
+        if verdict.kind == REFUTED and str(item.get("observation")).strip().lower() != "false":
+            # Harmless today is not untrue: the author still gets to see it, as a P2.
+            verdict = Verdict(OVERSTATED, verdict.reason, verdict.evidence)
         earlier = found.get(claim_id)
         if earlier is not None and earlier.kind != verdict.kind:
             verdict = Verdict(UNSURE, "the check contradicted itself")
