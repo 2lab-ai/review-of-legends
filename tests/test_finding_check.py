@@ -272,6 +272,7 @@ class VerdictTest(unittest.TestCase):
         good = self.verdict("refuted", title="Hide it on free plans.")
         found = fc.read_verdicts({"verdicts": [good]}, group, texts.get)
         self.assertEqual((found[2].kind, found[1].kind), (fc.REFUTED, fc.UNSURE))
+        self.assertTrue(fc.same_title("Populate the provider maintenance count", "[P1] Populate the maintenance provider count"))
         for title in ("[P1] Keep the other rules", "", None):
             found = fc.read_verdicts({"verdicts": [{**good, "title": title}]}, group, texts.get)
             self.assertEqual({item.kind for item in found.values()}, {fc.UNSURE}, title)
