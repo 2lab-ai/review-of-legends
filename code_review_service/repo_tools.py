@@ -209,6 +209,8 @@ class RepoTools:
             out.append(line)
             used += len(line) + 1
             last = number
+        if not out:
+            raise ToolError(f"lines {start}-{end} of {path} are no range")
         return "\n".join([f"{path}, lines {start}-{last} of {len(lines)}", *out])
 
     def search(self, args: Dict[str, Any]) -> str:

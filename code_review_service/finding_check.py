@@ -201,7 +201,8 @@ How to check a finding:
 - Write down for yourself what has to be true for the failure to happen: what a value holds, who calls
   this, what a library, a setting or another service does. Then open the code that decides it: the
   rest of the file, the callers, the code that fills the value, the configuration, the tests.
-- Follow the failure from its trigger to the harm. One link that does not hold refutes it. In particular:
+- Follow the failure from its trigger to the harm. If one link does not hold, the finding is not a
+  blocker; which verdict it gets depends on whether what it says about the code is true. In particular:
   - "hangs" or "never returns": find the client that makes the call and the time limit it runs under.
     A database, cache or HTTP client has one by default even when this code sets none.
   - "grows without bound" or "is exhausted": find what feeds it, and whether that still runs while the
@@ -228,8 +229,9 @@ Verdicts:
   wrong content, a hand-edited row, two rare failures at the same moment) or a timing this code makes
   practically impossible, or when the finding rests only on code that is missing here while the PR body
   says the change is split into parts. Name what bounds it or what it would take.
-- "refuted": the code does not do what the finding says, or the trigger cannot happen. Code decides
-  this, not a comment that claims it.
+- "refuted": what the finding says about the code is false. Code decides this, not a comment that
+  claims it. When the observation is true and only the harm does not follow, or not here, or not yet,
+  the verdict is "overstated": the author should still see it.
 - "by_design": the behaviour is as described, and a comment or document in the repository gives the
   reason it was chosen, and that reason holds in the code. Never for a security hole or for lost or
   corrupted data: nobody accepts those in a comment.
@@ -298,17 +300,25 @@ def names_finding(answer: Dict[str, Any], number: int, by_number: Dict[int, Clai
     By words, in any order: a model tidies a title it copies. Two findings of a
     run can differ in one word ("… in the request", "… in the response"), so
     the title must fit no other finding better. Where it fits another one just
-    as well, the path and line the verdict repeats decide.
+    as well, the path and line the verdict repeats decide; at one place, only
+    titles of the same words are one problem, raised twice.
     """
     mine = by_number[number].raw
     fit = _title_overlap(answer.get("title"), mine.get("title"))
     if fit < TITLE_OVERLAP:
         return False
-    rivals = [claim.raw for other, claim in by_number.items() if other != number and _place(claim.raw) != _place(mine)]
-    overlaps = [_title_overlap(answer.get("title"), raw.get("title")) for raw in rivals]
-    if any(overlap > fit for overlap in overlaps):
-        return False
-    return fit not in overlaps or _place(answer) == _place(mine)
+    for other, claim in by_number.items():
+        overlap = _title_overlap(answer.get("title"), claim.raw.get("title"))
+        if other == number or overlap < fit:
+            continue
+        if overlap > fit:
+            return False
+        if _place(claim.raw) != _place(mine):
+            if _place(answer) != _place(mine):
+                return False
+        elif _title_words(claim.raw.get("title")) != _title_words(mine.get("title")):
+            return False
+    return True
 
 
 def find_quote(text: str, quote: str) -> Optional[int]:

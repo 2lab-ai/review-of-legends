@@ -366,6 +366,14 @@ class VerdictTest(unittest.TestCase):
             self.assertFalse(fc.names_finding({"title": given}, 1, by_number), one)
             self.assertFalse(fc.names_finding({"title": given, "path": "src/firewall.py", "line": 90}, 1, by_number), one)
             self.assertTrue(fc.names_finding({"title": given, "path": "src/firewall.py", "line": "7"}, 1, by_number), one)
+        # Two problems at one line: a title that fits both alike names neither.
+        both = {1: claim(1, title="[P1] Reject requests with expired sessions"),
+                2: claim(2, title="[P1] Reject requests with revoked sessions")}
+        answer = {"title": "Reject requests with sessions", "path": "src/firewall.py", "line": 7}
+        self.assertFalse(fc.names_finding(answer, 1, both))
+        for number, word in ((1, "expired"), (2, "revoked")):
+            answer["title"] = f"Reject requests with {word} sessions"
+            self.assertEqual([fc.names_finding(answer, n, both) for n in (1, 2)], [number == 1, number == 2])
         # Two reviewers on one problem at one line: the verdict holds for both.
         same = {1: claim(1, title="[P1] Populate the maintenance provider count"),
                 2: claim(2, title="[P1] Populate the provider maintenance count")}
@@ -562,6 +570,8 @@ class ReviewPrCheckTest(unittest.TestCase):
             "only a listing": [(200, tool_turn(("list_files", {"glob": "**"}))), said],
             "only an empty search": [(200, tool_turn(("search", {"pattern": "nowhere"}))), said],
             "only an empty file": [(200, tool_turn(("read_file", {"path": "empty.py"}))), said],
+            "only an empty range": [(200, tool_turn(
+                ("read_file", {"path": "src/firewall.py", "start_line": 5, "end_line": 2}))), said],
             "only a refused call": [(200, tool_turn(("read_file", {"path": "nope.py"}))), said],
         }.items():
             with self.subTest(name):
@@ -622,6 +632,11 @@ class ReviewPrCheckTest(unittest.TestCase):
         body, status, _ = self.review([served(turn) for turn in self.reply(self.REFUTED)])
         self.assertEqual((status, len(self.comments)), ("success", 1))
         self.assertIn("1 lowered to P2", body)
+        # Its agreement counts for less, its disagreement as much: a confirmed blocker stays one.
+        second = {**self.REFUTED, "verdict": "confirmed"}
+        body, status, _ = self.review([served(turn) for turn in self.reply(self.REFUTED, second=second)])
+        self.assertEqual((status, len(self.comments)), ("failure", 1))
+        self.assertIn("two checks did not agree", body)
 
     def test_a_refuted_finding_still_counts_as_raised_for_earlier_threads(self) -> None:
         self.review(self.reply(self.REFUTED))
@@ -709,6 +724,11 @@ class ReviewerPromptTest(unittest.TestCase):
         self.assertIn('"assumes"', prompt)
         self.assertIn("Code you do\n  not see is not missing code.", prompt)
         self.assertIn("records a decision", prompt)
+
+    def test_a_true_observation_is_lowered_and_not_refuted(self) -> None:
+        """Later releases: 3 findings people called true but harmless were left out as refuted."""
+        prompt = fc.render_prompt("o/r", {"number": 1}, [claim()], [])
+        self.assertIn("When the observation is true and only the harm does not follow", prompt)
 
     def test_the_summary_is_told_which_findings_did_not_hold(self) -> None:
         outcome = fc.Outcome(claim(1, title="[P1] Rules are lost"), fc.Verdict(fc.REFUTED, "They are not.", (("a", 1),)))

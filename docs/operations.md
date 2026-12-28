@@ -295,7 +295,8 @@ reviewed commit. It answers with a verdict, a reason and quoted lines:
 
 - `confirmed` — posted as raised.
 - `overstated` — the observation holds, but something bounds the harm: posted as a P2 that says what.
-- `refuted` — the code does not do that, or it cannot be triggered: not posted.
+- `refuted` — what it says about the code is false: not posted. A true observation whose harm does not
+  follow is `overstated`, not `refuted`.
 - `by_design` — it does, and a comment or document in the repository gives a reason that holds: not
   posted. Never for a security hole or lost data.
 - `unsure` — posted as raised.

@@ -4943,12 +4943,12 @@ def run_finding_check(
                 continue
             second = check(f"second-{number}-", asked, others, started + seconds)
             for claim in asked:
+                verdict = finding_check.second_opinion(first[claim.id], second[claim.id])
                 upstream = [served for _, served in answered_by[claim.id] if served]
-                if len(upstream) == 2 and upstream[0] == upstream[1]:
-                    # Two names in the policy, one model behind them: no second opinion.
-                    verdicts[claim.id] = finding_check.lowered_instead(first[claim.id])
-                else:
-                    verdicts[claim.id] = finding_check.second_opinion(first[claim.id], second[claim.id])
+                if verdict.kind in finding_check.DROPPING and len(upstream) == 2 and upstream[0] == upstream[1]:
+                    # Two names in the policy, one model behind them: its agreement is no second opinion.
+                    verdict = finding_check.lowered_instead(verdict)
+                verdicts[claim.id] = verdict
     except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
         log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
             f"{_redacted_detail(str(exc))}")
