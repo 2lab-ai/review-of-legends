@@ -22,6 +22,11 @@ quote that is not there, a failed or missing answer: the finding stays exactly
 as the reviewer raised it. What was lowered or not posted is listed on the
 review with the reason and the place, so nothing disappears without a trace.
 
+Leaving a finding out takes two: a second run that does not know the first
+verdict, on another model where the policy has one, must also find that it does
+not hold (second_opinion). On findings of two later releases one run alone left
+out 3 of 24 that people had judged true, if minor.
+
 This module holds the rules and does no I/O; service.run_finding_check runs
 the model. Standard library only (macOS's stock Python 3.9).
 """
@@ -42,17 +47,21 @@ UNSURE = "unsure"
 VERDICTS = (CONFIRMED, OVERSTATED, REFUTED, BY_DESIGN, UNSURE)
 #: Verdicts that take something away from a finding, so they need evidence.
 SOFTENING = frozenset({OVERSTATED, REFUTED, BY_DESIGN})
+#: Verdicts that leave a finding out, so they need a second run that agrees.
+DROPPING = frozenset({REFUTED, BY_DESIGN})
 
 SETTING = "finding_check"
-DEFAULTS: Dict[str, Any] = {"enabled": True, "timeout_seconds": 1200, "max_findings": 24, "effort": ""}
+DEFAULTS: Dict[str, Any] = {"enabled": True, "timeout_seconds": 1800, "max_findings": 24, "effort": ""}
 #: Findings one model run checks: they share what it reads, and a failed run leaves few unchecked.
 BATCH_SIZE = 4
 MAX_DIFF_CHARS = 60000
 MAX_REASON_CHARS = 500
 MAX_EVIDENCE = 3
-#: A shorter quote ("}", "return x") is in every file and shows nothing.
-MIN_QUOTE_CHARS = 12
+#: Without spaces. A shorter quote ("}", "return x") is in every file and shows nothing.
+MIN_QUOTE_CHARS = 8
 LOWERED_PRIORITY = 2
+#: The share of the time the first round may use; the rest is kept for the second opinion.
+FIRST_ROUND_SHARE = 0.6
 #: The share of words a verdict's title must have in common with the finding's.
 TITLE_OVERLAP = 0.7
 
@@ -264,16 +273,24 @@ def _title_words(title: Any) -> frozenset:
     return frozenset(re.findall(r"\w+", re.sub(r"^\s*\[?P\d\]?", "", str(title or "")).lower()))
 
 
-def same_title(given: Any, title: Any) -> bool:
-    """Whether a verdict names the finding: most words are the same, in any order.
-
-    A model tidies a title it copies, and two reviewers word one problem almost
-    alike; two different problems share few words.
-    """
+def _title_overlap(given: Any, title: Any) -> float:
     mine, other = _title_words(given), _title_words(title)
-    if not mine or not other:
-        return not other
-    return len(mine & other) >= TITLE_OVERLAP * len(mine | other)
+    if not other:
+        return 1.0  # a finding without a title has nothing to repeat
+    return len(mine & other) / len(mine | other)
+
+
+def names_finding(given: Any, number: int, by_number: Dict[int, Claim]) -> bool:
+    """Whether the title a verdict repeats is that of finding ``number``, and of no other one more.
+
+    By words, in any order: a model tidies a title it copies. Two findings of a
+    run can differ in one word ("… in the request", "… in the response"), so
+    the title must also fit no other finding of the run better. Where two fit
+    alike, their titles have the same words: the same problem, raised twice.
+    """
+    mine = _title_overlap(given, by_number[number].raw.get("title"))
+    best = max(_title_overlap(given, claim.raw.get("title")) for claim in by_number.values())
+    return mine >= TITLE_OVERLAP and mine >= best
 
 
 def find_quote(text: str, quote: str) -> Optional[int]:
@@ -329,7 +346,8 @@ def read_verdicts(
         kind = str(item.get("verdict") or "").strip().lower()
         if kind not in VERDICTS:
             continue
-        reason = _squeeze(str(item.get("reason") or ""))[:MAX_REASON_CHARS]
+        # Text or nothing: {"reason": true} explains nothing to the author.
+        reason = _squeeze(item["reason"])[:MAX_REASON_CHARS] if isinstance(item.get("reason"), str) else ""
         evidence: List[Tuple[str, int]] = []
         for quoted in (item.get("evidence") if isinstance(item.get("evidence"), list) else [])[:MAX_EVIDENCE]:
             if not isinstance(quoted, dict):
@@ -339,7 +357,7 @@ def read_verdicts(
             line = find_quote(text, quote) if text is not None else None
             if line is not None and (path, line) not in evidence:
                 evidence.append((path, line))
-        if not same_title(item.get("title"), by_number[number].raw.get("title")):
+        if not names_finding(item.get("title"), number, by_number):
             verdict = Verdict(UNSURE, "the check's answer does not name this finding")
         elif kind in SOFTENING and not (evidence and reason):
             verdict = Verdict(UNSURE, "the check gave no evidence that is in the code")
@@ -350,6 +368,19 @@ def read_verdicts(
             verdict = Verdict(UNSURE, "the check contradicted itself")
         found[claim_id] = verdict
     return {claim.id: found.get(claim.id, Verdict(UNSURE, "the check gave no answer")) for claim in claims}
+
+
+def second_opinion(first: Verdict, second: Verdict) -> Verdict:
+    """The verdict on a finding ``first`` would leave out, once a second run has checked it on its own.
+
+    Both leave it out: ``first`` stands. The second only lowers it: a P2.
+    Anything else, a second run that failed included: it stays as raised.
+    """
+    if second.kind in DROPPING:
+        return first
+    if second.kind == OVERSTATED:
+        return second
+    return Verdict(UNSURE, "two checks did not agree")
 
 
 def places(evidence: Iterable[Tuple[str, int]]) -> str:
@@ -430,7 +461,7 @@ def summary_line(outcomes: Sequence[Outcome]) -> str:
 
 def dropped(outcomes: Iterable[Outcome]) -> List[Outcome]:
     """The findings that are not posted."""
-    return [item for item in outcomes if item.verdict.kind in (REFUTED, BY_DESIGN)]
+    return [item for item in outcomes if item.verdict.kind in DROPPING]
 
 
 def softened(outcomes: Iterable[Outcome]) -> bool:

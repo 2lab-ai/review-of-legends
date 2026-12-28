@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 from code_review_service import approver
 from code_review_service import dashboard_execution as dx
 from code_review_service import finding_check as fc
+from code_review_service import llm_runner
 from code_review_service import repo_tools
 from code_review_service import service as svc
 from tests import test_llm_runner as tlr
@@ -133,12 +134,23 @@ class RepoToolsTest(unittest.TestCase):
 
     def test_a_conversation_has_a_reading_budget(self) -> None:
         tools = repo_tools.RepoTools(self.root, self.commit, max_total_chars=100)
-        self.assertFalse(tools.call("read_file", {"path": "long.txt"})[1])
+        text, failed = tools.call("read_file", {"path": "long.txt"})
+        self.assertFalse(failed)
+        self.assertLessEqual(len(text), 100 + len("\n[cut]"))
         text, failed = tools.call("read_file", {"path": "long.txt"})
         self.assertTrue(failed)
         self.assertIn("answer now", text)
         tools.reset()
         self.assertFalse(tools.call("read_file", {"path": "long.txt"})[1])
+
+    def test_what_git_could_not_give_in_full_is_an_error_and_not_an_answer(self) -> None:
+        with mock.patch.object(repo_tools, "MAX_GIT_BYTES", 10):
+            tools = repo_tools.RepoTools(self.root, self.commit)
+            tools._git = lambda args, limit=10, run=tools._git: run(args, limit)
+            self.assertEqual(tools.call("list_files", {"glob": "*.py"}), ("the repository could not be listed; use search", True))
+        run = self.tools._git
+        self.tools._git = lambda args, **more: (128, b"", False) if args[:2] == ["cat-file", "blob"] else run(args, **more)
+        self.assertEqual(self.tools.call("read_file", {"path": "long.txt"}), ("long.txt could not be read", True))
 
     def test_a_commit_must_be_a_full_id(self) -> None:
         for commit in ("HEAD", "--output=x", self.commit[:12], ""):
@@ -198,11 +210,12 @@ class RunnerToolsTest(tlr._RunnerCase):
     def test_a_model_that_only_reads_is_told_to_answer_and_then_given_up_on(self) -> None:
         tlr._Handler.script = [(200, tool_turn(("list_files", {"glob": "**"})))]
         self.assertNotEqual(self._run(self.flags + ["--max-tool-turns", "2", "--attempts", "1"]), 0)
-        last = tlr._Handler.requests[3]["messages"][-1]["content"][0]
-        self.assertIn("answer now", last["content"])
-        self.assertTrue(last["is_error"])
-        # 2 turns of calls and 2 to answer, on each of the two models.
-        self.assertEqual(len(tlr._Handler.requests), 8)
+        for model in (tlr.PRIMARY_MODEL, tlr.FALLBACK_MODEL):
+            asked = [item for item in tlr._Handler.requests if item["model"] == model]
+            self.assertEqual(len(asked), 2 + llm_runner.TOOL_CLOSING_TURNS)
+            last = asked[-1]["messages"][-1]["content"][0]
+            self.assertIn("answer now", last["content"])
+            self.assertTrue(last["is_error"])
         self.assertFalse(self.response_file.exists())
 
     def test_prose_after_reading_is_nudged_inside_the_same_conversation(self) -> None:
@@ -255,6 +268,8 @@ class VerdictTest(unittest.TestCase):
             self.verdict("refuted", "rules"),                                 # shows nothing
             {"id": 1, "title": "t", "verdict": "refuted", "reason": "trust me"},
             self.verdict("refuted", reason=""),
+            self.verdict("refuted", reason=True),
+            self.verdict("refuted", reason={"ok": 1}),
             self.verdict("by_design", "x" * 20),
         ):
             self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
@@ -272,10 +287,20 @@ class VerdictTest(unittest.TestCase):
         good = self.verdict("refuted", title="Hide it on free plans.")
         found = fc.read_verdicts({"verdicts": [good]}, group, texts.get)
         self.assertEqual((found[2].kind, found[1].kind), (fc.REFUTED, fc.UNSURE))
-        self.assertTrue(fc.same_title("Populate the provider maintenance count", "[P1] Populate the maintenance provider count"))
         for title in ("[P1] Keep the other rules", "", None):
             found = fc.read_verdicts({"verdicts": [{**good, "title": title}]}, group, texts.get)
             self.assertEqual({item.kind for item in found.values()}, {fc.UNSURE}, title)
+
+    def test_titles_that_differ_in_one_word_are_two_findings(self) -> None:
+        titles = ["[P1] The access token is logged in the request", "[P1] The access token is logged in the response"]
+        by_number = {n: claim(n, title=title) for n, title in enumerate(titles, start=1)}
+        for given in (1, 2):
+            for number in (1, 2):
+                self.assertEqual(fc.names_finding(titles[given - 1], number, by_number), given == number)
+        # Two reviewers on one problem, worded in another order: either title names both.
+        same = {1: claim(1, title="[P1] Populate the maintenance provider count"),
+                2: claim(2, title="[P1] Populate the provider maintenance count")}
+        self.assertTrue(fc.names_finding("Populate the maintenance provider count", 2, same))
 
     def test_a_missing_malformed_or_contradictory_answer_is_unsure(self) -> None:
         self.assertEqual(self.read(self.verdict("refuted"), claims=2)[2].kind, fc.UNSURE)
@@ -374,7 +399,7 @@ class ReviewPrCheckTest(unittest.TestCase):
             commit = make_repo(origin, {"src/firewall.py": FIREWALL})
             config = _config(Path(tmp) / "work")
             config.update({
-                "model_policy": {"model": "m-1", "effort": "low", "fallback_models": []},
+                "model_policy": {"model": "m-1", "effort": "low", "fallback_models": ["m-2"]},
                 "agent_runner": {"command": [
                     sys.executable, str(RUNNER), "--prompt-file", "{prompt_file}", "--response-file", "{response_file}",
                     "--meta-file", "{meta_file}", "--base-url", f"http://127.0.0.1:{self.server.server_address[1]}",
@@ -398,8 +423,12 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.run_row = next(iter(store.runs.values()))
         return client.review_bodies[-1], [state for _, state, _, _ in client.statuses][-1], client
 
-    def reply(self, *verdicts: dict) -> list:
-        return [(200, tool_turn(("read_file", {"path": "src/firewall.py"}))), (200, answer(json.dumps({"verdicts": list(verdicts)})))]
+    def reply(self, *verdicts: dict, second: dict | None = None) -> list:
+        """What the fake model sends: read a file, answer; then the same again for the second opinion."""
+        read = (200, tool_turn(("read_file", {"path": "src/firewall.py"})))
+        again = [second] if second else list(verdicts)
+        return [read, (200, answer(json.dumps({"verdicts": list(verdicts)}))),
+                read, (200, answer(json.dumps({"verdicts": again})))]
 
     def test_a_refuted_p1_neither_fails_the_check_nor_reaches_the_author_but_is_listed(self) -> None:
         body, status, client = self.review(self.reply(self.REFUTED))
@@ -410,11 +439,45 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.assertIn("Other firewall rules are lost", body)
         self.assertNotIn("### Findings", body)
         self.assertIn('patch is correct (no P0/P1 finding left after the check; the agent wrote "patch is incorrect")', body)
-        # The checker was given the finding and the file, not only the diff.
-        self.assertIn("Saving the mode drops address rules.", tlr._Handler.requests[0]["messages"][0]["content"])
+        # The checker was given the finding and the file as committed, not only the diff.
+        asked, told = tlr._Handler.requests[:2]
+        self.assertIn("Saving the mode drops address rules.", asked["messages"][0]["content"])
+        self.assertNotIn("address rules are sent on their own", asked["messages"][0]["content"])
+        self.assertIn("address rules are sent on their own", told["messages"][2]["content"][0]["content"])
         self.assertIn("Checking P0/P1 findings against the repository", "\n".join(client.progress_bodies))
         self.assertIn("finding-check", client.progress_bodies[-1])
         self.assertIn("reviewer agents + finding check", body)
+
+    def test_leaving_a_finding_out_takes_a_second_model_that_was_not_told(self) -> None:
+        for second, status, comments, text in (
+            ({**self.REFUTED, "verdict": "by_design"}, "success", 0, "1 not true of the code"),
+            ({**self.REFUTED, "verdict": "overstated"}, "success", 1, "1 lowered to P2"),
+            ({**self.REFUTED, "verdict": "confirmed"}, "failure", 1, "Not decided: two checks did not agree."),
+            ({**self.REFUTED, "evidence": []}, "failure", 1, "Not decided: two checks did not agree."),
+        ):
+            with self.subTest(second["verdict"], evidence=bool(second["evidence"])):
+                tlr._Handler.requests = []
+                body, state, _ = self.review(self.reply(self.REFUTED, second=second))
+                self.assertEqual((state, len(self.comments)), (status, comments))
+                self.assertIn(text, body)
+                self.assertEqual([item["model"] for item in tlr._Handler.requests], ["m-1", "m-1", "m-2", "m-2"])
+                self.assertEqual(tlr._Handler.requests[2]["messages"], tlr._Handler.requests[0]["messages"])
+
+    def test_a_confirmed_or_lowered_finding_needs_no_second_run(self) -> None:
+        for verdict in ("confirmed", "overstated"):
+            tlr._Handler.requests = []
+            self.review(self.reply({**self.REFUTED, "verdict": verdict}))
+            self.assertEqual(len(tlr._Handler.requests), 2, verdict)
+
+    def test_an_answer_that_opened_no_file_changes_nothing(self) -> None:
+        body, status, _ = self.review([(200, answer(json.dumps({"verdicts": [self.REFUTED]})))])
+        self.assertEqual((status, len(self.comments)), ("failure", 1))
+        self.assertIn("the check opened no file", body)
+
+    def test_the_check_ends_with_its_time_and_what_is_left_stays(self) -> None:
+        body, status, _ = self.review(self.reply(self.REFUTED), finding_check={"timeout_seconds": 20})
+        self.assertEqual((status, len(self.comments), tlr._Handler.requests), ("failure", 1, []))
+        self.assertIn("no time was left to check", body)
 
     def test_a_refuted_finding_still_counts_as_raised_for_earlier_threads(self) -> None:
         self.review(self.reply(self.REFUTED))
@@ -468,7 +531,8 @@ class ReviewPrCheckTest(unittest.TestCase):
 
     def test_past_the_limit_findings_stay_and_a_p0_is_checked_first(self) -> None:
         p1 = {"path": "src/firewall.py", "line": 7, "priority": 1, "title": "[P1] one", "body": "b"}
-        body, status, _ = self.review(self.reply({**self.REFUTED, "title": "two"}), [p1, {**p1, "priority": 0, "title": "[P0] two"}],
+        two = {**self.REFUTED, "title": "two"}
+        body, status, _ = self.review(self.reply(two), [p1, {**p1, "priority": 0, "title": "[P0] two"}],
                                       finding_check={"max_findings": 1})
         self.assertEqual(status, "failure")
         self.assertIn("more than 1 P0/P1 findings", body)

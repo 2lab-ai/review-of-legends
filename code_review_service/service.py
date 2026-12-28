@@ -213,6 +213,8 @@ UNPOSTED_BLOCKER_BODY_CHARS = 600
 # P0/P1 the check against the repository left out, listed in the body with the reason.
 MAX_CHECKED_OUT_SHOWN = 24
 MAX_CHECKED_OUT_CHARS = 15000
+# A run with less time than this left would only be cut off: its findings stay as raised.
+MIN_FINDING_CHECK_SECONDS = 30
 MAX_FINDING_PATH_CHARS = 300
 MAX_FINDING_LINE = 10**7
 # A merged comment carries at most this many findings, so its header, entry and
@@ -4888,6 +4890,9 @@ def run_finding_check(
 ) -> tuple[list[dict[str, Any]], list[finding_check.Outcome]]:
     """Check the raised P0/P1 against the clone; ``(results after the check, outcomes)``.
 
+    A finding is left out only when two runs, the second on another model where
+    the policy has one, find on their own that it does not hold.
+
     Never raises and never costs a finding: whatever goes wrong with a run, its
     findings come back as they were raised (finding_check.UNSURE, with why).
     """
@@ -4903,20 +4908,35 @@ def run_finding_check(
         for claim in ranked[int(settings["max_findings"]):]
     }
     metas: list[dict[str, Any]] = []
+    seconds = int(settings["timeout_seconds"])  # for both rounds together
+    started = time.monotonic()
+    ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
     try:
         tools = repo_tools.RepoTools(source_dir, str((pr.get("head") or {}).get("sha") or ""))
-        groups = finding_check.batches(chosen)
-        ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(config.get("max_parallel_agents", 3)))) as pool:
-            futures = [
-                pool.submit(
-                    _check_batch, index, group, config, config_dir, source_dir, repo, pr, files, tools,
-                    artifact_root, ladder, int(settings["timeout_seconds"]), language, metas,
-                )
-                for index, group in enumerate(groups, start=1)
-            ]
-            for future in futures:
-                verdicts.update(future.result())
+
+        def check(round_name: str, asked: list[finding_check.Claim], models: dict[str, Any],
+                  deadline: float) -> dict[int, finding_check.Verdict]:
+            found: dict[int, finding_check.Verdict] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(config.get("max_parallel_agents", 3)))) as pool:
+                for done in [
+                    pool.submit(
+                        _check_batch, f"finding-check-{round_name}{index}", group, config, config_dir, source_dir, repo, pr,
+                        files, tools, artifact_root, models, deadline, language, metas,
+                    )
+                    for index, group in enumerate(finding_check.batches(asked), start=1)
+                ]:
+                    found.update(done.result())
+            return found
+
+        first = check("", chosen, ladder, started + seconds * finding_check.FIRST_ROUND_SHARE)
+        # Until the second round agrees, a finding the first would leave out counts as raised.
+        verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
+        doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
+        if doubted:
+            second = check("second-", doubted, second_opinion_ladder(ladder), started + seconds)
+            verdicts.update({
+                claim.id: finding_check.second_opinion(first[claim.id], second[claim.id]) for claim in doubted
+            })
     except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
         log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
             f"{_redacted_detail(str(exc))}")
@@ -4927,17 +4947,27 @@ def run_finding_check(
     return finding_check.apply(results, claims, verdicts, strip_priority_prefix)
 
 
+def second_opinion_ladder(policy: dict[str, Any]) -> dict[str, Any]:
+    """The ladder with its first fallback in front: another model, where the policy names one, gives the second opinion."""
+    fallbacks = [str(model) for model in policy.get("fallback_models") or []]
+    if not fallbacks:
+        return policy
+    return {**policy, "model": fallbacks[0], "fallback_models": [str(policy.get("model")), *fallbacks[1:]]}
+
+
 def _check_batch(
-    index: int, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
+    name: str, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
     pr: dict[str, Any], files: list[dict[str, Any]], tools: repo_tools.RepoTools, artifact_root: Path | None,
-    policy: dict[str, Any], timeout: int, language: str, metas: list[dict[str, Any]],
+    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]],
 ) -> dict[int, finding_check.Verdict]:
-    """One model run over ``claims``. A run that fails leaves every one of them UNSURE."""
+    """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE."""
     def undecided(why: str) -> dict[int, finding_check.Verdict]:
-        log(f"{repo} pr #{pr.get('number')}: finding check {index}: {why}; its findings stay as raised")
+        log(f"{repo} pr #{pr.get('number')}: {name}: {why}; its findings stay as raised")
         return {claim.id: finding_check.Verdict(finding_check.UNSURE, why) for claim in claims}
 
-    name = f"finding-check-{index}"
+    timeout = int(deadline - time.monotonic())
+    if timeout < MIN_FINDING_CHECK_SECONDS:
+        return undecided("no time was left to check")
     try:
         prompt = with_language(finding_check.render_prompt(repo, pr, claims, files), language)
         artifact_dir = prepare_review_artifact_dir(source_dir, artifact_root)
@@ -4971,14 +5001,18 @@ def _check_batch(
         ]
         proc = run_command(args, timeout=timeout, cwd=source_dir, env=build_agent_environ(runner, artifact_dir, config_dir))
         write_private_text(artifact_dir / f"{name}.stderr.txt", proc.stderr)
-        metas.append(llm_fields_from_meta(read_runner_meta(paths["meta"])))
+        meta = read_runner_meta(paths["meta"])
+        metas.append(llm_fields_from_meta(meta))
         if proc.returncode != 0:
             return undecided("the check did not finish")
+        if not (meta or {}).get("tool_calls"):
+            # An answer from the diff alone is what the reviewer already gave.
+            return undecided("the check opened no file")
         answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
     except subprocess.TimeoutExpired:
-        return undecided(f"the check ran past its {timeout}s")
+        return undecided("the check ran out of time")
     except Exception as exc:  # noqa: BLE001 - see run_finding_check
-        log(f"{repo} pr #{pr.get('number')}: finding check {index} failed: {_redacted_detail(str(exc))}")
+        log(f"{repo} pr #{pr.get('number')}: {name} failed: {_redacted_detail(str(exc))}")
         return undecided("the check failed")
 
     def file_text(path: str) -> str | None:

@@ -167,9 +167,11 @@ class RepoTools:
             raise ToolError(f"no file {path} at this commit; paths start at the repository root")
         if kind.strip() != b"blob":
             raise ToolError(f"{path} is a directory; use list_files with {path}/**")
-        _, data, cut = self._git(["cat-file", "blob", spec], limit=MAX_BLOB_BYTES)
+        code, data, cut = self._git(["cat-file", "blob", spec], limit=MAX_BLOB_BYTES)
         if cut:
             raise ToolError(f"{path} is larger than {MAX_BLOB_BYTES} bytes; use search")
+        if code != 0:
+            raise ToolError(f"{path} could not be read")
         if b"\0" in data[:8000]:
             raise ToolError(f"{path} is a binary file")
         return data.decode("utf-8", errors="replace")
@@ -177,9 +179,10 @@ class RepoTools:
     def paths(self) -> List[str]:
         """Every file at the commit but the secret ones."""
         if self._paths is None:
-            code, data, _ = self._git(["ls-tree", "-r", "-z", "--name-only", self.commit])
-            if code != 0:
-                raise ToolError("the repository could not be listed")
+            code, data, cut = self._git(["ls-tree", "-r", "-z", "--name-only", self.commit])
+            if code != 0 or cut:
+                # Part of the list would say that files that exist do not.
+                raise ToolError("the repository could not be listed; use search")
             names = data.decode("utf-8", errors="replace").split("\0")
             self._paths = [name for name in names if name and not review_scope.is_secret_path(name)]
         return self._paths
@@ -269,8 +272,9 @@ class RepoTools:
             return str(exc)[:500], True
         except (OSError, re.error) as exc:
             return f"the call failed: {type(exc).__name__}", True
-        if len(text) > MAX_RESULT_CHARS + 1000:
-            text = text[:MAX_RESULT_CHARS] + "\n[cut]"
+        room = min(MAX_RESULT_CHARS + 1000, self.chars_left)
+        if len(text) > room:
+            text = text[:room] + "\n[cut]"
         self.chars_left -= len(text)
         return text, False
 

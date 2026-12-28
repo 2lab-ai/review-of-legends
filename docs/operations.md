@@ -300,9 +300,15 @@ reviewed commit. It answers with a verdict, a reason and quoted lines:
   posted. Never for a security hole or lost data.
 - `unsure` — posted as raised.
 
+**Leaving a finding out takes two runs.** One that the first run would not post is checked again by a
+second run that does not know the first verdict, led by the model policy's first fallback (the same
+model when there is none). Only when both find that it does not hold is it left out. When the second
+only lowers it, it is posted as a P2; when they disagree, it stays as raised.
+
 **A finding is never lost by accident.** The service looks up every quote in the reviewed commit
-itself. A verdict without a quote that is really there, a run that fails or times out, a missing or
-contradictory answer: the finding stays exactly as the agent raised it, and the review says so. The
+itself. A verdict without a quote that is really there, a run that opened no file, failed or ran out of
+time, a missing or contradictory answer, a verdict that does not name the finding: the finding stays
+exactly as the agent raised it, and the review says so. The
 review body has a section **Blocking findings checked against the repository** with the counts and, in
 a collapsed list, every finding that was not posted with its reason and `path:line`.
 
@@ -320,8 +326,9 @@ the model than with the diff alone; switch the check off where that is not wante
 Settings, `finding_check` in `config/reviewer.json` (an absent block or key is the default):
 
 - `enabled` (default `true`) — `false` posts every P0/P1 as raised.
-- `timeout_seconds` (default `1200`) — for one run. A run takes up to 4 findings; runs go in parallel,
-  up to `max_parallel_agents`.
+- `timeout_seconds` (default `1800`) — for the whole check, both runs together. A run takes up to 4
+  findings; runs go in parallel, up to `max_parallel_agents`. What is not decided in time stays as
+  raised.
 - `max_findings` (default `24`) — how many P0/P1 of one review are checked, P0 first; the rest stay as
   raised.
 - `effort` (default `""`: the model policy's) — the effort of the check alone.
