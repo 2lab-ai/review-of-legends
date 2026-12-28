@@ -239,8 +239,8 @@ is not overstated because it is rare or hard to fix. When in doubt between two v
 that leaves more of the finding.
 
 Evidence: for "overstated", "refuted" and "by_design" quote one to {MAX_EVIDENCE} places that decide it, each one to
-three lines copied character for character from the file, without line numbers. Every quote is looked
-up in the file; a verdict whose quotes are not there is discarded.
+three whole lines copied character for character from the file, without line numbers. Every quote is
+looked up in the file, line by line; a verdict whose quotes are not there is discarded.
 
 Answer with only this JSON object, one verdict per finding id:
 {{
@@ -248,6 +248,8 @@ Answer with only this JSON object, one verdict per finding id:
     {{
       "id": 1,
       "title": "the title of that finding, copied",
+      "path": "its path, copied",
+      "line": 123,
       "trigger": "what starts the failure, and what you opened to see whether it can happen here",
       "decision": "the comment or document that speaks about this behaviour (path, what it says), or none and where you looked",
       "bounded_by": "what repairs or limits the harm, or none and where you looked",
@@ -286,44 +288,46 @@ def _title_overlap(given: Any, title: Any) -> float:
     return len(mine & other) / len(mine | other)
 
 
-def names_finding(given: Any, number: int, by_number: Dict[int, Claim]) -> bool:
-    """Whether the title a verdict repeats is that of finding ``number``, and of no other one more.
+def _place(raw: Dict[str, Any]) -> Tuple[str, str]:
+    return str(raw.get("path") or "").strip(), str(raw.get("line") or "").strip()
+
+
+def names_finding(answer: Dict[str, Any], number: int, by_number: Dict[int, Claim]) -> bool:
+    """Whether the title a verdict repeats is that of finding ``number``, and of no other one as well.
 
     By words, in any order: a model tidies a title it copies. Two findings of a
     run can differ in one word ("… in the request", "… in the response"), so
-    the title must also fit no other finding of the run better. Where two fit
-    alike, their titles have the same words: the same problem, raised twice.
+    the title must fit no other finding better. Where it fits another one just
+    as well, the path and line the verdict repeats decide.
     """
-    mine = _title_overlap(given, by_number[number].raw.get("title"))
-    best = max(_title_overlap(given, claim.raw.get("title")) for claim in by_number.values())
-    return mine >= TITLE_OVERLAP and mine >= best
+    mine = by_number[number].raw
+    fit = _title_overlap(answer.get("title"), mine.get("title"))
+    if fit < TITLE_OVERLAP:
+        return False
+    rivals = [claim.raw for other, claim in by_number.items() if other != number and _place(claim.raw) != _place(mine)]
+    overlaps = [_title_overlap(answer.get("title"), raw.get("title")) for raw in rivals]
+    if any(overlap > fit for overlap in overlaps):
+        return False
+    return fit not in overlaps or _place(answer) == _place(mine)
 
 
 def find_quote(text: str, quote: str) -> Optional[int]:
-    """The 1-based line where ``quote`` starts in ``text``, spacing aside; None when it is not there."""
+    """The 1-based line where ``quote`` starts in ``text``, None when it is not there.
+
+    Whole lines, one after the other, spacing and blank lines aside: part of a
+    line can say the opposite ("limit = 10" of "limit = 100", "return cached"
+    of "return cached if fresh else load()").
+    """
+    lines = [(number, _squeeze(line)) for number, line in enumerate(text.splitlines(), start=1) if line.strip()]
     quote = _LINE_NUMBER.sub("", quote)
-    candidates = [
-        wanted for wanted in dict.fromkeys((_squeeze(quote), _squeeze(_DIFF_PLUS.sub("", quote))))
-        if len(wanted.replace(" ", "")) >= MIN_QUOTE_CHARS
-    ]
-    if not candidates:
-        return None
-    # Positions in the squeezed text map back to lines through where each line starts in it.
-    squeezed: List[str] = []
-    starts: List[Tuple[int, int]] = []
-    length = 0
-    for number, line in enumerate(text.splitlines(), start=1):
-        part = _squeeze(line)
-        if not part:
+    for candidate in dict.fromkeys((quote, _DIFF_PLUS.sub("", quote))):
+        wanted = [_squeeze(line) for line in candidate.splitlines() if line.strip()]
+        if len("".join(wanted).replace(" ", "")) < MIN_QUOTE_CHARS:
             continue
-        starts.append((length, number))
-        squeezed.append(part)
-        length += len(part) + 1
-    joined = " ".join(squeezed)
-    at = next((place for place in (joined.find(wanted) for wanted in candidates) if place >= 0), None)
-    if at is None:
-        return None
-    return max((start, number) for start, number in starts if start <= at)[1]
+        for at in range(len(lines) - len(wanted) + 1):
+            if all(lines[at + offset][1] == line for offset, line in enumerate(wanted)):
+                return lines[at][0]
+    return None
 
 
 def read_verdicts(
@@ -344,7 +348,7 @@ def read_verdicts(
         if not isinstance(item, dict):
             continue
         number = item.get("id")
-        if isinstance(number, str) and number.strip().isdigit():
+        if isinstance(number, str) and number.strip().isdecimal():
             number = int(number)
         if isinstance(number, bool) or not isinstance(number, int) or number not in by_number:
             continue
@@ -365,7 +369,7 @@ def read_verdicts(
             line = find_quote(text, quote) if text is not None else None
             if line is not None and (path, line) not in evidence:
                 evidence.append((path, line))
-        if not names_finding(item.get("title"), number, by_number):
+        if not names_finding(item, number, by_number):
             verdict = Verdict(UNSURE, "the check's answer does not name this finding")
         elif kind in SOFTENING and not (evidence and reason):
             verdict = Verdict(UNSURE, "the check gave no evidence that is in the code")
@@ -402,7 +406,8 @@ def lowered_instead(first: Verdict) -> Verdict:
 
 
 def places(evidence: Iterable[Tuple[str, int]]) -> str:
-    return ", ".join("`" + path.replace("`", "'") + f":{line}`" for path, line in evidence)
+    # A git path may hold line breaks, which would end the code span and start text of its own.
+    return ", ".join("`" + " ".join(path.replace("`", "'").split()) + f":{line}`" for path, line in evidence)
 
 
 def apply(

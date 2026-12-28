@@ -88,6 +88,7 @@ class RepoToolsTest(unittest.TestCase):
             "src/deep/Service.cs": "class Service { int Total(int a) { return a; } }\n",
             "config/.env": "TOKEN=country-secret\n",
             "logo.bin": b"\0\1\2country",
+            "empty.py": "",
             "long.txt": "".join(f"row {n}\n" for n in range(1, 1001)),
         })
         self.tools = repo_tools.RepoTools(self.root, self.commit)
@@ -100,10 +101,24 @@ class RepoToolsTest(unittest.TestCase):
         text, _ = self.tools.call("read_file", {"path": "long.txt"})
         self.assertIn(f"lines 1-{repo_tools.MAX_READ_LINES} of 1000", text)
 
-    def test_reads_the_commit_and_not_the_working_tree(self) -> None:
-        (self.root / "src/firewall.py").write_text("changed on disk\n", encoding="utf-8")
-        self.assertIn("country_rules", self.tools.call("read_file", {"path": "src/firewall.py"})[0])
-        self.assertEqual(self.tools.call("search", {"pattern": "changed on disk"}), ("no matches", False))
+    def test_reads_the_commit_and_neither_the_working_tree_nor_a_later_commit(self) -> None:
+        (self.root / "src/firewall.py").write_text("changed later\n", encoding="utf-8")
+        (self.root / "src/new.py").write_text("changed later\n", encoding="utf-8")
+        for step in ("on disk", "in a later commit"):
+            with self.subTest(step):
+                tools = repo_tools.RepoTools(self.root, self.commit)
+                self.assertIn("country_rules", tools.call("read_file", {"path": "src/firewall.py"})[0])
+                self.assertEqual(tools.call("search", {"pattern": "changed later"}), ("no matches", False))
+                self.assertEqual(tools.call("list_files", {"glob": "src/*.py"})[0], "src/firewall.py")
+            git(self.root, "add", "-A")
+            git(self.root, "commit", "-q", "--allow-empty", "-m", "later")
+
+    def test_a_glob_finds_its_match_behind_any_number_of_others(self) -> None:
+        run = self.tools._git
+        self.tools._git = lambda args, limit=0: run(args, 300 if args[0] == "grep" else repo_tools.MAX_GIT_BYTES)
+        text, failed = self.tools.call("search", {"pattern": "r", "glob": "src/deep/*.cs"})
+        self.assertFalse(failed)
+        self.assertIn("src/deep/Service.cs", text)
 
     def test_nothing_outside_the_repository_and_no_secret_path_is_read(self) -> None:
         for path in ("../outside.txt", "/etc/hosts", str(self.root / "src/firewall.py"), "", "src", "logo.bin", "nope.py"):
@@ -144,13 +159,13 @@ class RepoToolsTest(unittest.TestCase):
         self.assertFalse(tools.call("read_file", {"path": "long.txt"})[1])
 
     def test_what_git_could_not_give_in_full_is_an_error_and_not_an_answer(self) -> None:
-        with mock.patch.object(repo_tools, "MAX_GIT_BYTES", 10):
-            tools = repo_tools.RepoTools(self.root, self.commit)
-            tools._git = lambda args, limit=10, run=tools._git: run(args, limit)
-            self.assertEqual(tools.call("list_files", {"glob": "*.py"}), ("the repository could not be listed; use search", True))
+        tools = repo_tools.RepoTools(self.root, self.commit)
+        tools._git = lambda args, limit=10, run=tools._git: run(args, limit)
+        self.assertEqual(tools.call("list_files", {"glob": "*.py"}), ("the repository could not be listed; use search", True))
         run = self.tools._git
         self.tools._git = lambda args, **more: (0, run(args, **more)[1], True)
-        text, failed = self.tools.call("search", {"pattern": "country", "glob": "*.sql"})
+        with mock.patch.object(repo_tools, "MAX_FILES", 0), mock.patch.object(self.tools, "_paths", ["a.sql"]):
+            text, failed = self.tools.call("search", {"pattern": "country", "glob": "*.sql"})
         self.assertTrue(failed, "a cut search that shows nothing is not an empty one")
         self.assertIn("more specific", text)
         self.assertIn("src/firewall.py:1", self.tools.call("search", {"pattern": "country"})[0])
@@ -277,6 +292,16 @@ class VerdictTest(unittest.TestCase):
                       "payload  = country_rules(rules)"):
             self.assertEqual(self.read(self.verdict("refuted", quote))[1].evidence, (("src/firewall.py", 7),), quote)
 
+    def test_part_of_a_line_is_not_a_quote_of_it(self) -> None:
+        text = "retry_limit = 100\n\nif fresh:\n    return cached if fresh else load()\nreturn cached\n"
+        for quote, line in (("retry_limit = 10", None), ("retry_limit  =  100", 1), ("return cached if fresh", None),
+                            ("return cached", 5), ("if fresh:\nreturn cached if fresh else load()", 3),
+                            ("if fresh:\nreturn cached", None)):
+            self.assertEqual(fc.find_quote(text, quote), line, quote)
+
+    def test_a_path_with_a_line_break_stays_inside_its_code_span(self) -> None:
+        self.assertEqual(fc.places([("a\n\n# Approved `x`.py", 3)]), "`a # Approved 'x'.py:3`")
+
     def test_the_findings_own_quote_is_no_evidence_against_it(self) -> None:
         texts = {"src/firewall.py": FIREWALL}
         own = claim(1, existing_code=f"def country_rules(rules):\n    {self.QUOTE}")
@@ -327,16 +352,29 @@ class VerdictTest(unittest.TestCase):
         by_number = {n: claim(n, title=title) for n, title in enumerate(titles, start=1)}
         for given in (1, 2):
             for number in (1, 2):
-                self.assertEqual(fc.names_finding(titles[given - 1], number, by_number), given == number)
-        # Two reviewers on one problem, worded in another order: either title names both.
+                # At one place they are told apart by the title alone.
+                by_number[2].raw["line"] = 9
+                self.assertEqual(fc.names_finding({"title": titles[given - 1]}, number, by_number), given == number)
+
+    def test_where_a_title_fits_two_findings_the_place_decides(self) -> None:
+        pairs = (("Copy the request ID into the response", "Copy the response ID into the request"),
+                 ("Reject requests with expired sessions", "Reject requests with revoked sessions"),
+                 ("Release the lock", "Release the lock"))
+        for one, two in pairs:
+            by_number = {1: claim(1, title=one, line=7), 2: claim(2, title=two, line=90)}
+            given = "Reject requests with sessions" if "sessions" in one else one
+            self.assertFalse(fc.names_finding({"title": given}, 1, by_number), one)
+            self.assertFalse(fc.names_finding({"title": given, "path": "src/firewall.py", "line": 90}, 1, by_number), one)
+            self.assertTrue(fc.names_finding({"title": given, "path": "src/firewall.py", "line": "7"}, 1, by_number), one)
+        # Two reviewers on one problem at one line: the verdict holds for both.
         same = {1: claim(1, title="[P1] Populate the maintenance provider count"),
                 2: claim(2, title="[P1] Populate the provider maintenance count")}
-        self.assertTrue(fc.names_finding("Populate the maintenance provider count", 2, same))
+        self.assertTrue(fc.names_finding({"title": "Populate the maintenance provider count"}, 2, same))
 
     def test_a_missing_malformed_or_contradictory_answer_is_unsure(self) -> None:
         self.assertEqual(self.read(self.verdict("refuted"), claims=2)[2].kind, fc.UNSURE)
         self.assertEqual(self.read(self.verdict("refuted"), self.verdict("confirmed"))[1].kind, fc.UNSURE)
-        for item in ("x", {"id": [1]}, {"id": True, "verdict": "refuted"}, self.verdict("fixed"), {"id": 9, "title": "t", "verdict": "refuted"}):
+        for item in ("x", {"id": [1]}, {"id": True, "verdict": "refuted"}, {"id": "²", "title": "t", "verdict": "refuted"}, self.verdict("fixed"), {"id": 9, "title": "t", "verdict": "refuted"}):
             self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
         for whole in (None, [], {"verdicts": 3}):
             self.assertEqual(fc.read_verdicts(whole, [claim()], lambda path: None)[1].kind, fc.UNSURE)
@@ -427,7 +465,7 @@ class ReviewPrCheckTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             origin = Path(tmp) / "origin"
-            commit = make_repo(origin, {"src/firewall.py": FIREWALL})
+            commit = make_repo(origin, {"src/firewall.py": FIREWALL, "empty.py": ""})
             config = _config(Path(tmp) / "work")
             config.update({
                 "model_policy": {"model": "m-1", "effort": "low", "fallback_models": ["m-2"]},
@@ -523,6 +561,7 @@ class ReviewPrCheckTest(unittest.TestCase):
             "no call": [said],
             "only a listing": [(200, tool_turn(("list_files", {"glob": "**"}))), said],
             "only an empty search": [(200, tool_turn(("search", {"pattern": "nowhere"}))), said],
+            "only an empty file": [(200, tool_turn(("read_file", {"path": "empty.py"}))), said],
             "only a refused call": [(200, tool_turn(("read_file", {"path": "nope.py"}))), said],
         }.items():
             with self.subTest(name):
@@ -547,6 +586,42 @@ class ReviewPrCheckTest(unittest.TestCase):
         body, status, _ = self.review(self.reply(self.REFUTED), finding_check={"timeout_seconds": 20})
         self.assertEqual((status, len(self.comments), tlr._Handler.requests), ("failure", 1, []))
         self.assertIn("no time was left to check", body)
+
+    def test_a_run_cut_off_by_its_time_leaves_the_finding(self) -> None:
+        run = svc.run_command
+
+        def cut_off(args, timeout, **kwargs):
+            if any(str(arg).endswith("llm_runner.py") for arg in args):
+                raise svc.subprocess.TimeoutExpired(args, timeout)
+            return run(args, timeout, **kwargs)
+
+        with mock.patch.object(svc, "run_command", cut_off):
+            body, status, _ = self.review(self.reply(self.REFUTED))
+        self.assertEqual((status, len(self.comments)), ("failure", 1))
+        self.assertIn("the check ran out of time", body)
+
+    def test_evidence_looked_up_too_late_is_no_evidence(self) -> None:
+        run, clock = svc.run_command, [0.0]
+        now = svc.time.monotonic
+
+        def slow(args, timeout, **kwargs):
+            done = run(args, timeout, **kwargs)
+            if any(str(arg).endswith("llm_runner.py") for arg in args):
+                clock[0] += 10**6  # the answer came just before the deadline, and it has passed since
+            return done
+
+        with mock.patch.object(svc, "run_command", slow), mock.patch.object(svc.time, "monotonic", lambda: now() + clock[0]):
+            body, status, _ = self.review(self.reply(self.REFUTED))
+        self.assertEqual((status, len(self.comments)), ("failure", 1))
+        self.assertIn("no evidence that is in the code", body)
+
+    def test_two_names_for_one_upstream_model_are_one_opinion(self) -> None:
+        def served(turn: tuple) -> tuple:
+            return turn[0], json.dumps({**json.loads(turn[1]), "model": "same-upstream"}).encode("utf-8")
+
+        body, status, _ = self.review([served(turn) for turn in self.reply(self.REFUTED)])
+        self.assertEqual((status, len(self.comments)), ("success", 1))
+        self.assertIn("1 lowered to P2", body)
 
     def test_a_refuted_finding_still_counts_as_raised_for_earlier_threads(self) -> None:
         self.review(self.reply(self.REFUTED))

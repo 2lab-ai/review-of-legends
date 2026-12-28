@@ -4908,7 +4908,8 @@ def run_finding_check(
         for claim in ranked[int(settings["max_findings"]):]
     }
     metas: list[dict[str, Any]] = []
-    answered_by: dict[int, str] = {}  # claim id -> the model that gave its first verdict
+    # Claim id -> the model that answered, as (name in the policy, name the upstream reported), one entry per round.
+    answered_by: dict[int, list[tuple[str, str]]] = {}
     seconds = int(settings["timeout_seconds"])  # for both rounds together
     started = time.monotonic()
     ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
@@ -4934,16 +4935,20 @@ def run_finding_check(
         verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
         doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
         # By the model that answered, not the one that was asked: a fallback may have stood in.
-        for number, model in enumerate(sorted({answered_by[claim.id] for claim in doubted}), start=1):
-            asked = [claim for claim in doubted if answered_by[claim.id] == model]
+        for number, model in enumerate(sorted({answered_by[claim.id][0][0] for claim in doubted}), start=1):
+            asked = [claim for claim in doubted if answered_by[claim.id][0][0] == model]
             others = second_opinion_ladder(ladder, model)
             if others is None:
                 verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in asked})
                 continue
             second = check(f"second-{number}-", asked, others, started + seconds)
-            verdicts.update({
-                claim.id: finding_check.second_opinion(first[claim.id], second[claim.id]) for claim in asked
-            })
+            for claim in asked:
+                upstream = [served for _, served in answered_by[claim.id] if served]
+                if len(upstream) == 2 and upstream[0] == upstream[1]:
+                    # Two names in the policy, one model behind them: no second opinion.
+                    verdicts[claim.id] = finding_check.lowered_instead(first[claim.id])
+                else:
+                    verdicts[claim.id] = finding_check.second_opinion(first[claim.id], second[claim.id])
     except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
         log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
             f"{_redacted_detail(str(exc))}")
@@ -4975,11 +4980,12 @@ def second_opinion_ladder(policy: dict[str, Any], answered: str) -> dict[str, An
 def _check_batch(
     name: str, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
     pr: dict[str, Any], files: list[dict[str, Any]], tools: repo_tools.RepoTools, artifact_root: Path | None,
-    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]], answered_by: dict[int, str],
+    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]],
+    answered_by: dict[int, list[tuple[str, str]]],
 ) -> dict[int, finding_check.Verdict]:
     """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE.
 
-    ``answered_by`` gets the model that answered for each claim it had no entry for.
+    ``answered_by`` gets the model that answered, appended for each claim.
     """
     def undecided(why: str) -> dict[int, finding_check.Verdict]:
         log(f"{repo} pr #{pr.get('number')}: {name}: {why}; its findings stay as raised")
@@ -5030,7 +5036,8 @@ def _check_batch(
             # files, or a call that was refused, showed no code either.
             return undecided("the check read no code")
         for claim in claims:
-            answered_by.setdefault(claim.id, str(meta.get("model") or policy.get("model")))
+            answered_by.setdefault(claim.id, []).append(
+                (str(meta.get("model") or policy.get("model")), str(meta.get("response_model") or "")))
         answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
     except subprocess.TimeoutExpired:
         return undecided("the check ran out of time")
@@ -5039,6 +5046,8 @@ def _check_batch(
         return undecided("the check failed")
 
     def file_text(path: str) -> str | None:
+        if time.monotonic() > deadline:
+            return None  # evidence not looked up in time is no evidence
         try:
             return tools.file_text(path)
         except (repo_tools.ToolError, OSError):

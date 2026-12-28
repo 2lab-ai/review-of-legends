@@ -196,7 +196,7 @@ class RepoTools:
         start = max(1, _whole(args.get("start_line"), 1))
         end = min(len(lines), _whole(args.get("end_line"), len(lines)), start + MAX_READ_LINES - 1)
         if not lines:
-            return f"{path} is empty"
+            raise ToolError(f"{path} is empty")
         if start > len(lines):
             raise ToolError(f"{path} has {len(lines)} lines")
         out: List[str] = []
@@ -225,6 +225,13 @@ class RepoTools:
             command.append("-i")
         command += ["-e", pattern, self.commit]
         wanted = _glob(args["glob"]) if args.get("glob") else None
+        if wanted is not None:
+            # Few enough files: git searches only those, so matches elsewhere cannot use up what is read.
+            named = [path for path in self.paths() if wanted.fullmatch(path)]
+            if not named:
+                return NO_MATCHES
+            if len(named) <= MAX_FILES:
+                command += ["--", *(f":(literal){path}" for path in named)]
         code, data, cut = self._git(command)
         if code == 1 and not data:
             return NO_MATCHES

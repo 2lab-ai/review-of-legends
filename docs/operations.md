@@ -305,10 +305,12 @@ another model of the policy, fallbacks first, never the one that gave the first 
 have stood in for the primary model). It is not told that verdict. Only when both find that it does not
 hold is it left out. When the second only lowers it, it is posted as a P2; when they disagree, or no
 other model answers, it stays as raised. A policy with one model leaves nothing out: such a finding is
-posted as a P2 with the reason. (Asked twice, one model repeats its own mistakes.)
+posted as a P2 with the reason, and so is one where two names of the policy turn out to be served by the
+same upstream model. (Asked twice, one model repeats its own mistakes.) Lowering a finding to a P2 takes
+one model: it stays on the pull request as a comment.
 
-**A finding is never lost by accident.** The service looks up every quote in the reviewed commit
-itself. A verdict without a quote that is really there, or with nothing but the finding's own quote, a run that read no code, failed or ran out of
+**A finding is never lost by accident.** The service looks up every quote, as whole lines, in the
+reviewed commit itself. A verdict without a quote that is really there, or with nothing but the finding's own quote, a run that read no code, failed or ran out of
 time, a missing or contradictory answer, a verdict that does not name the finding: the finding stays
 exactly as the agent raised it, and the review says so. The
 review body has a section **Blocking findings checked against the repository** with the counts and, in
