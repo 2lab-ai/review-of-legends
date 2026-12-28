@@ -17,6 +17,9 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 - Generated files, documentation and vendored dependencies are left out of the diff the agents
   read, and secret paths are left out of every prompt; every changed file the agents did not read in full is
   named on the review with its reason (see *Review scope*).
+- Every P0/P1 the agents raise is checked against the whole repository before it is posted: one that
+  the code contradicts is not posted, one whose impact is overstated becomes a P2 (see *Checking
+  blocking findings*).
 - Review comments are posted through the pull request review endpoint with `path`, `line`, and
   `side: RIGHT` on added lines. Findings on one line share a comment, a finding the bot already has
   an open thread for is not posted again, and outdated bot threads are resolved (see *Finding
@@ -280,6 +283,54 @@ not on an added line* (and still blocks approval and a required status), and any
 collapsed *N findings with no place on an added line* section (up to 20). The daemon log counts the
 findings placed by quoted code, moved to another file, placed by line, and left without a place.
 
+### Checking blocking findings
+
+Reviewer agents read the diff, with about three lines of context around each change, and cannot open
+a file. A P0/P1 therefore often rests on a guess about code nobody showed them. On one production
+release 44 of 55 P1 findings were closed as wrong; for 30 of them the answer was in code outside the
+diff, and the agents' confidence was the same for right and wrong ones.
+
+After the agents finish, each P0/P1 goes to one more model run that can open the repository at the
+reviewed commit. It answers with a verdict, a reason and quoted lines:
+
+- `confirmed` — posted as raised.
+- `overstated` — the observation holds, but something bounds the harm: posted as a P2 that says what.
+- `refuted` — the code does not do that, or it cannot be triggered: not posted.
+- `by_design` — it does, and a comment or document in the repository gives a reason that holds: not
+  posted. Never for a security hole or lost data.
+- `unsure` — posted as raised.
+
+**A finding is never lost by accident.** The service looks up every quote in the reviewed commit
+itself. A verdict without a quote that is really there, a run that fails or times out, a missing or
+contradictory answer: the finding stays exactly as the agent raised it, and the review says so. The
+review body has a section **Blocking findings checked against the repository** with the counts and, in
+a collapsed list, every finding that was not posted with its reason and `path:line`.
+
+**What it changes downstream.** The required status, the inline comments and the executive summary
+read the findings after the check. Two things still read them as raised: a thread the bot opened
+earlier is not resolved because the check left its finding out, and a pull request on which the check
+lowered or left out a P0/P1 is not approved automatically (*Auto-approve*, and the App's own
+`APPROVE`): a person decides.
+
+**What the model can read.** Three read-only tools (`read_file`, `search`, `list_files`) over the git
+objects of the reviewed commit: not the working tree, nothing outside the repository, no symlink
+target, and no secret path (see *Review scope*). It executes nothing. More of the repository reaches
+the model than with the diff alone; switch the check off where that is not wanted.
+
+Settings, `finding_check` in `config/reviewer.json` (an absent block or key is the default):
+
+- `enabled` (default `true`) — `false` posts every P0/P1 as raised.
+- `timeout_seconds` (default `1200`) — for one run. A run takes up to 4 findings; runs go in parallel,
+  up to `max_parallel_agents`.
+- `max_findings` (default `24`) — how many P0/P1 of one review are checked, P0 first; the rest stay as
+  raised.
+- `effort` (default `""`: the model policy's) — the effort of the check alone.
+
+The check runs on the review's model policy through `llm_runner`; with another runner (the Codex
+rollback) it does not run. A review without a P0/P1 runs nothing more than before. `rol doctor` prints
+whether it is on. Its model and tokens are the `finding-check` row of the progress comment's metadata,
+and are counted in the review's totals.
+
 ### Review scope
 
 The agents read the patches of the files in the review scope (`code_review_service/review_scope.py`).
@@ -304,7 +355,8 @@ Test files, `requirements.txt`, `CMakeLists.txt` and other code stay in. The ful
 `*.p12`, `*.pfx`, `*.jks`, `*.keystore` — by the file's name, or the name it was renamed from. No
 setting brings them back; the review names them. They are left out of every prompt the service
 builds: the diff and the repository rules (a `rules/**/*.md` file with such a name is skipped too).
-The default llmux runner reads nothing but that prompt. A runner that opens the checkout itself —
+The reviewer agents read nothing but that prompt, and the check of blocking findings refuses the same
+paths (*Checking blocking findings*). A runner that opens the checkout itself —
 the Codex rollback runner — can still read them; it is outside this guarantee.
 
 **Bringing files back** — `review_scope` in `config/reviewer.json`:
@@ -652,7 +704,8 @@ the account has write access.
 A review **passes** when all of these hold:
 
 - every agent selected for the repository returned a result (no quorum shortfall);
-- no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks;
+- no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks,
+  and so does one the check against the repository lowered or left out (*Checking blocking findings*);
 - no required agent failed its verdict;
 - **every changed file of the pull request was reviewed**: the agents read each one in full. Any
   file on the review's "not read in full" list blocks approval, whatever the reason: cut because
@@ -1160,6 +1213,8 @@ PR titles, bodies, and diffs are attacker-controlled. To make prompt-injection l
 - The default llmux runner makes exactly one kind of side effect: HTTP POSTs to the
   configured `--base-url`. It executes nothing from the PR checkout and reads nothing but
   `{prompt_file}`, so the agent process is read-only toward the repository by construction.
+  The check of blocking findings adds `--repo-dir`: read-only tools over the reviewed commit's git
+  objects, bounded in time, size and number of calls (*Checking blocking findings*).
   (The Codex rollback runner instead relies on `--sandbox read-only`,
   `--ignore-user-config`, and `--ignore-rules`.) Repository `./rules/**/*.md` files are
   still used because the service reads them from the clone and injects them into the

@@ -401,6 +401,18 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.review(self.reply(self.REFUTED))
         self.assertEqual({path for path, _ in self.evidence[0].raised}, {"src/firewall.py"})
 
+    def test_a_head_whose_p1_was_softened_is_approved_by_nobody_but_a_person(self) -> None:
+        approval = {"approval": {"enabled": True, "trusted_authors": ["x"]}}
+        reasons: list = []
+        with mock.patch.object(svc.approver, "settle", lambda **kwargs: reasons.append(kwargs["reasons"]) or ""):
+            for verdict in ("refuted", "overstated"):
+                _, status, client = self.review(self.reply({**self.REFUTED, "verdict": verdict}), **approval)
+                self.assertEqual((status, client.review_events), ("success", ["COMMENT"]), verdict)
+            _, _, client = self.review([(500, b"{}")], [], **approval)
+        self.assertEqual(client.review_events, ["APPROVE"], "nothing raised: approved as before")
+        softened = "a P0/P1 finding was raised that did not hold when checked against the repository"
+        self.assertEqual(reasons, [[softened], [softened], []])
+
     def test_an_overstated_p1_is_posted_as_a_p2(self) -> None:
         body, status, _ = self.review(self.reply({**self.REFUTED, "verdict": "overstated"}))
         self.assertEqual(status, "success")

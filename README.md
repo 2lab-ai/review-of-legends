@@ -2,11 +2,12 @@
 
 **A self-hosted code review bot that brings several specialist reviewers to every pull request.**
 
-Connect your own llmux accounts, choose GitHub repositories, and let the bot post actionable inline findings, a change outline, and an executive summary. Reviews run on your machine; the configured model provider receives the review prompts and diff.
+Connect your own llmux accounts, choose GitHub repositories, and let the bot post actionable inline findings, a change outline, and an executive summary. Reviews run on your machine; the configured model provider receives the review prompts, the diff and, when a P0/P1 finding is checked, the repository files that check reads.
 
 ## What it does today
 
 - **Seven review perspectives:** correctness, security, maintainability, tests, reliability, red-team, and simplification. Enable the optional server architect per repository.
+- **Blocking findings checked in the code:** reviewers read the diff; before a P0/P1 is posted, one more run opens the repository and leaves out what the code contradicts, with the lines that prove it.
 - **Reviews that follow the conversation:** merge findings on the same line, avoid repeating open findings, respect earlier answers, and tally feedback. Resolving outdated threads requires optional Contents write permission.
 - **A review scope that says what it skipped:** generated files, documentation and vendored dependencies stay out of the agents' diff unless a repository asks for them, secret files such as `.env` stay out of every prompt, and every review names the files no agent read — marked partial when the diff budget cut one.
 - **Visible progress:** a live PR comment reports each agent's progress; a visual outline explains the change and a separate summary synthesizes the results.
