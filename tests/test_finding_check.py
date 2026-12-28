@@ -528,6 +528,8 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.assertIn("Checking P0/P1 findings against the repository", "\n".join(client.progress_bodies))
         self.assertIn("finding-check", client.progress_bodies[-1])
         self.assertIn("reviewer agents + finding check", body)
+        self.assertIn("Models used: `m-1`, `m-2`", body)
+        self.assertIn("**finding-check**: model `m-1`, `m-2`", client.progress_bodies[-1])
 
     def test_leaving_a_finding_out_takes_a_second_model_that_was_not_told(self) -> None:
         for second, status, comments, text in (

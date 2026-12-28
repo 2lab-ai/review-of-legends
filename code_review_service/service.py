@@ -1624,9 +1624,9 @@ def llm_totals(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        model = entry.get("model")
-        if isinstance(model, str) and model and model not in models:
-            models.append(model)
+        for model in entry.get("models") or [entry.get("model")]:
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
         if entry.get("reused") is True:
             # A result kept from the previous attempt: its tokens were spent and
             # counted there, so adding them here would count them twice.
@@ -1715,7 +1715,7 @@ def build_llm_details(
         agent = progress_table_cell(entry.get("agent") or entry.get("id") or "?")
         bits: list[str] = []
         if entry.get("model"):
-            bits.append(f"model `{entry['model']}`")
+            bits.append("model " + ", ".join(f"`{model}`" for model in entry.get("models") or [entry["model"]]))
         if entry.get("response_model") and entry.get("response_model") != entry.get("model"):
             bits.append(f"upstream `{entry['response_model']}`")
         if entry.get("effort"):
@@ -5057,7 +5057,7 @@ def _check_batch(
 
 
 def merged_llm_fields(agent: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """One LLM row for several runs of ``agent``: tokens added up, the longest time, the first model that answered."""
+    """One LLM row for several runs of ``agent``: tokens added up, the longest time, every model that answered (``models``)."""
     rows = [row for row in rows if row]
     if not rows:
         return {}
@@ -5066,6 +5066,7 @@ def merged_llm_fields(agent: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         value = next((row[key] for row in rows if row.get(key)), None)
         if value:
             merged[key] = value
+    merged["models"] = list(dict.fromkeys(row["model"] for row in rows if row.get("model")))
     for key in LLM_TOTAL_KEYS:
         values = [row[key] for row in rows if _meta_int(row.get(key)) is not None]
         if values:
