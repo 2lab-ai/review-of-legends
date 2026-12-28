@@ -212,6 +212,7 @@ MAX_UNPLACED_SHOWN = 20
 UNPOSTED_BLOCKER_BODY_CHARS = 600
 # P0/P1 the check against the repository left out, listed in the body with the reason.
 MAX_CHECKED_OUT_SHOWN = 24
+MAX_CHECKED_OUT_CHARS = 15000
 MAX_FINDING_PATH_CHARS = 300
 MAX_FINDING_LINE = 10**7
 # A merged comment carries at most this many findings, so its header, entry and
@@ -4186,8 +4187,7 @@ Review standard:
 - You see the changed lines and about three lines around each change. The rest of these files, files
   this pull request does not change, configuration and libraries exist but are not shown. Code you do
   not see is not missing code. When a finding depends on what such code does, name that in "assumes";
-  leave "assumes" empty when the diff alone shows the failure. P0/P1 findings are checked against the
-  whole repository before they are posted.
+  leave "assumes" empty when the diff alone shows the failure.
 - A comment beside the code that gives the reason for a behaviour records a decision. Report that
   behaviour only when the reason is wrong, and say why it is; a security hole, lost data or corrupted
   data is reported whatever a comment says.
@@ -7079,6 +7079,7 @@ def finding_check_section(outcomes: list[finding_check.Outcome]) -> list[str]:
     lines.extend([
         "", "<details>", f"<summary>{len(out)} raised from the diff and not posted: the code decides otherwise</summary>", "",
     ])
+    shown = used = 0
     for item in out[:MAX_CHECKED_OUT_SHOWN]:
         raw = item.claim.raw
         priority = extract_priority(raw)
@@ -7088,13 +7089,18 @@ def finding_check_section(outcomes: list[finding_check.Outcome]) -> list[str]:
             line = 0
         finding = Finding(item.claim.agent, extract_finding_path(raw), line, "high", finding_title(raw), "", 0.0, priority)
         label = "documented decision" if item.verdict.kind == finding_check.BY_DESIGN else "not true of the code"
-        lines.append(
+        entry = (
             f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
             f"{html.escape(display_title(finding.title), quote=False)} — _{label}_: "
             f"{html.escape(item.verdict.reason, quote=False)} ({finding_check.places(item.verdict.evidence)})"
         )
-    if len(out) > MAX_CHECKED_OUT_SHOWN:
-        lines.append(f"- … and {len(out) - MAX_CHECKED_OUT_SHOWN} more in this run's artifacts")
+        if used + len(entry) > MAX_CHECKED_OUT_CHARS:
+            break
+        lines.append(entry)
+        used += len(entry)
+        shown += 1
+    if len(out) > shown:
+        lines.append(f"- … and {len(out) - shown} more in this run's artifacts")
     lines.extend(["", "</details>"])
     return lines
 

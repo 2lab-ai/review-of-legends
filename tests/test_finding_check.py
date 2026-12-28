@@ -474,6 +474,17 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.assertIn("more than 1 P0/P1 findings", body)
         self.assertIn("**P0** `src/firewall.py:7` (arch): two — _not true of the code_", body)
 
+    def test_the_list_of_what_was_left_out_is_bounded_and_counts_the_rest(self) -> None:
+        def outcomes(number: int, size: int) -> list:
+            verdict = fc.Verdict(fc.REFUTED, "r" * size, (("a.py", 1),))
+            return [fc.Outcome(claim(n, title=f"[P1] <details> {n}"), verdict) for n in range(1, number + 1)]
+
+        text = "\n".join(svc.finding_check_section(outcomes(60, 10)))
+        self.assertEqual(text.count("- **P1**"), svc.MAX_CHECKED_OUT_SHOWN)
+        self.assertIn(f"{60 - svc.MAX_CHECKED_OUT_SHOWN} more", text)
+        self.assertEqual(text.count("<details>"), 1, "a title cannot open an element")
+        self.assertLess(len("\n".join(svc.finding_check_section(outcomes(24, 3000)))), svc.MAX_CHECKED_OUT_CHARS + 1000)
+
     def test_nothing_runs_without_a_blocking_finding_or_when_it_is_off(self) -> None:
         p2 = {"path": "src/firewall.py", "line": 7, "priority": 2, "title": "[P2] small", "body": "b"}
         body, _, _ = self.review([(500, b"{}")], [p2])
