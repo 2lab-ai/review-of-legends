@@ -1,0 +1,473 @@
+"""P0/P1 findings are checked against the repository before they are posted.
+
+A production release (2026-12-23): 44 of 55 P1 findings were closed as wrong,
+30 of them because the answer was in code the diff did not show. These tests
+pin what the check may do (lower or leave out a finding, with evidence that is
+really in the reviewed commit) and what it may never do (lose a finding
+because a run failed, or because a model made its evidence up).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from code_review_service import approver
+from code_review_service import dashboard_execution as dx
+from code_review_service import finding_check as fc
+from code_review_service import repo_tools
+from code_review_service import service as svc
+from tests import test_llm_runner as tlr
+from tests.shipped_config import load_shipped_config
+from tests.test_dashboard_integration import FakeStore
+from tests.test_required_agents import _config, _write_config
+from tests.test_required_status import _StatusClient
+
+RUNNER = ROOT / "code_review_service" / "llm_runner.py"
+FIREWALL = """def country_rules(rules):
+    # Only country rules go in here; address rules are sent on their own.
+    return [rule for rule in rules if rule.kind == "country"]
+
+
+def save(mode, rules):
+    payload = country_rules(rules)
+    send(mode, payload)
+"""
+
+
+def git(repo: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    out = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    return out.stdout.strip()
+
+
+def make_repo(root: Path, files: dict) -> str:
+    """A repository with ``files`` in one commit; its full id."""
+    root.mkdir(parents=True, exist_ok=True)
+    git(root, "init", "-q")
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+    git(root, "add", "-A", "-f")
+    git(root, "commit", "-q", "-m", "x")
+    return git(root, "rev-parse", "HEAD")
+
+
+class RepoToolsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo"
+        outside = Path(self.tmp.name) / "outside.txt"
+        outside.write_text("OUTSIDE", encoding="utf-8")
+        self.root.mkdir()
+        os.symlink(str(outside), str(self.root / "link.txt"))
+        self.commit = make_repo(self.root, {
+            "src/firewall.py": FIREWALL,
+            "src/deep/Service.cs": "class Service { int Total(int a) { return a; } }\n",
+            "config/.env": "TOKEN=country-secret\n",
+            "logo.bin": b"\0\1\2country",
+            "long.txt": "".join(f"row {n}\n" for n in range(1, 1001)),
+        })
+        self.tools = repo_tools.RepoTools(self.root, self.commit)
+
+    def test_reads_a_range_with_line_numbers_and_says_how_long_the_file_is(self) -> None:
+        text, failed = self.tools.call("read_file", {"path": "src/firewall.py", "start_line": 2, "end_line": 3})
+        self.assertFalse(failed)
+        self.assertEqual(text.splitlines()[0], "src/firewall.py, lines 2-3 of 8")
+        self.assertIn('3\t    return [rule for rule in rules if rule.kind == "country"]', text)
+        text, _ = self.tools.call("read_file", {"path": "long.txt"})
+        self.assertIn(f"lines 1-{repo_tools.MAX_READ_LINES} of 1000", text)
+
+    def test_reads_the_commit_and_not_the_working_tree(self) -> None:
+        (self.root / "src/firewall.py").write_text("changed on disk\n", encoding="utf-8")
+        self.assertIn("country_rules", self.tools.call("read_file", {"path": "src/firewall.py"})[0])
+        self.assertEqual(self.tools.call("search", {"pattern": "changed on disk"}), ("no matches", False))
+
+    def test_nothing_outside_the_repository_and_no_secret_path_is_read(self) -> None:
+        for path in ("../outside.txt", "/etc/hosts", str(self.root / "src/firewall.py"), "", "src", "logo.bin", "nope.py"):
+            _, failed = self.tools.call("read_file", {"path": path})
+            self.assertTrue(failed, path)
+        self.assertNotIn("OUTSIDE", self.tools.call("read_file", {"path": "link.txt"})[0])
+        text, failed = self.tools.call("read_file", {"path": "config/.env"})
+        self.assertTrue(failed)
+        self.assertNotIn("country-secret", text)
+        self.assertNotIn("country-secret", self.tools.call("search", {"pattern": "country"})[0])
+        self.assertNotIn(".env", self.tools.call("list_files", {"glob": "**"})[0])
+
+    def test_search_is_plain_text_unless_asked_and_takes_the_usual_classes(self) -> None:
+        text, _ = self.tools.call("search", {"pattern": "country_rules(rules)"})
+        self.assertEqual([line.split(": ")[0] for line in text.splitlines()], ["src/firewall.py:1", "src/firewall.py:7"])
+        text, _ = self.tools.call("search", {"pattern": r"\bint\s+Total\(\w+ a\)", "regex": True, "glob": "src/**/*.cs"})
+        self.assertTrue(text.startswith("src/deep/Service.cs:1: "), text)
+        self.assertEqual(self.tools.call("search", {"pattern": "Total", "glob": "*.py"})[0], "no matches")
+        self.assertTrue(self.tools.call("search", {"pattern": "(", "regex": True})[1])
+
+    def test_what_a_model_sends_never_raises(self) -> None:
+        for name, args in (("rm", {}), ("read_file", None), ("read_file", {"path": 3}), ("search", {"pattern": "a\nb"}),
+                           ("search", {"pattern": "-O/tmp/x"}), ("list_files", {"glob": "*" * 40}), ("list_files", {}),
+                           ("read_file", {"path": "long.txt", "start_line": float("inf")}),
+                           ("read_file", {"path": "long.txt", "start_line": 5000}), ("search", {"pattern": "x", "glob": 7})):
+            text, _ = self.tools.call(name, args)
+            self.assertIsInstance(text, str)
+
+    def test_a_conversation_has_a_reading_budget(self) -> None:
+        tools = repo_tools.RepoTools(self.root, self.commit, max_total_chars=100)
+        self.assertFalse(tools.call("read_file", {"path": "long.txt"})[1])
+        text, failed = tools.call("read_file", {"path": "long.txt"})
+        self.assertTrue(failed)
+        self.assertIn("answer now", text)
+        tools.reset()
+        self.assertFalse(tools.call("read_file", {"path": "long.txt"})[1])
+
+    def test_a_commit_must_be_a_full_id(self) -> None:
+        for commit in ("HEAD", "--output=x", self.commit[:12], ""):
+            with self.assertRaises(ValueError):
+                repo_tools.RepoTools(self.root, commit)
+
+
+def tool_turn(*calls: tuple, usage: dict | None = None) -> bytes:
+    return json.dumps({
+        "type": "message", "stop_reason": "tool_use", "usage": usage or {"input_tokens": 10, "output_tokens": 1},
+        "content": [{"type": "thinking", "thinking": "hm", "signature": "s"}] + [
+            {"type": "tool_use", "id": f"t{n}", "name": name, "input": args} for n, (name, args) in enumerate(calls)],
+    }).encode("utf-8")
+
+
+def answer(text: str) -> bytes:
+    return json.dumps({
+        "type": "message", "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 2},
+        "content": [{"type": "text", "text": text}],
+    }).encode("utf-8")
+
+
+class RunnerToolsTest(tlr._RunnerCase):
+    """llm_runner --repo-dir: the model reads the repository, then answers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.commit = make_repo(self.repo, {"src/firewall.py": FIREWALL})
+        self.meta_file = Path(self.tmp.name) / "meta.json"
+        self.flags = ["--repo-dir", str(self.repo), "--repo-commit", self.commit, "--output-contract", "json",
+                      "--meta-file", str(self.meta_file)]
+
+    def test_the_model_gets_what_it_asks_for_and_its_answer_is_written(self) -> None:
+        tlr._Handler.script = [
+            (200, tool_turn(("read_file", {"path": "src/firewall.py"}), ("search", {"pattern": "nowhere"}))),
+            (200, answer('{"verdicts": []}')),
+        ]
+        self.assertEqual(self._run(self.flags), 0)
+        self.assertEqual(self.response_file.read_text(encoding="utf-8"), '{"verdicts": []}')
+        first, second = tlr._Handler.requests
+        self.assertEqual([tool["name"] for tool in first["tools"]], ["read_file", "search", "list_files"])
+        # The model's own turn goes back whole, thinking included, then one result per call.
+        self.assertEqual(second["messages"][1]["content"][0]["type"], "thinking")
+        results = second["messages"][2]["content"]
+        self.assertEqual([item["tool_use_id"] for item in results], ["t0", "t1"])
+        self.assertIn("country_rules", results[0]["content"])
+        meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
+        self.assertEqual(meta["usage"], {"input_tokens": 30, "output_tokens": 3})
+        self.assertEqual(meta["tool_calls"], 2)
+
+    def test_without_the_flag_no_tool_is_offered(self) -> None:
+        tlr._Handler.script = [(200, answer('{"a": 1}'))]
+        self.assertEqual(self._run(), 0)
+        self.assertNotIn("tools", tlr._Handler.requests[0])
+
+    def test_a_model_that_only_reads_is_told_to_answer_and_then_given_up_on(self) -> None:
+        tlr._Handler.script = [(200, tool_turn(("list_files", {"glob": "**"})))]
+        self.assertNotEqual(self._run(self.flags + ["--max-tool-turns", "2", "--attempts", "1"]), 0)
+        last = tlr._Handler.requests[3]["messages"][-1]["content"][0]
+        self.assertIn("answer now", last["content"])
+        self.assertTrue(last["is_error"])
+        # 2 turns of calls and 2 to answer, on each of the two models.
+        self.assertEqual(len(tlr._Handler.requests), 8)
+        self.assertFalse(self.response_file.exists())
+
+    def test_prose_after_reading_is_nudged_inside_the_same_conversation(self) -> None:
+        tlr._Handler.script = [
+            (200, tool_turn(("read_file", {"path": "src/firewall.py"}))),
+            (200, answer("The rule holds.")),
+            (200, answer('{"verdicts": []}')),
+        ]
+        self.assertEqual(self._run(self.flags), 0)
+        nudged = tlr._Handler.requests[2]["messages"]
+        self.assertIn("country_rules", nudged[2]["content"][0]["content"])
+        self.assertIn("exactly one JSON object", nudged[-1]["content"])
+        self.assertNotIn("You have no tools", nudged[-1]["content"])
+
+    def test_a_bad_commit_fails_the_run_before_any_request(self) -> None:
+        flags = [self.commit[:7] if item == self.commit else item for item in self.flags]
+        self.assertNotEqual(self._run(flags), 0)
+        self.assertEqual(tlr._Handler.requests, [])
+
+
+def claim(number: int = 1, **raw) -> fc.Claim:
+    return fc.Claim(number, 0, number - 1, "arch", {"path": "src/firewall.py", "line": 7, "priority": 1, "title": "[P1] t", "body": "b", **raw})
+
+
+class VerdictTest(unittest.TestCase):
+    QUOTE = 'return [rule for rule in rules if rule.kind == "country"]'
+
+    def read(self, *items: dict, claims: int = 1) -> dict:
+        texts = {"src/firewall.py": FIREWALL}
+        return fc.read_verdicts({"verdicts": list(items)}, [claim(n) for n in range(1, claims + 1)], texts.get)
+
+    def verdict(self, kind: str, quote: str = QUOTE, path: str = "src/firewall.py", **more) -> dict:
+        return {"id": 1, "verdict": kind, "reason": "only country rules", "evidence": [{"path": path, "quote": quote}], **more}
+
+    def test_evidence_in_the_file_carries_the_verdict_and_gets_its_real_line(self) -> None:
+        for kind in ("refuted", "overstated", "by_design"):
+            found = self.read(self.verdict(kind))[1]
+            self.assertEqual((found.kind, found.evidence), (kind, (("src/firewall.py", 3),)))
+
+    def test_spacing_line_numbers_and_diff_marks_do_not_matter(self) -> None:
+        for quote in ("7\t    payload = country_rules(rules)\n8\t    send(mode, payload)",
+                      "+    payload = country_rules(rules)\n+    send(mode, payload)",
+                      "payload  = country_rules(rules)"):
+            self.assertEqual(self.read(self.verdict("refuted", quote))[1].evidence, (("src/firewall.py", 7),), quote)
+
+    def test_without_evidence_in_the_code_the_finding_stays(self) -> None:
+        for item in (
+            self.verdict("refuted", "return rules  # every kind of rule"),   # made up
+            self.verdict("refuted", path="src/other.py"),                     # no such file
+            self.verdict("refuted", "rules"),                                 # shows nothing
+            {"id": 1, "verdict": "refuted", "reason": "trust me"},
+            self.verdict("refuted", reason=""),
+            self.verdict("by_design", "x" * 20),
+        ):
+            self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
+
+    def test_a_missing_malformed_or_contradictory_answer_is_unsure(self) -> None:
+        self.assertEqual(self.read(self.verdict("refuted"), claims=2)[2].kind, fc.UNSURE)
+        self.assertEqual(self.read(self.verdict("refuted"), self.verdict("confirmed"))[1].kind, fc.UNSURE)
+        for item in ("x", {"id": [1]}, {"id": True, "verdict": "refuted"}, self.verdict("fixed"), {"id": 9, "verdict": "refuted"}):
+            self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
+        for whole in (None, [], {"verdicts": 3}):
+            self.assertEqual(fc.read_verdicts(whole, [claim()], lambda path: None)[1].kind, fc.UNSURE)
+
+    def test_apply_lowers_and_leaves_out_and_touches_nothing_else(self) -> None:
+        p2 = {"path": "x.py", "priority": 2, "title": "[P2] c", "body": "b"}
+        results = [{"agent": "arch", "findings": [claim(1).raw, claim(2).raw, claim(3).raw, p2]}, {"agent": "a", "findings": []}]
+        claims = fc.collect(results, svc.raw_finding_is_p0_p1)
+        self.assertEqual([item.id for item in claims], [1, 2, 3])
+        checked, outcomes = fc.apply(results, claims, {
+            1: fc.Verdict(fc.OVERSTATED, "a <b>limit</b> holds", (("src/firewall.py", 3),)),
+            2: fc.Verdict(fc.REFUTED, "no", (("src/firewall.py", 3),)),
+        }, svc.strip_priority_prefix)
+        lowered, kept, other = checked[0]["findings"]
+        self.assertEqual((lowered["priority"], lowered["severity"], lowered["title"]), (2, "medium", "[P2] t"))
+        self.assertIn("`src/firewall.py:3`", lowered["body"])
+        self.assertNotIn("<b>", lowered["body"])
+        self.assertIs(kept, results[0]["findings"][2])
+        self.assertIs(other, p2)
+        self.assertIs(checked[1], results[1])
+        self.assertEqual(len(results[0]["findings"]), 4)
+        self.assertEqual(checked[0]["finding_check"], {"lowered": 1, "removed": 1})
+        self.assertEqual([item.verdict.kind for item in outcomes], [fc.OVERSTATED, fc.REFUTED, fc.UNSURE])
+
+    def test_claims_about_one_file_are_checked_together(self) -> None:
+        claims = [claim(n, path=path) for n, path in enumerate(["b.py", "a.py", "b.py", "a.py", "c.py"], start=1)]
+        self.assertEqual([[item.id for item in group] for group in fc.batches(claims, 2)], [[2, 4], [1, 3], [5]])
+
+
+class ConfigTest(unittest.TestCase):
+    def test_an_absent_block_is_on_and_a_malformed_one_is_refused(self) -> None:
+        self.assertTrue(fc.settings({})["enabled"])
+        self.assertTrue(fc.settings(load_shipped_config())["enabled"])
+        fc.validate({}, svc.MODEL_EFFORTS)
+        fc.validate({"finding_check": {"_comment": "x", "enabled": False, "effort": "high"}}, svc.MODEL_EFFORTS)
+        for block in ([], {"enabled": "yes"}, {"timeout_seconds": 0}, {"max_findings": True}, {"effort": "huge"}, {"enabld": True}):
+            with self.assertRaises(ValueError, msg=block):
+                fc.validate({"finding_check": block}, svc.MODEL_EFFORTS)
+
+    def test_it_runs_only_with_the_runner_that_has_the_tools(self) -> None:
+        policy = {"model": "m"}
+        shipped = load_shipped_config()
+        self.assertTrue(svc.finding_check_runs(shipped, policy))
+        self.assertFalse(svc.finding_check_runs({**shipped, "finding_check": {"enabled": False}}, policy))
+        self.assertFalse(svc.finding_check_runs({"agent_runner": {"command": ["codex", "exec"]}}, policy))
+        self.assertFalse(svc.finding_check_runs({}, policy))
+
+    def test_a_softened_blocker_is_not_approved_without_a_person(self) -> None:
+        base = {"all_agents_succeeded": True, "required_failed": False, "not_read": []}
+        self.assertEqual(approver.blockers(**base, blocking_findings=False), [])
+        self.assertEqual(len(approver.blockers(**base, blocking_findings=False, softened_findings=True)), 1)
+        self.assertEqual(approver.blockers(**base, blocking_findings=True, softened_findings=True), ["a P0/P1 finding"])
+
+
+class ReviewPrCheckTest(unittest.TestCase):
+    """review_pr with the real runner, a real git clone and a fake model behind HTTP."""
+
+    REFUTED = {"id": 1, "verdict": "refuted", "reason": "Address rules never enter this list.",
+               "evidence": [{"path": "src/firewall.py", "quote": VerdictTest.QUOTE}]}
+
+    def setUp(self) -> None:
+        tlr._Handler.script, tlr._Handler.requests, tlr._Handler.extra_headers = [], [], {}
+        tlr._Handler.delays, tlr._Handler.short_write = [], False
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), tlr._Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def review(self, script: list, findings: list | None = None, **config_more) -> tuple:
+        tlr._Handler.script = script
+        findings = findings if findings is not None else [
+            {"path": "src/firewall.py", "line": 7, "existing_code": "    payload = country_rules(rules)", "priority": 1,
+             "title": "[P1] Other firewall rules are lost", "body": "Saving the mode drops address rules.", "confidence": 0.98}]
+        client = _StatusClient()
+        self.comments: list = []
+        create = client.create_review
+        client.create_review = lambda n, sha, body, comments, event="COMMENT": (
+            self.comments.extend(comments), create(n, sha, body, comments, event=event))[1]
+        client.list_files = lambda number: [{
+            "filename": "src/firewall.py", "status": "modified", "additions": 1, "deletions": 0, "changes": 1,
+            "patch": "@@ -6,2 +6,3 @@\n def save(mode, rules):\n+    payload = country_rules(rules)\n     send(mode, payload)\n"}]
+        self.evidence: list = []
+        plan = svc.plan_review_threads
+
+        def spy(*args, **kwargs):
+            self.evidence.append(kwargs["evidence"])
+            return plan(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            commit = make_repo(origin, {"src/firewall.py": FIREWALL})
+            config = _config(Path(tmp) / "work")
+            config.update({
+                "model_policy": {"model": "m-1", "effort": "low", "fallback_models": []},
+                "agent_runner": {"command": [
+                    sys.executable, str(RUNNER), "--prompt-file", "{prompt_file}", "--response-file", "{response_file}",
+                    "--meta-file", "{meta_file}", "--base-url", f"http://127.0.0.1:{self.server.server_address[1]}",
+                    "{model_policy_args}", "--output-contract", "{output_contract}", "--attempts", "1"]},
+                **config_more,
+            })
+            (Path(tmp) / "config").mkdir()
+            config_path = _write_config(Path(tmp) / "config", {**config, "repositories": ["owner/repo"]})
+            pr = {"number": 3, "head": {"sha": commit}, "base": {"sha": commit, "ref": "main"}, "title": "t", "body": "",
+                  "user": {"login": "x"}}
+            store = FakeStore()
+            with mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {
+                    "agent": agent["id"], "summary": "ok", "overall_correctness": "patch is incorrect" if agent["id"] == "arch" else "",
+                    "findings": findings if agent["id"] == "arch" else []}), \
+                 mock.patch.object(svc, "clone_pr_source",
+                                   lambda repo, n, h, run_dir, **kw: git(Path(tmp), "clone", "-q", str(origin), str(run_dir))), \
+                 mock.patch.object(svc, "plan_review_threads", spy), \
+                 mock.patch.object(svc, "load_repository_rules", lambda *a, **k: ""):
+                self.assertTrue(svc.review_pr(client, config, config_path, pr, {"reviewed": {}},
+                                              recorder=dx.DashboardRecorder(store, logger=lambda message: None)))
+        self.run_row = next(iter(store.runs.values()))
+        return client.review_bodies[-1], [state for _, state, _, _ in client.statuses][-1], client
+
+    def reply(self, *verdicts: dict) -> list:
+        return [(200, tool_turn(("read_file", {"path": "src/firewall.py"}))), (200, answer(json.dumps({"verdicts": list(verdicts)})))]
+
+    def test_a_refuted_p1_neither_fails_the_check_nor_reaches_the_author_but_is_listed(self) -> None:
+        body, status, client = self.review(self.reply(self.REFUTED))
+        self.assertEqual(status, "success")
+        self.assertEqual(self.comments, [])
+        self.assertIn("1 P0/P1 finding checked against the repository: 1 not true of the code.", body)
+        self.assertIn("Address rules never enter this list. (`src/firewall.py:3`)", body)
+        self.assertIn("Other firewall rules are lost", body)
+        self.assertNotIn("### Findings", body)
+        self.assertIn('patch is correct (no P0/P1 finding left after the check; the agent wrote "patch is incorrect")', body)
+        # The checker was given the finding and the file, not only the diff.
+        self.assertIn("Saving the mode drops address rules.", tlr._Handler.requests[0]["messages"][0]["content"])
+        self.assertIn("Checking P0/P1 findings against the repository", "\n".join(client.progress_bodies))
+        self.assertIn("finding-check", client.progress_bodies[-1])
+        self.assertIn("reviewer agents + finding check", body)
+
+    def test_a_refuted_finding_still_counts_as_raised_for_earlier_threads(self) -> None:
+        self.review(self.reply(self.REFUTED))
+        self.assertEqual({path for path, _ in self.evidence[0].raised}, {"src/firewall.py"})
+
+    def test_an_overstated_p1_is_posted_as_a_p2(self) -> None:
+        body, status, _ = self.review(self.reply({**self.REFUTED, "verdict": "overstated"}))
+        self.assertEqual(status, "success")
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("P2", self.comments[0]["body"])
+        self.assertIn("Lowered to P2 after a check against the repository", self.comments[0]["body"])
+        self.assertIn("1 lowered to P2", body)
+
+    def test_a_confirmed_p1_blocks_as_before(self) -> None:
+        body, status, _ = self.review(self.reply({"id": 1, "verdict": "confirmed", "reason": "it does"}))
+        self.assertEqual(status, "failure")
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("1 confirmed", body)
+
+    def test_whatever_goes_wrong_the_p1_stays(self) -> None:
+        made_up = {**self.REFUTED, "evidence": [{"path": "src/firewall.py", "quote": "return rules  # all kinds of rules"}]}
+        for name, script in {
+            "the model is down": [(500, b'{"type":"error","error":{"type":"api_error","message":"down"}}')],
+            "prose": [(200, answer("I think it is fine."))],
+            "another shape": [(200, answer('{"ok": true}'))],
+            "made-up evidence": self.reply(made_up),
+        }.items():
+            with self.subTest(name):
+                body, status, _ = self.review(script)
+                self.assertEqual(status, "failure")
+                self.assertEqual(len(self.comments), 1)
+                self.assertIn("could not be decided and stay as raised", body)
+
+    def test_a_crash_inside_the_check_does_not_cost_the_review(self) -> None:
+        with mock.patch.object(svc.finding_check, "batches", side_effect=RuntimeError("boom")):
+            body, status, _ = self.review(self.reply(self.REFUTED))
+        self.assertEqual((status, len(self.comments)), ("failure", 1))
+        self.assertIn("could not be decided", body)
+
+    def test_past_the_limit_findings_stay_and_a_p0_is_checked_first(self) -> None:
+        p1 = {"path": "src/firewall.py", "line": 7, "priority": 1, "title": "[P1] one", "body": "b"}
+        body, status, _ = self.review(self.reply({**self.REFUTED, "id": 2}), [p1, {**p1, "priority": 0, "title": "[P0] two"}],
+                                      finding_check={"max_findings": 1})
+        self.assertEqual(status, "failure")
+        self.assertIn("more than 1 P0/P1 findings", body)
+        self.assertIn("**P0** `src/firewall.py:7` (arch): two — _not true of the code_", body)
+
+    def test_nothing_runs_without_a_blocking_finding_or_when_it_is_off(self) -> None:
+        p2 = {"path": "src/firewall.py", "line": 7, "priority": 2, "title": "[P2] small", "body": "b"}
+        body, _, _ = self.review([(500, b"{}")], [p2])
+        self.assertNotIn("checked against the repository", body)
+        body, status, _ = self.review([(500, b"{}")], finding_check={"enabled": False})
+        self.assertEqual(status, "failure")
+        self.assertNotIn("checked against the repository", body)
+        self.assertEqual(tlr._Handler.requests, [])
+
+
+class ReviewerPromptTest(unittest.TestCase):
+    def test_reviewers_are_told_what_they_do_not_see(self) -> None:
+        prompt = svc.render_prompt("o/r", {"number": 1}, [], "diff", "focus")
+        self.assertIn('"assumes"', prompt)
+        self.assertIn("Code you do\n  not see is not missing code.", prompt)
+        self.assertIn("records a decision", prompt)
+
+    def test_the_summary_is_told_which_findings_did_not_hold(self) -> None:
+        outcome = fc.Outcome(claim(1, title="[P1] Rules are lost"), fc.Verdict(fc.REFUTED, "They are not.", (("a", 1),)))
+        plain = svc.render_summary_prompt("o/r", {"number": 1}, [], [], [], "s")
+        told = svc.render_summary_prompt("o/r", {"number": 1}, [], [], [], "s", checked_out=[outcome])
+        self.assertNotIn("did not hold", plain)
+        self.assertIn("Rules are lost", told)
+        self.assertIn("do not list them as open", told)
+
+
+if __name__ == "__main__":
+    unittest.main()
