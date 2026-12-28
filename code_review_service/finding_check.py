@@ -144,10 +144,15 @@ def _named_files_diff(claims: Sequence[Claim], files: Sequence[Dict[str, Any]]) 
 
 
 def render_prompt(repo: str, pr: Dict[str, Any], claims: Sequence[Claim], files: Sequence[Dict[str, Any]]) -> str:
-    """The prompt of one checking run over ``claims``."""
+    """The prompt of one checking run over ``claims``, numbered by their place in it.
+
+    Not by ``Claim.id``: given ids 2, 1, 3 a model numbered its verdicts 1, 2, 3
+    in the order it read the findings, and two of them landed on each other's
+    finding. read_verdicts counts the same way, and checks the title besides.
+    """
     listed = [
         {
-            "id": claim.id,
+            "id": number,
             "path": claim.raw.get("path"),
             "line": claim.raw.get("line"),
             "existing_code": claim.raw.get("existing_code"),
@@ -155,7 +160,7 @@ def render_prompt(repo: str, pr: Dict[str, Any], claims: Sequence[Claim], files:
             "body": claim.raw.get("body"),
             "assumes": claim.raw.get("assumes") or "",
         }
-        for claim in claims
+        for number, claim in enumerate(claims, start=1)
     ]
     return f"""You check code review findings before they are posted on a pull request.
 
@@ -222,6 +227,7 @@ Answer with only this JSON object, one verdict per finding id:
   "verdicts": [
     {{
       "id": 1,
+      "title": "the title of that finding, copied",
       "trigger": "what starts the failure, and what you opened to see whether it can happen here",
       "verdict": "confirmed|overstated|refuted|by_design|unsure",
       "reason": "one or two plain sentences for the author: what the code really does",
@@ -239,6 +245,12 @@ _DIFF_PLUS = re.compile(r"^\+", re.MULTILINE)
 
 def _squeeze(text: str) -> str:
     return " ".join(text.split())
+
+
+def _title_key(title: Any) -> str:
+    """A title to compare: letters and digits only, no priority prefix, since a model tidies the rest."""
+    text = re.sub(r"^\s*\[?P\d\]?", "", str(title or ""))
+    return "".join(char for char in text.lower() if char.isalnum())
 
 
 def find_quote(text: str, quote: str) -> Optional[int]:
@@ -276,18 +288,21 @@ def read_verdicts(
     ``file_text`` gives a file's text at the reviewed commit, or None. A claim
     the answer leaves out, names twice with different verdicts, or softens
     without a quote that is really there comes back UNSURE, with the reason.
+    So does one whose verdict does not repeat its title: it may have been
+    meant for another finding.
     """
     found: Dict[int, Verdict] = {}
     listed = answer.get("verdicts") if isinstance(answer, dict) else None
-    ids = {claim.id for claim in claims}
+    by_number = dict(enumerate(claims, start=1))
     for item in listed if isinstance(listed, list) else []:
         if not isinstance(item, dict):
             continue
-        claim_id = item.get("id")
-        if isinstance(claim_id, str) and claim_id.strip().isdigit():
-            claim_id = int(claim_id)
-        if isinstance(claim_id, bool) or not isinstance(claim_id, int) or claim_id not in ids:
+        number = item.get("id")
+        if isinstance(number, str) and number.strip().isdigit():
+            number = int(number)
+        if isinstance(number, bool) or not isinstance(number, int) or number not in by_number:
             continue
+        claim_id = by_number[number].id
         kind = str(item.get("verdict") or "").strip().lower()
         if kind not in VERDICTS:
             continue
@@ -301,7 +316,9 @@ def read_verdicts(
             line = find_quote(text, quote) if text is not None else None
             if line is not None and (path, line) not in evidence:
                 evidence.append((path, line))
-        if kind in SOFTENING and not (evidence and reason):
+        if _title_key(item.get("title")) != _title_key(by_number[number].raw.get("title")):
+            verdict = Verdict(UNSURE, "the check's answer does not name this finding")
+        elif kind in SOFTENING and not (evidence and reason):
             verdict = Verdict(UNSURE, "the check gave no evidence that is in the code")
         else:
             verdict = Verdict(kind, reason, tuple(evidence))

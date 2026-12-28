@@ -18,6 +18,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -229,12 +230,12 @@ def claim(number: int = 1, **raw) -> fc.Claim:
 class VerdictTest(unittest.TestCase):
     QUOTE = 'return [rule for rule in rules if rule.kind == "country"]'
 
-    def read(self, *items: dict, claims: int = 1) -> dict:
+    def read(self, *items: Any, claims: int = 1) -> dict:
         texts = {"src/firewall.py": FIREWALL}
         return fc.read_verdicts({"verdicts": list(items)}, [claim(n) for n in range(1, claims + 1)], texts.get)
 
     def verdict(self, kind: str, quote: str = QUOTE, path: str = "src/firewall.py", **more) -> dict:
-        return {"id": 1, "verdict": kind, "reason": "only country rules", "evidence": [{"path": path, "quote": quote}], **more}
+        return {"id": 1, "title": "t", "verdict": kind, "reason": "only country rules", "evidence": [{"path": path, "quote": quote}], **more}
 
     def test_evidence_in_the_file_carries_the_verdict_and_gets_its_real_line(self) -> None:
         for kind in ("refuted", "overstated", "by_design"):
@@ -252,16 +253,33 @@ class VerdictTest(unittest.TestCase):
             self.verdict("refuted", "return rules  # every kind of rule"),   # made up
             self.verdict("refuted", path="src/other.py"),                     # no such file
             self.verdict("refuted", "rules"),                                 # shows nothing
-            {"id": 1, "verdict": "refuted", "reason": "trust me"},
+            {"id": 1, "title": "t", "verdict": "refuted", "reason": "trust me"},
             self.verdict("refuted", reason=""),
             self.verdict("by_design", "x" * 20),
         ):
             self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
 
+    def test_a_verdict_never_lands_on_another_finding(self) -> None:
+        """Seen on real findings: listed as 2, 1 (sorted by file), answered as 1, 2."""
+        first, second = claim(1, path="z.py", title="[P1] Keep the other rules"), claim(2, title="[P1] Hide it on Free plans")
+        group = fc.batches([first, second])[0]
+        self.assertEqual([item.id for item in group], [2, 1])
+        prompt = fc.render_prompt("o/r", {"number": 1}, group, [])
+        listed = json.loads(prompt[prompt.index("Findings:\n") + 10:prompt.index("\n\nDiff of the files")])
+        self.assertEqual([(item["id"], item["title"]) for item in listed],
+                         [(1, "[P1] Hide it on Free plans"), (2, "[P1] Keep the other rules")])
+        texts = {"src/firewall.py": FIREWALL}
+        good = self.verdict("refuted", title="Hide it on free plans.")
+        found = fc.read_verdicts({"verdicts": [good]}, group, texts.get)
+        self.assertEqual((found[2].kind, found[1].kind), (fc.REFUTED, fc.UNSURE))
+        for title in ("[P1] Keep the other rules", "", None):
+            found = fc.read_verdicts({"verdicts": [{**good, "title": title}]}, group, texts.get)
+            self.assertEqual({item.kind for item in found.values()}, {fc.UNSURE}, title)
+
     def test_a_missing_malformed_or_contradictory_answer_is_unsure(self) -> None:
         self.assertEqual(self.read(self.verdict("refuted"), claims=2)[2].kind, fc.UNSURE)
         self.assertEqual(self.read(self.verdict("refuted"), self.verdict("confirmed"))[1].kind, fc.UNSURE)
-        for item in ("x", {"id": [1]}, {"id": True, "verdict": "refuted"}, self.verdict("fixed"), {"id": 9, "verdict": "refuted"}):
+        for item in ("x", {"id": [1]}, {"id": True, "verdict": "refuted"}, self.verdict("fixed"), {"id": 9, "title": "t", "verdict": "refuted"}):
             self.assertEqual(self.read(item)[1].kind, fc.UNSURE, item)
         for whole in (None, [], {"verdicts": 3}):
             self.assertEqual(fc.read_verdicts(whole, [claim()], lambda path: None)[1].kind, fc.UNSURE)
@@ -319,7 +337,7 @@ class ConfigTest(unittest.TestCase):
 class ReviewPrCheckTest(unittest.TestCase):
     """review_pr with the real runner, a real git clone and a fake model behind HTTP."""
 
-    REFUTED = {"id": 1, "verdict": "refuted", "reason": "Address rules never enter this list.",
+    REFUTED = {"id": 1, "title": "Other firewall rules are lost", "verdict": "refuted", "reason": "Address rules never enter this list.",
                "evidence": [{"path": "src/firewall.py", "quote": VerdictTest.QUOTE}]}
 
     def setUp(self) -> None:
@@ -422,7 +440,7 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.assertIn("1 lowered to P2", body)
 
     def test_a_confirmed_p1_blocks_as_before(self) -> None:
-        body, status, _ = self.review(self.reply({"id": 1, "verdict": "confirmed", "reason": "it does"}))
+        body, status, _ = self.review(self.reply({**self.REFUTED, "verdict": "confirmed", "evidence": []}))
         self.assertEqual(status, "failure")
         self.assertEqual(len(self.comments), 1)
         self.assertIn("1 confirmed", body)
@@ -449,7 +467,7 @@ class ReviewPrCheckTest(unittest.TestCase):
 
     def test_past_the_limit_findings_stay_and_a_p0_is_checked_first(self) -> None:
         p1 = {"path": "src/firewall.py", "line": 7, "priority": 1, "title": "[P1] one", "body": "b"}
-        body, status, _ = self.review(self.reply({**self.REFUTED, "id": 2}), [p1, {**p1, "priority": 0, "title": "[P0] two"}],
+        body, status, _ = self.review(self.reply({**self.REFUTED, "title": "two"}), [p1, {**p1, "priority": 0, "title": "[P0] two"}],
                                       finding_check={"max_findings": 1})
         self.assertEqual(status, "failure")
         self.assertIn("more than 1 P0/P1 findings", body)
