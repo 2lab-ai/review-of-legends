@@ -200,7 +200,7 @@ class RunnerToolsTest(tlr._RunnerCase):
         self.assertIn("country_rules", results[0]["content"])
         meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
         self.assertEqual(meta["usage"], {"input_tokens": 30, "output_tokens": 3})
-        self.assertEqual((meta["tool_calls"], meta["tool_reads"]), (2, 2))
+        self.assertEqual((meta["tool_calls"], meta["tool_reads"]), (2, 1), "the search found nothing")
 
     def test_without_the_flag_no_tool_is_offered(self) -> None:
         tlr._Handler.script = [(200, answer('{"a": 1}'))]
@@ -495,6 +495,7 @@ class ReviewPrCheckTest(unittest.TestCase):
         for name, script in {
             "no call": [said],
             "only a listing": [(200, tool_turn(("list_files", {"glob": "**"}))), said],
+            "only an empty search": [(200, tool_turn(("search", {"pattern": "nowhere"}))), said],
             "only a refused call": [(200, tool_turn(("read_file", {"path": "nope.py"}))), said],
         }.items():
             with self.subTest(name):

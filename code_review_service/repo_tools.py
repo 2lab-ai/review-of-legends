@@ -37,6 +37,7 @@ MAX_GIT_BYTES = 16 * 1024 * 1024
 GIT_TIMEOUT_SECONDS = 30
 # What one conversation may read in all: past it every call says so, and the model answers.
 MAX_TOTAL_CHARS = 500000
+NO_MATCHES = "no matches"
 
 _COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # git grep's extended regex has none of these; \b has no portable form and is dropped (it only widens a search).
@@ -121,7 +122,7 @@ class RepoTools:
     def reset(self) -> None:
         """A new conversation: its own count of calls and its own reading budget."""
         self.calls = 0
-        self.reads = 0  # calls that showed code: a listing or a refused call is none
+        self.reads = 0  # calls that showed code: a listing, an empty search or a refused call is none
         self.chars_left = self.max_total_chars
 
     # ------------------------------------------------------------------ git
@@ -228,7 +229,7 @@ class RepoTools:
         wanted = _glob(args["glob"]) if args.get("glob") else None
         code, data, cut = self._git(command)
         if code == 1 and not data:
-            return "no matches"
+            return NO_MATCHES
         if code not in (0, 1):
             raise ToolError("git could not search for that pattern (POSIX extended regex, balanced parentheses)")
         out: List[str] = []
@@ -245,7 +246,7 @@ class RepoTools:
             if len(out) < MAX_MATCHES:
                 out.append(f"{path}:{parts[1]}: {_clip(parts[2].strip())}")
         if not out:
-            return "no matches"
+            return NO_MATCHES
         if total > len(out) or cut:
             out.append(f"[{'more than ' if cut else ''}{total} matches, {len(out)} shown; narrow the pattern or the glob]")
         return "\n".join(out)
@@ -278,7 +279,7 @@ class RepoTools:
         if len(text) > room:
             text = text[:room] + "\n[cut]"
         self.chars_left -= len(text)
-        if name != "list_files":
+        if name != "list_files" and text != NO_MATCHES:
             self.reads += 1
         return text, False
 

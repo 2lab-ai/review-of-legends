@@ -313,6 +313,11 @@ exactly as the agent raised it, and the review says so. The
 review body has a section **Blocking findings checked against the repository** with the counts and, in
 a collapsed list, every finding that was not posted with its reason and `path:line`.
 
+**What it cannot know.** It reads this repository only. A claim that turns on something the repository does
+not show — how a library or a command line tool behaves, what another repository or a server does — may
+be confirmed although it is wrong. And whether a quoted line supports a verdict is a model's judgement,
+which is why it takes two models to leave a finding out.
+
 **What it changes downstream.** The required status, the inline comments and the executive summary
 read the findings after the check. Two things still read them as raised: a thread the bot opened
 earlier is not resolved because the check left its finding out, and a pull request on which the check
