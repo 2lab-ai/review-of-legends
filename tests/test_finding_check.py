@@ -413,6 +413,7 @@ class ReviewPrCheckTest(unittest.TestCase):
             store = FakeStore()
             with mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {
                     "agent": agent["id"], "summary": "ok", "overall_correctness": "patch is incorrect" if agent["id"] == "arch" else "",
+                    "overall_explanation": "The rules get lost." if agent["id"] == "arch" else "",
                     "findings": findings if agent["id"] == "arch" else []}), \
                  mock.patch.object(svc, "clone_pr_source",
                                    lambda repo, n, h, run_dir, **kw: git(Path(tmp), "clone", "-q", str(origin), str(run_dir))), \
@@ -438,7 +439,10 @@ class ReviewPrCheckTest(unittest.TestCase):
         self.assertIn("Address rules never enter this list. (`src/firewall.py:3`)", body)
         self.assertIn("Other firewall rules are lost", body)
         self.assertNotIn("### Findings", body)
-        self.assertIn('patch is correct (no P0/P1 finding left after the check; the agent wrote "patch is incorrect")', body)
+        # The agent's own words were written before the check: marked, or left out where they argue for the old verdict.
+        self.assertIn("- **arch**: ok _(Written before the check: 1 of its P0/P1 did not hold.)_", body)
+        self.assertIn('patch is correct (no P0/P1 finding left after the check; the agent wrote "patch is incorrect")\n', body)
+        self.assertNotIn("The rules get lost.", body)
         # The checker was given the finding and the file as committed, not only the diff.
         asked, told = tlr._Handler.requests[:2]
         self.assertIn("Saving the mode drops address rules.", asked["messages"][0]["content"])

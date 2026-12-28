@@ -5667,6 +5667,10 @@ def build_review_body(
     for result in results:
         agent = result.get("agent", "unknown")
         summary = str(result.get("summary") or "No summary returned.").strip()
+        removed = (result.get("finding_check") or {}).get("removed")
+        if removed:
+            # The agent wrote it before the check: it may still argue for what did not hold.
+            summary += f" _(Written before the check: {removed} of its P0/P1 did not hold.)_"
         lines.append(f"- **{agent}**: {summary}")
     lines.append("")
 
@@ -5690,6 +5694,8 @@ def build_review_body(
                 reason = "a P0/P1 finding" if verdict == "patch is incorrect" else (
                     "no P0/P1 finding left after the check" if agent in after_check else "no P0/P1 finding")
                 verdict = f'{verdict} ({reason}; the agent wrote "{written}")'
+                if agent in after_check and suffix and verdict.startswith("patch is correct"):
+                    suffix = ""  # it explains the verdict that no longer stands
             lines.append(f"- **{agent}**: {verdict}{suffix}")
         lines.append("")
 
