@@ -4890,8 +4890,8 @@ def run_finding_check(
 ) -> tuple[list[dict[str, Any]], list[finding_check.Outcome]]:
     """Check the raised P0/P1 against the clone; ``(results after the check, outcomes)``.
 
-    A finding is left out only when two runs, the second on another model where
-    the policy has one, find on their own that it does not hold.
+    A finding is left out only when two models find on their own that it does not
+    hold. Under a policy with one model it is lowered to a P2 instead.
 
     Never raises and never costs a finding: whatever goes wrong with a run, its
     findings come back as they were raised (finding_check.UNSURE, with why).
@@ -4932,8 +4932,11 @@ def run_finding_check(
         # Until the second round agrees, a finding the first would leave out counts as raised.
         verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
         doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
-        if doubted:
-            second = check("second-", doubted, second_opinion_ladder(ladder), started + seconds)
+        others = second_opinion_ladder(ladder)
+        if doubted and others is None:
+            verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in doubted})
+        elif doubted:
+            second = check("second-", doubted, others, started + seconds)
             verdicts.update({
                 claim.id: finding_check.second_opinion(first[claim.id], second[claim.id]) for claim in doubted
             })
@@ -4947,12 +4950,16 @@ def run_finding_check(
     return finding_check.apply(results, claims, verdicts, strip_priority_prefix)
 
 
-def second_opinion_ladder(policy: dict[str, Any]) -> dict[str, Any]:
-    """The ladder with its first fallback in front: another model, where the policy names one, gives the second opinion."""
+def second_opinion_ladder(policy: dict[str, Any]) -> dict[str, Any] | None:
+    """The ladder of the second opinion: the fallback models alone; None without one.
+
+    No model confirms itself: asked again in a new conversation, the first model
+    repeated each of the 3 mistakes another model caught.
+    """
     fallbacks = [str(model) for model in policy.get("fallback_models") or []]
     if not fallbacks:
-        return policy
-    return {**policy, "model": fallbacks[0], "fallback_models": [str(policy.get("model")), *fallbacks[1:]]}
+        return None
+    return {**policy, "model": fallbacks[0], "fallback_models": fallbacks[1:]}
 
 
 def _check_batch(
@@ -4997,7 +5004,7 @@ def _check_batch(
         budget = max(timeout - 30, 1)
         args = render_runner_command(runner["command"], values, policy) + [
             "--repo-dir", str(source_dir), "--repo-commit", tools.commit,
-            "--timeout", str(budget), "--total-budget", str(budget),
+            "--json-key", "verdicts", "--timeout", str(budget), "--total-budget", str(budget),
         ]
         proc = run_command(args, timeout=timeout, cwd=source_dir, env=build_agent_environ(runner, artifact_dir, config_dir))
         write_private_text(artifact_dir / f"{name}.stderr.txt", proc.stderr)
@@ -5005,9 +5012,10 @@ def _check_batch(
         metas.append(llm_fields_from_meta(meta))
         if proc.returncode != 0:
             return undecided("the check did not finish")
-        if not (meta or {}).get("tool_calls"):
-            # An answer from the diff alone is what the reviewer already gave.
-            return undecided("the check opened no file")
+        if not (meta or {}).get("tool_reads"):
+            # An answer from the diff alone is what the reviewer already gave. A list of
+            # files, or a call that was refused, showed no code either.
+            return undecided("the check read no code")
         answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
     except subprocess.TimeoutExpired:
         return undecided("the check ran out of time")

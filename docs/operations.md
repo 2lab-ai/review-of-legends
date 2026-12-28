@@ -300,13 +300,14 @@ reviewed commit. It answers with a verdict, a reason and quoted lines:
   posted. Never for a security hole or lost data.
 - `unsure` — posted as raised.
 
-**Leaving a finding out takes two runs.** One that the first run would not post is checked again by a
-second run that does not know the first verdict, led by the model policy's first fallback (the same
-model when there is none). Only when both find that it does not hold is it left out. When the second
-only lowers it, it is posted as a P2; when they disagree, it stays as raised.
+**Leaving a finding out takes two models.** One that the first run would not post is checked again by
+the model policy's fallback models, which are not told the first verdict. Only when both find that it
+does not hold is it left out. When the second only lowers it, it is posted as a P2; when they disagree,
+or no fallback answers, it stays as raised. A policy without a fallback model leaves nothing out: such a
+finding is posted as a P2 with the reason. (Asked twice, one model repeats its own mistakes.)
 
 **A finding is never lost by accident.** The service looks up every quote in the reviewed commit
-itself. A verdict without a quote that is really there, a run that opened no file, failed or ran out of
+itself. A verdict without a quote that is really there, a run that read no code, failed or ran out of
 time, a missing or contradictory answer, a verdict that does not name the finding: the finding stays
 exactly as the agent raised it, and the review says so. The
 review body has a section **Blocking findings checked against the repository** with the counts and, in

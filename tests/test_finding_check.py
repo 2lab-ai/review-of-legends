@@ -200,7 +200,7 @@ class RunnerToolsTest(tlr._RunnerCase):
         self.assertIn("country_rules", results[0]["content"])
         meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
         self.assertEqual(meta["usage"], {"input_tokens": 30, "output_tokens": 3})
-        self.assertEqual(meta["tool_calls"], 2)
+        self.assertEqual((meta["tool_calls"], meta["tool_reads"]), (2, 2))
 
     def test_without_the_flag_no_tool_is_offered(self) -> None:
         tlr._Handler.script = [(200, answer('{"a": 1}'))]
@@ -227,8 +227,19 @@ class RunnerToolsTest(tlr._RunnerCase):
         self.assertEqual(self._run(self.flags), 0)
         nudged = tlr._Handler.requests[2]["messages"]
         self.assertIn("country_rules", nudged[2]["content"][0]["content"])
-        self.assertIn("exactly one JSON object", nudged[-1]["content"])
+        self.assertIn("one JSON object of the shape given", nudged[-1]["content"])
         self.assertNotIn("You have no tools", nudged[-1]["content"])
+
+    def test_an_object_of_another_shape_is_nudged_with_the_key_it_must_have(self) -> None:
+        """Seen on a real review: after prose, the nudge got {"findings": [...]} back."""
+        tlr._Handler.script = [
+            (200, tool_turn(("read_file", {"path": "src/firewall.py"}))),
+            (200, answer('{"findings": []}')),
+            (200, answer('{"verdicts": []}')),
+        ]
+        self.assertEqual(self._run(self.flags + ["--json-key", "verdicts"]), 0)
+        self.assertEqual(self.response_file.read_text(encoding="utf-8"), '{"verdicts": []}')
+        self.assertIn('Its top-level key is "verdicts".', tlr._Handler.requests[2]["messages"][-1]["content"])
 
     def test_a_bad_commit_fails_the_run_before_any_request(self) -> None:
         flags = [self.commit[:7] if item == self.commit else item for item in self.flags]
@@ -467,16 +478,38 @@ class ReviewPrCheckTest(unittest.TestCase):
                 self.assertEqual([item["model"] for item in tlr._Handler.requests], ["m-1", "m-1", "m-2", "m-2"])
                 self.assertEqual(tlr._Handler.requests[2]["messages"], tlr._Handler.requests[0]["messages"])
 
+    def test_with_one_model_a_refuted_finding_is_lowered_and_not_left_out(self) -> None:
+        body, status, _ = self.review(self.reply(self.REFUTED), model_policy={"model": "m-1", "fallback_models": []})
+        self.assertEqual((status, len(self.comments), len(tlr._Handler.requests)), ("success", 1, 2))
+        self.assertIn("Address rules never enter this list.", self.comments[0]["body"])
+        self.assertIn("1 lowered to P2", body)
+
     def test_a_confirmed_or_lowered_finding_needs_no_second_run(self) -> None:
         for verdict in ("confirmed", "overstated"):
             tlr._Handler.requests = []
             self.review(self.reply({**self.REFUTED, "verdict": verdict}))
             self.assertEqual(len(tlr._Handler.requests), 2, verdict)
 
-    def test_an_answer_that_opened_no_file_changes_nothing(self) -> None:
-        body, status, _ = self.review([(200, answer(json.dumps({"verdicts": [self.REFUTED]})))])
+    def test_an_answer_that_read_no_code_changes_nothing(self) -> None:
+        said = (200, answer(json.dumps({"verdicts": [self.REFUTED]})))
+        for name, script in {
+            "no call": [said],
+            "only a listing": [(200, tool_turn(("list_files", {"glob": "**"}))), said],
+            "only a refused call": [(200, tool_turn(("read_file", {"path": "nope.py"}))), said],
+        }.items():
+            with self.subTest(name):
+                body, status, _ = self.review(script)
+                self.assertEqual((status, len(self.comments)), ("failure", 1))
+                self.assertIn("the check read no code", body)
+
+    def test_no_model_confirms_itself(self) -> None:
+        self.assertEqual(svc.second_opinion_ladder({"model": "a", "effort": "high", "fallback_models": ["b", "c"]}),
+                         {"model": "b", "effort": "high", "fallback_models": ["c"]})
+        self.assertIsNone(svc.second_opinion_ladder({"model": "a", "fallback_models": []}))
+        down = (500, b'{"type":"error","error":{"type":"api_error","message":"down"}}')
+        body, status, _ = self.review([*self.reply(self.REFUTED)[:2], down])
         self.assertEqual((status, len(self.comments)), ("failure", 1))
-        self.assertIn("the check opened no file", body)
+        self.assertEqual({item["model"] for item in tlr._Handler.requests[2:]}, {"m-2"})
 
     def test_the_check_ends_with_its_time_and_what_is_left_stays(self) -> None:
         body, status, _ = self.review(self.reply(self.REFUTED), finding_check={"timeout_seconds": 20})

@@ -121,6 +121,7 @@ class RepoTools:
     def reset(self) -> None:
         """A new conversation: its own count of calls and its own reading budget."""
         self.calls = 0
+        self.reads = 0  # calls that showed code: a listing or a refused call is none
         self.chars_left = self.max_total_chars
 
     # ------------------------------------------------------------------ git
@@ -233,6 +234,7 @@ class RepoTools:
         out: List[str] = []
         total = 0
         for raw in data.decode("utf-8", errors="replace").split("\n"):
+            # With -z and -n git ends the path AND the line number with a NUL: "<commit>:<path>\0<line>\0<text>".
             parts = raw.split("\0", 2)
             if len(parts) != 3:
                 continue
@@ -276,6 +278,8 @@ class RepoTools:
         if len(text) > room:
             text = text[:room] + "\n[cut]"
         self.chars_left -= len(text)
+        if name != "list_files":
+            self.reads += 1
         return text, False
 
 

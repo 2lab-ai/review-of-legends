@@ -22,10 +22,10 @@ quote that is not there, a failed or missing answer: the finding stays exactly
 as the reviewer raised it. What was lowered or not posted is listed on the
 review with the reason and the place, so nothing disappears without a trace.
 
-Leaving a finding out takes two: a second run that does not know the first
-verdict, on another model where the policy has one, must also find that it does
-not hold (second_opinion). On findings of two later releases one run alone left
-out 3 of 24 that people had judged true, if minor.
+Leaving a finding out takes two models: a second one, not told the first
+verdict, must also find that it does not hold (second_opinion). On findings of
+two later releases one run alone left out 3 of 24 that people had judged true,
+if minor. Another model caught all three; the same model, asked again, none.
 
 This module holds the rules and does no I/O; service.run_finding_check runs
 the model. Standard library only (macOS's stock Python 3.9).
@@ -47,7 +47,7 @@ UNSURE = "unsure"
 VERDICTS = (CONFIRMED, OVERSTATED, REFUTED, BY_DESIGN, UNSURE)
 #: Verdicts that take something away from a finding, so they need evidence.
 SOFTENING = frozenset({OVERSTATED, REFUTED, BY_DESIGN})
-#: Verdicts that leave a finding out, so they need a second run that agrees.
+#: Verdicts that leave a finding out, so they need another model that agrees.
 DROPPING = frozenset({REFUTED, BY_DESIGN})
 
 SETTING = "finding_check"
@@ -381,6 +381,11 @@ def second_opinion(first: Verdict, second: Verdict) -> Verdict:
     if second.kind == OVERSTATED:
         return second
     return Verdict(UNSURE, "two checks did not agree")
+
+
+def lowered_instead(first: Verdict) -> Verdict:
+    """The verdict on a finding ``first`` would leave out when there is no other model to ask: a P2 that says why."""
+    return Verdict(OVERSTATED, first.reason, first.evidence)
 
 
 def places(evidence: Iterable[Tuple[str, int]]) -> str:

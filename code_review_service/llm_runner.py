@@ -164,8 +164,8 @@ JSON_NUDGE = (
 
 # The same nudge in a conversation that had tools (--repo-dir): the model could open files.
 TOOLS_JSON_NUDGE = (
-    "Your previous reply contained no JSON object. Reply now, without any more tool calls, with exactly one "
-    "JSON object matching the schema given in the first message, and nothing else."
+    "Your previous reply was not the JSON object asked for. Reply now, without any more tool calls, with exactly "
+    "one JSON object of the shape given at the end of the first message, and nothing else."
 )
 TOOLS_SPENT = "No more tool calls are possible: answer now, from what you have read, in the format asked for."
 # Turns a model gets to answer once its tool calls are refused.
@@ -174,26 +174,30 @@ TOOL_CLOSING_TURNS = 2
 TOOL_TIME_SHARE = 0.75
 
 
-def has_json_object(text: str) -> bool:
+def has_json_object(text: str, key: str = "") -> bool:
     """The same test the service applies: fence-stripped, a JSON *object* parses.
 
     A brace pair inside prose (``if (!ok) { return; }`` in a model's plan) is
     not an object; declaring it one would skip the nudge exactly when it helps.
+    With ``key`` (--json-key) the object must also have that top-level key.
     """
+    def fits(value: object) -> bool:
+        return isinstance(value, dict) and (not key or key in value)
+
     candidate = text.strip()
     if candidate.startswith("```"):
         candidate = re.sub(r"^```(?:json)?\s*", "", candidate)
         candidate = re.sub(r"\s*```$", "", candidate)
     try:
         # Whole text parses: the service accepts it only if it is an object.
-        return isinstance(json.loads(candidate), dict)
+        return fits(json.loads(candidate))
     except json.JSONDecodeError:
         pass
     start, end = candidate.find("{"), candidate.rfind("}")
     if start < 0 or end <= start:
         return False
     try:
-        return isinstance(json.loads(candidate[start : end + 1]), dict)
+        return fits(json.loads(candidate[start : end + 1]))
     except json.JSONDecodeError:
         return False
 
@@ -444,7 +448,7 @@ def converse(
         )
         _add_usage(usage, response_meta.get("usage"))
         if "content" not in turn:
-            response_meta.update(usage=usage, tool_calls=repo.calls)
+            response_meta.update(usage=usage, tool_calls=repo.calls, tool_reads=repo.reads)
             return text, response_meta
         spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
         results = []
@@ -507,8 +511,9 @@ class RunMeta:
         self.record["model"] = model
         for key in ("response_model", "response_id", "stop_reason", "usage", "response_headers"):
             self.record[key] = response_meta.get(key)
-        if "tool_calls" in response_meta:
-            self.record["tool_calls"] = response_meta["tool_calls"]
+        for key in ("tool_calls", "tool_reads"):
+            if key in response_meta:
+                self.record[key] = response_meta[key]
 
     def failed(self, error: str) -> None:
         self.record["outcome"] = "failed"
@@ -545,6 +550,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     errors: list[str] = []
     quota_skip = float(args.quota_skip_seconds)
     expect_json = getattr(args, "output_contract", "text") == "json"
+    json_key = getattr(args, "json_key", "")
     # Start of the HTTP request in flight: a transient error from the JSON
     # nudge must be timed from the nudge, not from the reply before it.
     request_started = [0.0]
@@ -573,7 +579,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         same model turns that into the object. Still no object → this model is
         done, the ladder moves on (None).
         """
-        if not expect_json or has_json_object(text):
+        if not expect_json or has_json_object(text, json_key):
             meta.attempt(model, attempt, success_outcome, started, http_status=response_meta.get("http_status"))
             meta.succeeded(model, response_meta)
             return text
@@ -599,7 +605,8 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         request_started[0] = nudge_started
         history = (talk or [{"role": "user", "content": prompt}]) + [
             {"role": "assistant", "content": text},
-            {"role": "user", "content": JSON_NUDGE if repo is None else TOOLS_JSON_NUDGE},
+            {"role": "user", "content": (JSON_NUDGE if repo is None else TOOLS_JSON_NUDGE)
+             + (f' Its top-level key is "{json_key}".' if json_key else "")},
         ]
         try:
             if repo is None:
@@ -622,7 +629,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         merged = dict(meta2)
         usage = _add_usage(_add_usage({}, response_meta.get("usage")), meta2.get("usage"))
         merged["usage"] = usage
-        if has_json_object(text2):
+        if has_json_object(text2, json_key):
             meta.attempt(model, attempt, "succeeded_after_nudge", nudge_started, http_status=meta2.get("http_status"))
             meta.succeeded(model, merged)
             meta.record["nudged"] = True
@@ -792,6 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="give the model read-only tools (read_file, search, list_files) over this git clone; without it the model has none",
     )
+    parser.add_argument("--json-key", default="", help="with --output-contract json: a top-level key the object must have")
     parser.add_argument("--repo-commit", default="", help="the commit those tools read (full object id)")
     parser.add_argument("--max-tool-turns", type=int, default=40, help="turns of tool calls before the model must answer")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per HTTP attempt")
