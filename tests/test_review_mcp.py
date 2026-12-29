@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -188,6 +189,16 @@ class RunnerTest(_Case):
 
         code, response, _, _ = self.run_runner(script, "--fallback-model", "m-2")
         self.assertEqual((code, response, self.resets), (0, "from m-2", 2))
+
+    def test_an_answer_without_a_result_is_an_error_and_never_an_accepted_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            path.write_text(json.dumps({"mcpServers": {"review": {"url": "http://127.0.0.1:1/mcp"}}}), encoding="utf-8")
+            tools = llm_runner.McpTools(str(path))
+        tools._server_of = {"submit_report": tools.servers[0]}
+        for answer in ({}, {"result": None}, {"result": {}}, {"result": {"content": "ok"}}):
+            with self.subTest(answer=answer), mock.patch.object(tools, "_post", return_value=answer):
+                self.assertTrue(tools.call("submit_report", {}, 1)[1])
 
     def test_a_server_on_another_host_is_refused_before_any_request(self) -> None:
         for url in ("http://tools.example.com/mcp", "https://127.0.0.1/mcp"):

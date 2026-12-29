@@ -148,9 +148,23 @@ class ReportTest(unittest.TestCase):
                 # What a reviewer raised stays as it was; what only this report says is named and not posted.
                 self.assertEqual([item["title"] for item in report.findings], ["[P1] rules are lost"] if sources else [])
                 self.assertEqual([(item.raised.agent, item.why) for item in report.left], [] if sources else [(orc.ID, orc.UNPROVEN)])
-                self.assertEqual(report.softened(), not sources)
+                self.assertFalse(report.softened(), "nobody raised it, so nothing was softened")
         _, problems = read([finding(evidence=[{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}])], [])
         self.assertEqual(problems, [], "a removed line is evidence too")
+
+    def test_its_own_line_is_no_evidence_for_what_only_the_orchestrator_says(self) -> None:
+        own_line = [{"path": "src/rules.py", "quote": "    payload = country(rules)"}]
+        _, problems = read([finding(evidence=own_line)], [])
+        self.assertIn("outside the lines it is about", problems[0])
+        _, problems = read([finding("correctness#1", evidence=own_line)], [], raised("correctness#1"))
+        self.assertEqual(problems, [], "a reviewer raised it too")
+
+    def test_an_entry_nobody_can_read_makes_the_report_unusable(self) -> None:
+        for entry, usable in ((["[P1] text"], False), ([finding(title="")], False), ([finding("correctness#1", title="")], True)):
+            with self.subTest(entry=entry):
+                report, problems = read(entry, [], raised("correctness#1"))
+                self.assertTrue(problems)
+                self.assertEqual(report.usable, usable)
 
     def test_an_incomplete_finding_gives_its_sources_back(self) -> None:
         report, problems = read([finding("correctness#1", title="", priority="soon")], [], raised("correctness#1"))

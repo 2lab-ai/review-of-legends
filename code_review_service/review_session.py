@@ -13,6 +13,7 @@ Standard library only: the daemon runs on macOS's stock Python 3.9.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import threading
 import time
@@ -126,7 +127,13 @@ class ReviewSession:
         return Connection(self._server.client_config(token), token, reader)
 
     def connect_orchestrator(self, seconds: float) -> Connection:
-        """The orchestrator's connection; ``seconds`` is what its whole run may take from now."""
+        """The orchestrator's connection.
+
+        ``seconds`` is the part of its run in which reviewers may work, less
+        REPORT_RESERVE_SECONDS: the caller keeps the rest for opening the code
+        behind their answers (service.REVIEWER_TIME_SHARE), well before the
+        runner stops tool calls.
+        """
         self._deadline = time.monotonic() + seconds
         reader = review_tools.Reader(
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
@@ -141,10 +148,11 @@ class ReviewSession:
         def traced(name: Any, args: Any) -> Tuple[str, bool]:
             started = time.monotonic()
             text, failed = call(name, args)
-            self._trace({
-                "who": who, "tool": name, "arguments": args, "failed": failed, "chars": len(text),
-                "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
-            })
+            with contextlib.suppress(Exception):  # the call has done its work: a record that cannot be kept must not undo it
+                self._trace({
+                    "who": who, "tool": name, "arguments": args, "failed": failed, "chars": len(text),
+                    "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
+                })
             return text, failed
         return traced
 
@@ -182,28 +190,38 @@ class ReviewSession:
             lines.append(f"Each of them, and you, may open {self._max_diff_chars} characters of diff, about "
                          f"{self._max_diff_chars // review_tools.CHARS_PER_LINE} lines: split a larger change between them.")
             if self.runs:
-                lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(_answer, self.runs))]
+                lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(self._answer, self.runs))]
             lines += ["", self._unread_note() or "Every file in this review has been opened in full by somebody."]
         return "\n".join(lines)
+
+    def _answer(self, run: Run) -> Dict[str, Any]:
+        """One run as the orchestrator reads it, with the files it was given and did not open in full."""
+        missed = [path for path in run.paths if path in self._in_review and path not in self.coverage.read_by(run.name)]
+        return {**_answer(run), **({"did_not_open_in_full": missed} if missed and run.result is not None else {})}
 
     def _calls_left(self) -> int:
         """What an earlier attempt called takes nothing from this one, which may have to open the files again."""
         return self._max_runs - sum(1 for run in self.runs if not run.reused)
 
     def failed_runs(self) -> List[Run]:
-        """The runs that failed and whose files no later call of the same reviewer answered for.
+        """The runs that failed and whose files no later run of the same reviewer opened and answered for.
 
-        One that answered beside it, or later on other files, had another assignment.
+        One that answered beside it, or later on other files, had another
+        assignment. What counts is what the later ones opened, not what they
+        were asked to. A call that named no files is repeated by another one
+        that names none: what either had to open is in its instructions.
         """
         def repeated(run: Run) -> bool:
             later = [
                 other for other in self.runs
                 if other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
             ]
-            # A call without paths is about the whole change.
-            asked = set(run.paths or self._in_review)
-            return any(not other.paths for other in later) or bool(later) and asked <= {
-                path for other in later for path in other.paths}
+            if not run.paths:
+                return any(not other.paths for other in later)
+            opened = {path for other in later for path in self.coverage.read_by(other.name)}
+            # A path that is no file under review (a glob, a file outside it) goes by the assignment.
+            opened |= {path for other in later for path in other.paths if path not in self._in_review}
+            return set(run.paths) <= opened
 
         with self._lock:
             return [run for run in self.runs if run.failed and not repeated(run)]
@@ -271,7 +289,7 @@ class ReviewSession:
         for future in concurrent.futures.as_completed(futures):
             future.result()
             self._tell([futures[future]])
-        answer = orchestrator.raised_json(map(_answer, runs))
+        answer = orchestrator.raised_json(map(self._answer, runs))
         note = self._unread_note()
         return (f"{answer}\n\n{note}" if note else answer), False
 

@@ -440,7 +440,8 @@ class McpTools:
     """The tools of the MCP servers in ``--mcp-config``, as the model sees and calls them.
 
     A small client of MCP's Streamable HTTP transport: JSON-RPC over POST with
-    plain JSON answers, which is what the review's server speaks.
+    plain JSON answers, which is what the review's server speaks. The file is
+    the standard ``mcpServers`` one, so it may name more than one server.
     """
 
     def __init__(self, path: str) -> None:
@@ -508,8 +509,10 @@ class McpTools:
         answer = self._request(server, "tools/call", {"name": name, "arguments": arguments or {}}, timeout)
         if "error" in answer:
             return str((answer["error"] or {}).get("message") or "the tool failed"), True
-        result = answer.get("result") or {}
-        blocks = result.get("content") if isinstance(result.get("content"), list) else []
+        result = answer.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+            return "the tool server gave no result", True  # never the answer that ends the conversation
+        blocks = result["content"]
         text = "\n".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
         return text or "(empty)", result.get("isError") is True
 

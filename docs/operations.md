@@ -329,8 +329,8 @@ finding it merged into one on another file, with the reason.
   An answer that is no report at all is never accepted: the review is not posted then.
 - A report on a change nobody opened is refused. Files under review that nobody opened in full are
   pointed out once; if they stay unopened the review is partial and names them.
-- A reviewer that failed is pointed out once too, also when another run of it answered. If it is not called
-  again on the same files, the review says it did not finish and is not approved automatically.
+- A reviewer that failed is pointed out once too, also when another run of it answered. Until a later run
+  of it opens the same files, the review says it did not finish and is not approved automatically.
 
 A pull request on which it lowered or left out a P0/P1 is not approved automatically
 (*Auto-approve*): a person decides. An earlier thread is not resolved because the orchestrator left

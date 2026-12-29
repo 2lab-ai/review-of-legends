@@ -489,24 +489,32 @@ class SessionTest(unittest.TestCase):
         self.assertIn("nobody has opened in full (1): src/rules.py", text)
         self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
 
-    def test_a_failed_assignment_is_made_up_for_on_its_own_files_only(self) -> None:
+    def test_a_failed_assignment_is_made_up_for_by_who_opens_its_files(self) -> None:
         session = self.session()
+        session._in_review = ("src/rules.py", "src/extra.py", "README.md")
 
         def run(call_, tools, seconds):
-            return {"agent": call_.agent, "summary": "s", "findings": [], **({"error": "timeout"} if call_.instructions == "fail" else {})}
+            if call_.instructions == "fail":
+                return {"agent": call_.agent, "summary": "s", "findings": [], "error": "timeout"}
+            if call_.instructions == "open":
+                tools.reader.call("diff", {"paths": list(call_.paths)})
+            return {"agent": call_.agent, "summary": "s", "findings": []}
 
         session._run_reviewer = run
 
         def ask(instructions, *paths):
-            session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": instructions, "paths": list(paths)}]})
+            self.answer = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": instructions, "paths": list(paths)}]})[0]
             return [run.name for run in session.failed_runs()]
 
-        self.assertEqual(ask("fail", "x.py", "y.py"), ["a"])
-        self.assertEqual(ask("ok", "z.py"), ["a"], "another assignment")
-        self.assertEqual(ask("ok", "x.py"), ["a"], "half of it")
-        self.assertEqual(ask("ok", "./y.py"), [])
-        self.assertEqual(ask("fail"), ["a.5"])
-        self.assertEqual(ask("ok"), [], "the whole change")
+        self.assertEqual(ask("fail", "src/rules.py", "src/extra.py"), ["a"])
+        self.assertEqual(ask("open", "README.md"), ["a"], "another assignment")
+        self.assertEqual(ask("open", "src/rules.py"), ["a"], "half of it")
+        self.assertNotIn("did_not_open_in_full", self.answer)
+        self.assertEqual(ask("answer unseen", "src/extra.py"), ["a"], "asked to, but it opened nothing")
+        self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"', self.answer)
+        self.assertEqual(ask("open", "./src/extra.py"), [])
+        self.assertEqual(ask("fail"), ["a.6"])
+        self.assertEqual(ask("open"), [], "both without files")
 
     def test_an_answer_that_is_no_report_is_never_accepted(self) -> None:
         session = self.session()
@@ -530,8 +538,10 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
         self.assertTrue(session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})[1])
 
-    def test_a_failing_progress_update_costs_no_answer(self) -> None:
-        session = self.session(on_change=mock.Mock(side_effect=OSError("disk full")))
+    def test_a_failing_progress_update_or_trace_costs_no_answer(self) -> None:
+        failing = mock.Mock(side_effect=OSError("disk full"))
+        session = self.session(on_change=failing, trace=failing)
+        self.assertEqual(session._traced("x", lambda name, args: ("done", False))("t", {}), ("done", False))
         text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
         self.assertFalse(failed)
         self.assertIn('"id": "a#1"', text)

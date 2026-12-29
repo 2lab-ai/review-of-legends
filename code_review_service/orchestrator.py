@@ -252,7 +252,10 @@ _DEPTH = {
 
 
 def depth(effort: str) -> str:
-    return _DEPTH.get(effort) or _DEPTH["max" if effort in ("ultra", "persistent") else DEFAULT_EFFORT]
+    """The instructions of ``effort``: those of "max" for what is above it, those of the default for an unknown one."""
+    if effort in ("ultra", "persistent"):
+        effort = "max"
+    return _DEPTH.get(effort, _DEPTH[DEFAULT_EFFORT])
 
 
 def pull_request_block(repo: str, pr: Mapping[str, Any]) -> str:
@@ -546,6 +549,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         place = f"findings[{number}]"
         if not isinstance(item, dict):
             problems.append(f"{place} must be an object")
+            report.usable = False  # it says something, and nobody can tell what
             continue
         title = _PRIORITY_PREFIX.sub("", _squeeze(_text(item.get("title"), 300)))
         body, path = _text(item.get("body")), _text(item.get("path"), 1000)
@@ -559,6 +563,9 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         if missing:
             problems.append(f"{place} has no {', '.join(missing)}")
             if missing != ["failure_scenario"]:
+                given = item.get("sources")
+                if not any(source in raised for source in map(str, given if isinstance(given, list) else [])):
+                    report.usable = False  # no reviewer raised it: dropping it would lose it without a word
                 continue  # its sources stay as raised
         sources = item.get("sources") if isinstance(item.get("sources"), list) else []
         covered = [found for found in (take(source, place) for source in dict.fromkeys(map(str, sources))) if found]
@@ -577,9 +584,11 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                 names = ", ".join(source.id for source in covered if source.blocking)
                 problem = f"{place} lowers {names} (P{worst}) without " + (
                     "lowered_because" if not reason else "evidence that is in the repository and outside the lines it quotes")
-        elif priority <= 1 and not _evidence(item.get("evidence"), lookup):
-            problem = (f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
-                       "exactly as read_file or diff showed them")
+        elif priority <= 1 and not _evidence(item.get("evidence"), lookup, () if covered else [item.get("existing_code")]):
+            # What no reviewer raised has nobody else behind it: that its own line exists shows nothing.
+            problem = (f"{place} is a P{priority} without evidence that is in the repository"
+                       + ("" if covered else " and outside the lines it is about")
+                       + ": quote whole lines, exactly as read_file or diff showed them")
         if problem:
             problems.append(problem)
             named.update(source.id for source in covered)
@@ -587,7 +596,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                 # Nobody else says it and nothing shows it: said in the review, but no reason to fail the merge check.
                 raw = {"path": path, "line": item.get("line"), "title": title}
                 report.left.append(Left(
-                    Raised(f"{ID}#{number}", ID, raw, priority, True), UNPROVEN,
+                    Raised(f"{ID}#{number}", ID, raw, priority, False), UNPROVEN,
                     "The orchestrator raised it and quoted no line of the repository that shows it."))
             continue  # its sources stay as raised
         for source in covered:
@@ -629,6 +638,9 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
             problems.append(problem)
             named.add(found.id)
             continue  # stays as raised
+        # The merge check follows the report, so this also clears a required reviewer's P0/P1: refuting what is
+        # not true of the code is what the orchestrator is for. It is not the last word: the review lists the
+        # finding with the reason and the lines, and softened() keeps such a head from automatic approval.
         settled[found.id] = place
         report.left.append(Left(found, why, reason, evidence))
     forgotten = [item for item in raised.values() if item.id not in settled]

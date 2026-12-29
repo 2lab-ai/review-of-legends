@@ -59,8 +59,7 @@ class ReviewServer:
         self._http = _Server(("127.0.0.1", 0), _Handler)
         self._http.review = self
         self.url = f"http://127.0.0.1:{self._http.server_address[1]}{PATH}"
-        self._thread = threading.Thread(target=self._http.serve_forever, args=(0.05,), name="review-mcp", daemon=True)
-        self._thread.start()
+        threading.Thread(target=self._http.serve_forever, args=(0.05,), name="review-mcp", daemon=True).start()
 
     def add(self, endpoint: Endpoint) -> str:
         """The bearer token that opens ``endpoint``."""
@@ -147,6 +146,7 @@ class _Server(http.server.ThreadingHTTPServer):
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60  # seconds a connection may stand idle or a request may take to arrive; not how long a tool may run
     server: _Server
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - the base class names it
@@ -183,7 +183,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send(202) if answer is None else self._send(200, answer)
 
     def do_GET(self) -> None:  # noqa: N802
-        self._send(405)  # no server-sent event stream here; the transport lets a server say so
+        self._send(405)  # no server-sent event stream and no session to end; the transport lets a server say so
 
-    def do_DELETE(self) -> None:  # noqa: N802
-        self._send(405)
+    do_DELETE = do_GET  # noqa: N815
