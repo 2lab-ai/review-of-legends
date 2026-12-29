@@ -590,6 +590,9 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         elif found.blocking and why == WRONG and item.get("observation") is not False:
             problem = (f"{place}: {found.id} is a P0/P1; \"{WRONG}\" needs observation false. If what it says about the "
                        "code is true, post it as a P2 with lowered_because")
+        elif found.blocking and why == BY_DESIGN and item.get("observation") is False:
+            problem = (f"{place}: {found.id} cannot be \"{BY_DESIGN}\" when what it says about the code is false; "
+                       f"it is \"{WRONG}\" then")
         elif found.blocking and not evidence:
             problem = (f"{place}: {found.id} is a P0/P1; quote the lines that decide it, as they are in the repository and "
                        "outside the lines the finding quotes")

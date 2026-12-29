@@ -394,6 +394,13 @@ class Coverage:
                 # The old name too: GitHub may list a rename as a removed and an added file.
                 self._full.setdefault(who, set()).update(name for name in (item.path, item.old_path) if name)
 
+    def forget(self, who: str) -> None:
+        """``who`` starts over: what an earlier conversation opened, the next one has not seen."""
+        with self._lock:
+            self._full.pop(who, None)
+            for key in [key for key in self._shown if key[0] == who]:
+                del self._shown[key]
+
     def read_by(self, who: str) -> FrozenSet[str]:
         with self._lock:
             return frozenset(self._full.get(who, ()))
@@ -424,13 +431,14 @@ class Reader:
         self.max_diff_chars = max_diff_chars
         self.max_read_chars = max_read_chars
         self._lock = threading.Lock()
-        self.opened = 0  # calls that showed a changed file, over all conversations of this reader
         self.reset()
 
     def reset(self) -> None:
-        """A new conversation: a model that starts over must be able to read again."""
+        """A new conversation: another model, that has seen nothing of what the one before it opened."""
         self.diff_left = self.max_diff_chars
         self.read_left = self.max_read_chars
+        self.opened = 0  # calls that showed a changed file
+        self.coverage.forget(self.who)
 
     def call(self, name: Any, args: Any) -> Tuple[str, bool]:
         """``(result text, is_error)`` for one tool call; never raises for what the model sent."""

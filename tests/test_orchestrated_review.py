@@ -286,6 +286,24 @@ class OrchestratedReviewTest(Review):
         self.assertFalse(self.review(), "the only reviewer called did not review")
         self.assertEqual(self.run_row["stage"], "quorum")
 
+    def test_a_fallback_model_does_not_inherit_what_the_first_one_opened(self) -> None:
+        play = self.play
+
+        def first_model_fails_after_reading(request):
+            if request["model"] == "m-1" and turns(request) == 1:
+                return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}
+            if request["model"] == "m-2":
+                return say(json.dumps({"summary": "looks fine", "findings": []}))  # it opened nothing itself
+            return play(request)
+
+        self.play = first_model_fails_after_reading
+        self.model.close()
+        self.model = FakeModel(first_model_fails_after_reading)
+        self.addCleanup(self.model.close)
+        self.lead = [[call("security")], [("diff", {}), report()]]
+        self.assertFalse(self.review(model_policy={"model": "m-1", "effort": "low", "fallback_models": ["m-2"]}))
+        self.assertIn("agent opened no part of the change", str(self.run_row["agents"]))
+
     def test_a_required_reviewer_that_was_called_and_failed_ends_the_attempt(self) -> None:
         self.reviewers["correctness"] = (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
         self.lead = [[call("correctness", "security", "tests")], [("diff", {})], [report()]]

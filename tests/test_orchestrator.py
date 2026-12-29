@@ -82,6 +82,7 @@ class ReportTest(unittest.TestCase):
             ({"why": "outside"}, "post it as a P2 with lowered_because"),
             ({"observation": True}, "needs observation false"),
             ({"observation": None}, "needs observation false"),
+            ({"why": "by_design", "observation": False}, "cannot be \"by_design\""),
             ({"evidence": []}, "quote the lines that decide it"),
             ({"evidence": [{"path": "src/rules.py", "quote": "    payload = country(rules)"}]}, "outside the lines"),
             ({"evidence": [{"path": "src/rules.py", "quote": "rules are sent on their"}]}, "quote the lines"),

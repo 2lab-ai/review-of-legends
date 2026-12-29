@@ -221,8 +221,12 @@ class BudgetTest(_Case):
         self.ok(reader, "diff", paths=["b.txt"])
         self.assertIn("150 characters of diff", self.refused(reader, "diff", paths=["c.txt"]))
         self.ok(reader, "read_file", path="c.txt")  # reading files has its own budget
+        self.assertEqual((reader.opened, reader.coverage.read()), (2, {"c.txt"}), "b.txt did not fit")
+        # A fallback model takes over: it has seen nothing of what the first one opened.
         reader.reset()
+        self.assertEqual((reader.opened, reader.coverage.read()), (0, frozenset()))
         self.ok(reader, "diff", paths=["c.txt"])
+        self.assertEqual(reader.coverage.read(), {"c.txt"})
 
     def test_reading_has_a_budget_too(self) -> None:
         reader = self.reader(max_read_chars=60)
