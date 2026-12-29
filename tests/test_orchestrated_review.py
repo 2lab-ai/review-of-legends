@@ -475,6 +475,31 @@ class OrchestratedReviewTest(Review):
                  **client.pr, "base": {**client.pr["base"], **({"sha": "f" * 40} if summary else {})}}):
             self.assertTrue(self.review(**trusted, executive_summary={"enabled": True}))
         self.assertEqual((summary, self.client.posted[-1][2]), ([1], "COMMENT"), "a parent landed while the last model ran")
+        listings: list = []
+        real = _Client.list_files
+
+        def base_moves_during_the_last_list(client, number):
+            listings.append(1)
+            if len(listings) == 2:
+                client.pr = {**client.pr, "base": {**client.pr["base"], "sha": "f" * 40}}
+            return real(client, number)
+
+        def another_patch(client, number):
+            listings.append(1)
+            return [*real(client, number)[:-1], {**PATCHES[-1], "patch": PATCHES[-1]["patch"] + " // 2"}] if len(listings) == 2 else real(client, number)
+
+        def retargeted(client, number):
+            listings.append(1)
+            if len(listings) == 2:
+                client.pr = {**client.pr, "base": {**client.pr["base"], "ref": "release"}}
+            return real(client, number)
+
+        for change in (base_moves_during_the_last_list, another_patch, retargeted):
+            with self.subTest(change=change.__name__), mock.patch.object(_Client, "list_files", change):
+                listings.clear()
+                self.lead = [[call("correctness")], [report()]]
+                self.assertTrue(self.review(**trusted))
+                self.assertEqual((len(listings), self.client.posted[-1][2]), (2, "COMMENT"))
         self.lead = [[call("correctness")], [report()], [report()]]
         with mock.patch.dict(PATCHES[1], {"additions": 7}):
             self.assertTrue(self.review(**trusted))
@@ -498,6 +523,14 @@ class OrchestratedReviewTest(Review):
         self.assertEqual(svc.list_files_of_base(client(at("a")), pr, 1), (["first"], "a", True))
         self.assertEqual(svc.list_files_of_base(client(at("b"), at("b")), pr, 1), (["second"], "b", True))
         self.assertEqual(svc.list_files_of_base(client(), pr, 1), (["first"], "a", False), "it could not be read again")
+        live = at("a")
+
+        def listing(number):  # the base moves while the first list is on its way
+            old, live["sha"] = live["sha"] == "a", "b"
+            return ["old"] if old else ["new"]
+
+        moving = mock.Mock(repo="o/r", list_files=listing, get_pr=lambda number: {"base": dict(live), "head": {"sha": "h"}})
+        self.assertEqual(svc.list_files_of_base(moving, pr, 1), (["new"], "b", True))
         for bases, why in (([at("b"), at("c"), at("d")], "moved 3 times"), ([at("a", "release")], "retargeted to release")):
             with self.assertRaisesRegex(svc.ServiceError, why):
                 svc.list_files_of_base(client(*bases), pr, 1)
@@ -667,8 +700,11 @@ class SessionTest(unittest.TestCase):
         session._in_review = tuple(f"app/[locale]/p{n}.tsx" for n in range(30))
         self.assertFalse(session.call(orc.RUN_REVIEWERS, {"reviewers": [
             {"agent": "a", "instructions": "i", "paths": list(session._in_review)}]})[1], "these are names, not globs")
-        with mock.patch.object(session.change, "paths", return_value=["app/[id]/page.tsx"]):
-            self.assertEqual(session._files_of(["app/[id]/page.tsx"]), ["app/[id]/page.tsx"], "also of a file outside the review")
+        for there in (review_tools.AFTER, review_tools.BEFORE):
+            with mock.patch.object(session.change, "paths", lambda side=review_tools.AFTER: ["app/[id]/page.tsx"] if side == there else []):
+                self.assertEqual(session._files_of(["app/[id]/page.tsx"] * 3), ["app/[id]/page.tsx"], "also of a file outside the review")
+        with self.assertRaisesRegex(review_tools.ToolError, "more than 400 paths"):
+            session._files_of(["x"] * 401)
 
     def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
         told: list = []

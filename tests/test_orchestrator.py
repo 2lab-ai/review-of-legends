@@ -272,6 +272,13 @@ class ResultsTest(unittest.TestCase):
         report, _ = read([finding("tests#1")], [], items["tests#1"])
         self.assertIn("Raised by tests with a lower priority; a P1 after the orchestrator's check in the code.", report.findings[0]["body"])
 
+    def test_a_required_reviewer_answers_only_for_a_blocker_it_raised_as_one(self) -> None:
+        items = {item.id: item for item in (raised("a#1", 2, "a"), raised("b#1", 2, "b"), raised("c#1", 1, "c"))}
+        for order in (["a#1", "b#1", "c#1"], ["b#1", "c#1", "a#1"]):
+            finding_ = {"priority": 1, "severity": "high", "sources": order}
+            after = orc.results_after(orc.Report(findings=[finding_]), [{"agent": name, "findings": []} for name in "abc"], items, ["a", "b"])
+            self.assertEqual([item["agent"] for item in after if item["findings"]], ["c"], order)
+
     def test_two_runs_of_one_reviewer_are_one_result_and_a_failed_one_does_not_hide_the_other(self) -> None:
         self.assertEqual(self.results()["correctness"]["summary"], "two three")
         failed = {"agent": "a", "summary": "timed out", "findings": [], "error": "timeout"}

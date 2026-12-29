@@ -33,6 +33,7 @@ _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body",
 UNFINISHED = "unfinished_files"
 #: Globs one assignment may hold: each is matched with every file under review.
 MAX_ASSIGNED_GLOBS = 20
+MAX_NAMES = 2 * review_tools.MAX_DIFF_PATHS
 
 
 @dataclasses.dataclass
@@ -360,7 +361,9 @@ class ReviewSession:
         ToolError for a glob that names none and for a list that is too long:
         cut, it would lose files without anybody being told.
         """
-        names = [review_tools.plain_path(str(path)) for path in paths]
+        if len(paths) > MAX_NAMES:
+            raise review_tools.ToolError(f"more than {MAX_NAMES} paths; split them between several calls")
+        names = list(dict.fromkeys(review_tools.plain_path(str(path)) for path in paths))
         globs = [name for name in names if review_tools.is_glob(name) and not self._is_file(name)]
         if len(globs) > MAX_ASSIGNED_GLOBS:
             raise review_tools.ToolError(f"more than {MAX_ASSIGNED_GLOBS} globs; name files, or use fewer and wider ones")
@@ -377,11 +380,12 @@ class ReviewSession:
         return found
 
     def _is_file(self, name: str) -> bool:
-        """Whether this is a file's name, whatever is in it: "app/[id]/page.tsx" is one. Files outside the review count."""
+        """Whether this is a file's name, whatever is in it: "app/[id]/page.tsx" is one. Files outside the review and
+        those that are gone after the change count."""
         if name in self._in_review:
             return True
         try:
-            return name in self.change.paths()
+            return name in self.change.paths() or name in self.change.paths(review_tools.BEFORE)
         except review_tools.ToolError:
             return False  # a repository too large to list
 

@@ -746,8 +746,9 @@ def results_after(
 ) -> List[Dict[str, Any]]:
     """The reviewers' results with the report's findings in place of what they raised, one result per agent.
 
-    Each finding goes to one of the agents that raised it: a required one if
-    there is any (its P0/P1 must fail the merge check), else the first source's.
+    Each finding goes to one of the agents that raised it, a P0/P1 to one that
+    raised it as one: a required one if there is any (its P0/P1 must fail the
+    merge check), else the first source's.
     A finding no reviewer raised goes to the orchestrator's own result, and so
     does a P0/P1 no reviewer raised as one: that is the orchestrator's word, and
     counts in the merge check as such.
@@ -759,8 +760,9 @@ def results_after(
         agents = [raised[source].agent for source in finding.get("sources") or [] if source in raised]
         blocks = finding.get("severity") == "high" or finding.get("priority") in (0, 1)
         said_so = [raised[source].agent for source in finding.get("sources") or [] if source in raised and raised[source].blocking]
-        lead = next((agent for agent in agents if agent in needed), agents[0] if agents else ID)
-        merged.get(ID if blocks and not said_so else lead, own)["findings"].append(finding)
+        behind = said_so if blocks else agents  # who raised a P0/P1 as a P2 does not answer for it
+        lead = next((agent for agent in behind if agent in needed), behind[0] if behind else ID)
+        merged.get(lead, own)["findings"].append(finding)
         for agent in said_so if blocks else ():
             merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
     return [*merged.values(), own]

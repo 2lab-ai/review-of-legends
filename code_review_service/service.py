@@ -3831,12 +3831,15 @@ def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[li
     raise ServiceError(f"the base branch moved {MAX_LISTINGS} times while the changed files were listed")
 
 
-def still_this_diff(client: Any, number: Any, head: str, base: str, listed: list[dict[str, Any]]) -> bool:
+def still_this_diff(
+    client: Any, number: Any, head: str, base: str, base_ref: str, listed: list[dict[str, Any]],
+) -> bool:
     """Whether the pull request is still the diff that was reviewed. Anything that cannot be read is a no."""
     try:
-        now = client.get_pr(number)
-        return (((now.get("head") or {}).get("sha"), (now.get("base") or {}).get("sha")) == (head, base)
-                and approver.diff_identity(client.list_files(number)) == approver.diff_identity(listed))
+        same = approver.diff_identity(client.list_files(number)) == approver.diff_identity(listed)
+        now = client.get_pr(number)  # after the list: a base that moves while it is fetched shows here
+        target = now.get("base") or {}
+        return same and ((now.get("head") or {}).get("sha"), target.get("sha"), target.get("ref")) == (head, base, base_ref)
     except Exception as exc:  # noqa: BLE001 - see above
         log(f"{client.repo} pr #{number}: not approved, the pull request could not be read again: {exc}")
         return False
@@ -4396,9 +4399,10 @@ def run_executive_summary_agent(
         "pr_number": str(pr.get("number")),
         "head_sha": str(pr.get("head", {}).get("sha", "")),
     }
-    # It reads no repository: a command shared with the reviewers finds a file without a server.
-    values["mcp_config"] = str(artifact_dir / "executive-summary.mcp.json")
-    write_private_text(Path(values["mcp_config"]), json.dumps({"mcpServers": {}}))
+    if any("{mcp_config}" in str(arg) for arg in command):
+        # It reads no repository: a command shared with the reviewers finds a file without a server.
+        values["mcp_config"] = str(artifact_dir / "executive-summary.mcp.json")
+        write_private_text(Path(values["mcp_config"]), json.dumps({"mcpServers": {}}))
     args = render_runner_command(command, values, policy)
     env = build_agent_environ(runner, artifact_dir, config_dir)
     try:
@@ -8538,6 +8542,12 @@ def review_pr(
                 threads_note,
             ])))
             log(f"{repo} pr #{number}: posting {review_event} review with {len(comments)} line comments (version {version})")
+            # Last, after the summary's model run and everything else that takes time, and before the
+            # attempt counts as posting: an interruption in here is not an unknown outcome.
+            if review_event == "APPROVE" and not still_this_diff(
+                    client, number, str(head_sha), base_sha, str((pr.get("base") or {}).get("ref") or ""), listed_files):
+                log(f"{repo} pr #{number}: posting COMMENT instead of APPROVE: the pull request is not the reviewed diff any more")
+                review_event = "COMMENT"
             # ``posting`` is the stage where the irreversible POST happens: an attempt
             # interrupted here has an unknown outcome and must never be auto-retried.
             # For an operator retry this write is load-bearing (``required``): without
@@ -8545,10 +8555,6 @@ def review_pr(
             # failure, so the recorder refuses and the POST does not happen.
             recorder.stage("posting", required=True)
             review_url = ""
-            # Last, after the summary's model run and everything else that takes time.
-            if review_event == "APPROVE" and not still_this_diff(client, number, str(head_sha), base_sha, listed_files):
-                log(f"{repo} pr #{number}: posting COMMENT instead of APPROVE: the pull request is not the reviewed diff any more")
-                review_event = "COMMENT"
             try:
                 try:
                     posted = client.create_review(number, head_sha, body, comments, event=review_event)
