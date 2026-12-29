@@ -453,7 +453,7 @@ def diff_identity(files: List[Dict[str, Any]]) -> str:
 
 def blockers(
     *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]],
-    filled: int = 0, softened_findings: bool = False, patch_gaps: int = 0,
+    filled: int = 0, softened_findings: bool = False, patch_gaps: int = 0, base_moved: bool = False,
 ) -> List[str]:
     """Why this review does not pass; [] when it does.
 
@@ -463,7 +463,9 @@ def blockers(
     (``patch_gaps``, counted from review_scope.patch_gaps) and any recovery
     counted by ``filled``: an approval rests on GitHub's own per-file patches.
     ``softened_findings``: a reviewer raised a P0/P1 that the orchestrator
-    lowered or left out; a person decides on such a head.
+    lowered or left out; a person decides on such a head. ``base_moved``: the
+    base was another commit by the time GitHub listed the files, so what the
+    models opened may not be what an approval would be for.
     """
     reasons = []
     if not all_agents_succeeded:
@@ -478,6 +480,8 @@ def blockers(
         counts = collections.Counter(reason for _, reason in not_read)
         detail = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
         reasons.append(f"{len(not_read)} changed file(s) not reviewed in full ({detail})")
+    if base_moved:
+        reasons.append("the base branch moved while the change was being read")
     if patch_gaps:
         reasons.append(f"GitHub sent no whole patch for {patch_gaps} file(s)")
     if filled:

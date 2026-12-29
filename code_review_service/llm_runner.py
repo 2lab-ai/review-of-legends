@@ -443,21 +443,23 @@ class McpTools:
 
     A small client of MCP's Streamable HTTP transport: JSON-RPC over POST with
     plain JSON answers, which is what the review's server speaks. The file is
-    a ``mcpServers`` one that names that one server, or none (``url`` is then
-    empty): a run without tools.
+    the one review_mcp.ReviewServer.client_config writes: ``mcpServers`` with
+    that one server. Two could offer a tool of one name, so a second one is
+    refused; no released version took any. An empty object is a run without
+    tools (``url`` is then empty).
     """
 
     def __init__(self, path: str) -> None:
         try:
             servers = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"]
             self.url, self.headers = "", {}
-            if servers:
+            if servers != {}:
                 (server,) = servers.values()
                 self.url, self.headers = str(server["url"]), dict(server.get("headers") or {})
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RunnerError(f"--mcp-config is no mcpServers file with one server: {type(exc).__name__}") from exc
         parts = urllib.parse.urlsplit(self.url)
-        if self.url and (parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS):
+        if servers and (parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS):
             raise RunnerError("--mcp-config names a server that is not on this host")
         self.definitions: list = []
         self._ids = 0

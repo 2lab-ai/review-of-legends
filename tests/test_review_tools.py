@@ -318,9 +318,10 @@ class BudgetTest(_Case):
 class GlobTest(unittest.TestCase):
     PATTERNS = ("*.py", "/app.py", "src/**", "src/**/*.py", "**/test_*", "a/*/c.py", "a/**/c.py", "**", "*", "s?c/*.{py,js}", "{src,a}/**",
                 "src/[a-c]*.py", "src/[!a]*.py", "[x", "{a,b", "a.b", "**/*.{test,spec}.js", "src**py", "/src/", "{**/,x}y.py", "a//c.py",
-                "SRC/App.PY")
+                "SRC/App.PY", "src/[{}].py", "[{,}]*", "*.js", "*.\u212a")
     PATHS = ("app.py", "src/app.py", "src/b/app.py", "src/b/c/test_x", "test_x.py", "a/b/c.py", "a/c.py", "a/b/d/c.py", "src", "src/", "soc/x.js",
-             "src/x.test.js", "axb", "a.b", "[x", "{a,b", "y.py", "k/y.py", "srcpy", "src/deep/py", "", "/", "src/x.py", "src/app/x.py", "a\nb.py")
+             "src/x.test.js", "axb", "a.b", "[x", "{a,b", "y.py", "k/y.py", "srcpy", "src/deep/py", "", "/", "src/x.py", "src/app/x.py", "a\nb.py", "src/{.py", "src/}.py", "{x", ",x",
+             "app.j\u017f", "x.k", "x.\u212a")
 
     def test_it_means_what_the_scopes_globs_mean(self) -> None:
         for pattern in self.PATTERNS:
@@ -340,6 +341,15 @@ class GlobTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         with self.assertRaisesRegex(rt.ToolError, "more than 64 patterns"):
             rt.Glob("{a,b}" * 7)
+
+    def test_the_tools_match_with_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, head = make_change(Path(tmp) / "repo", {"a": "a\n"}, {"a" * 200: "x\n"})
+            reader = rt.Reader(rt.Change(Path(tmp) / "repo", base, head))
+            for tool, args in (("list_files", {}), ("changed_files", {}), ("search", {"pattern": "x"})):
+                started = time.monotonic()
+                self.assertNotIn("aaa", reader.call(tool, {**args, "glob": "*a" * 11 + "c"})[0])
+                self.assertLess(time.monotonic() - started, 5)
 
 
 class RepositoryTest(_Case):

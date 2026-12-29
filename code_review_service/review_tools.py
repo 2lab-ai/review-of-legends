@@ -608,7 +608,7 @@ class Reader:
         for path in paths:
             name = plain_path(path)
             matched = [item for item in files if name in (item.path, item.old_path)]
-            if not matched and any(char in name for char in "*?[{"):
+            if not matched and is_glob(name):
                 wanted = _glob(name)
                 matched = [item for item in files if wanted.fullmatch(item.path) and not _secret(item)]
             if not matched:
@@ -751,16 +751,16 @@ class Glob:
         text = pattern.strip()
         rooted = text.startswith("/") or "/" in text.lstrip("/")
         text = text.lstrip("/")
-        choices = [""]
-        while text:
-            head, brace, rest = text.partition("{")
-            inside, close, after = rest.partition("}")
-            if brace and not close:
-                head, inside, after = text, "", ""
-            choices = [choice + head + one for choice in choices for one in (inside.split(",") if close else [""])]
+        choices, at = [""], 0
+        while at < len(text):
+            # A character class is copied whole: a brace in it is one of its characters.
+            close = text.find({"[": "]", "{": "}"}.get(text[at], "\0"), at + 1)
+            end = close if close > 0 else at
+            parts = text[at + 1:close].split(",") if close > 0 and text[at] == "{" else [text[at:end + 1]]
+            choices = [choice + part for choice in choices for part in parts]
             if len(choices) > MAX_GLOB_CHOICES:
                 raise ToolError(f"that glob stands for more than {MAX_GLOB_CHOICES} patterns; ask for fewer at a time")
-            text = after
+            at = end + 1
         self._patterns = [([] if rooted else [(_DIRS, None)]) + _glob_tokens(choice) for choice in dict.fromkeys(choices)]
 
     def fullmatch(self, path: str) -> bool:
@@ -798,7 +798,7 @@ def _glob_tokens(text: str) -> List[Tuple[str, Any]]:
             out.append((_ONE, re.compile(f"[{body}]", re.IGNORECASE | re.DOTALL).fullmatch))
             at = close + 1
         else:
-            out.append((_ONE, char.lower().__eq__))
+            out.append((_ONE, lambda one, wanted=char.casefold(): one.casefold() == wanted))
             at += 1
     return out
 
@@ -822,7 +822,7 @@ def _glob_matches(tokens: Sequence[Tuple[str, Any]], path: str) -> bool:
         for at, inside in places:
             kind, test = tokens[at] if at < end else ("", None)
             if kind == _ONE:
-                if test(char.lower()) or test(char):
+                if test(char):
                     after.add((at + 1, False))
             elif kind == _STAR:
                 if char != "/":
@@ -858,9 +858,13 @@ def _whole(value: Any, default: int) -> int:
         return default
 
 
+def is_glob(path: str) -> bool:
+    return any(char in path for char in "*?[{")
+
+
 def matching(glob: str, files: Iterable[str]) -> List[str]:
     """The ``files`` a glob stands for; none for text that is no glob."""
-    if not any(char in glob for char in "*?[{"):
+    if not is_glob(glob):
         return []
     try:
         wanted = _glob(glob)

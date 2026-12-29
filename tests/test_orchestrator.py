@@ -357,6 +357,7 @@ class SettingsTest(unittest.TestCase):
         base = {"all_agents_succeeded": True, "required_failed": False, "not_read": []}
         self.assertEqual(approver.blockers(**base, blocking_findings=False), [])
         self.assertEqual(len(approver.blockers(**base, blocking_findings=False, softened_findings=True)), 1)
+        self.assertEqual(approver.blockers(**base, blocking_findings=False, base_moved=True), ["the base branch moved while the change was being read"])
 
 
 if __name__ == "__main__":

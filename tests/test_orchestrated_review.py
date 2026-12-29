@@ -430,7 +430,8 @@ class OrchestratedReviewTest(Review):
             return {"run_id": "r0", "head_sha": head, "results": {item["agent"]: {**item, svc.REVIEWED_BASE_KEY: base} for item in kept}}
 
         self.reviewers.update(correctness=[], security=[LOST])
-        twice = (orc.RUN_REVIEWERS, {"reviewers": [{"agent": "correctness", "instructions": "a"}, {"agent": "correctness", "instructions": "THE OTHER"}]})
+        twice = (orc.RUN_REVIEWERS, {"reviewers": [
+            {"agent": "correctness", "instructions": "a"}, {"agent": "correctness", "instructions": "THE OTHER", "paths": ["src/extra.py"]}]})
         play = self.play
         self.model.close()
         self.model = FakeModel(lambda request: (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
@@ -440,15 +441,16 @@ class OrchestratedReviewTest(Review):
         self.assertFalse(self.review(min_successful_agents=1, model_policy={"model": "m-1", "effort": "low", "fallback_models": []},
                                      orchestrator={"model": "", "effort": "high"}))
         kept += self.run_row["agent_results"]
-        self.assertEqual({item["agent"]: item.get(review_session.UNFINISHED) for item in kept}, {"correctness": True, "security": None})
+        self.assertEqual({item["agent"]: item.get(review_session.UNFINISHED) for item in kept}, {"correctness": ["src/extra.py"], "security": None})
         found = report([{**KEEP, "sources": ["security#1"]}])
         self.lead = [[(orc.REVIEW_STATUS, {}), ("diff", {})], [found], [found]]
         self.assertTrue(self.review(reuse=reuse, min_successful_agents=1))
         self.assertIn("another run of it failed there", json.dumps(self.lead_requests[-1]["messages"]))
         self.assertEqual(self.status(), "failure", "a required reviewer still has files to read")
-        self.lead = [[call("correctness")], [found]]
+        self.reads = [("diff", {"paths": ["src/extra.py"]})]
+        self.lead = [[call("correctness", paths=["src/extra.py"]), ("diff", {})], [found]]
         self.assertTrue(self.review(reuse=reuse, min_successful_agents=1))
-        self.assertEqual(self.status(), "success")
+        self.assertEqual(self.status(), "success", "the files of the failed run were read, and no others need to be")
 
     def test_every_run_counts_in_the_tokens(self) -> None:
         self.lead = [[call("correctness"), call("correctness")], [report([{**KEEP, "sources": ["correctness#1", "correctness.2#1"]}])]]
@@ -462,6 +464,10 @@ class OrchestratedReviewTest(Review):
         self.lead = [[call("correctness")], [report()]]
         self.assertTrue(self.review(**trusted))
         self.assertEqual(self.client.posted[-1][2], "APPROVE", "the control")
+        self.lead = [[call("correctness")], [report()]]
+        with mock.patch.object(_Client, "get_pr", lambda client, number: {"base": {"sha": "f" * 40}}, create=True):
+            self.assertTrue(self.review(**trusted))
+        self.assertEqual(self.client.posted[-1][2], "COMMENT", "the base moved while the files were listed")
         elsewhere = {**KEEP, "sources": [], "line": 900, "existing_code": "guard(rules) is gone"}
         for raised, answer in (([], report([elsewhere])), ([LOST], report([], [DROP])),
                                ([LOST], report([{**KEEP, "priority": 2, "lowered_because": "x", "evidence": DROP["evidence"]}]))):
@@ -598,14 +604,32 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session.runs[0].paths, ("src/rules.py", "src/extra.py", "other/*.py"))
         self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"\n  ]', text)
 
+    def test_an_assignment_that_is_too_large_is_refused_and_not_cut(self) -> None:
+        session = self.session()
+        session._in_review = tuple(f"src/f{n}.py" for n in range(201))
+        for paths, why in ((["src/*.py"], "that is 201 files, one call takes 200"), ([f"{n}*" for n in range(21)], "more than 20 globs")):
+            text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": paths}]})
+            self.assertTrue(failed)
+            self.assertIn(why, text)
+        self.assertEqual((self.ran, session.runs), ([], []))
+
     def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
         session = self.session()
         session._one(late := session._new_run("a"), time.monotonic() + review_session.MIN_REVIEWER_SECONDS - 5)
         self.assertEqual((late.failed, self.ran), (True, []))
-        with mock.patch.object(session._pool, "submit", side_effect=RuntimeError("can't start new thread")):
+        queued: list = []
+
+        def no_thread(work, *args):
+            queued.append((work, args))  # as the executor does: it is in the queue before the thread is asked for
+            raise RuntimeError("can't start new thread")
+
+        with mock.patch.object(session._pool, "submit", no_thread):
             text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "b", "instructions": "i"}]})
         self.assertFalse(failed)
         self.assertIn("could not be started", text)
+        for work, args in queued:
+            work(*args)  # another worker comes by later
+        self.assertEqual(self.ran, [], "what was given up on does not run after all")
         session.call("diff", {})
         self.assertNotIn("still at work", session.call(orc.SUBMIT_REPORT, report()[1])[0])
 

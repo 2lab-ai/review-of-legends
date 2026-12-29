@@ -29,8 +29,10 @@ MAX_FILES_NAMED = 100
 _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body", "failure_scenario", "assumes", "confidence")
 
 
-#: Marks a kept result whose reviewer had another run that failed and was not made up for.
-UNFINISHED = "unfinished_run"
+#: In a kept result: the files on which another run of that reviewer failed and was not made up for ([]: all under review).
+UNFINISHED = "unfinished_files"
+#: Globs one assignment may hold: each is matched with every file under review.
+MAX_ASSIGNED_GLOBS = 20
 
 
 @dataclasses.dataclass
@@ -42,6 +44,7 @@ class Run:
     instructions: str = ""
     paths: Tuple[str, ...] = ()
     batch: int = 0  #: which run_reviewers call it came with
+    begun: bool = False
     opened: bool = False  #: it saw at least a part of the change
     result: Optional[Dict[str, Any]] = None
     raised: Tuple[orchestrator.Raised, ...] = ()
@@ -53,8 +56,8 @@ class Run:
 
     @property
     def unfinished(self) -> bool:
-        """Kept from an attempt in which another run of this reviewer failed: nobody knows any more on which files."""
-        return self.reused and self.result is not None and self.result.get(UNFINISHED) is True
+        """Kept from an attempt in which another run of this reviewer failed; ``paths`` are that run's."""
+        return self.reused and self.result is not None and isinstance(self.result.get(UNFINISHED), list)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,7 +124,7 @@ class ReviewSession:
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel), thread_name_prefix="reviewer")
         self._server = review_mcp.ReviewServer(version=version, log=log)
         for result in kept:
-            run = self._new_run(str(result["agent"]))
+            run = self._new_run(str(result["agent"]), paths=[str(path) for path in result.get(UNFINISHED) or []])
             run.reused = True
             self._finish(run, result)
 
@@ -251,6 +254,14 @@ class ReviewSession:
         with self._lock:
             return [run for run in self.runs if (run.failed or run.unfinished) and not repeated(run)]
 
+    def unfinished(self) -> Dict[str, List[str]]:
+        """Agent id -> the files its failed runs leave open; [] when one of them was about every file."""
+        found: Dict[str, List[str]] = {}
+        for run in self.failed_runs():
+            before = found.get(run.agent)
+            found[run.agent] = [] if not run.paths or before == [] else sorted({*(before or []), *run.paths})
+        return found
+
     def _unread(self) -> List[str]:
         return review_tools.unread(self._in_review, self.coverage)
 
@@ -282,7 +293,8 @@ class ReviewSession:
         asked = args.get("reviewers")
         if not isinstance(asked, list) or not asked:
             return "reviewers is a list with at least one entry", True
-        problems = []
+        problems: List[str] = []
+        assigned: List[List[str]] = []
         for item in asked:
             agent = item.get("agent") if isinstance(item, dict) else None
             if agent not in self.agents:
@@ -291,6 +303,15 @@ class ReviewSession:
                 problems.append(f"{agent}: write its instructions")
             elif not isinstance(item.get("paths") or [], list):
                 problems.append(f"{agent}: paths is a list")
+            elif sum(1 for path in item.get("paths") or [] if review_tools.is_glob(str(path))) > MAX_ASSIGNED_GLOBS:
+                problems.append(f"{agent}: more than {MAX_ASSIGNED_GLOBS} globs; name files, or use fewer and wider ones")
+            else:
+                files = self._files_of(item.get("paths") or [])
+                if len(files) > review_tools.MAX_DIFF_PATHS:
+                    # Cutting the list would lose files without anybody being told.
+                    problems.append(f"{agent}: that is {len(files)} files, one call takes {review_tools.MAX_DIFF_PATHS}: "
+                                    "split them between several calls")
+                assigned.append(files)
         if problems:
             return "; ".join(problems), True
         with self._lock:
@@ -304,18 +325,18 @@ class ReviewSession:
                 return "there is no time left to run reviewers: check what you have and submit the report", True
             self._batches += 1
             runs = [
-                self._new_run(
-                    item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS],
-                    self._files_of(item.get("paths") or [])[: review_tools.MAX_DIFF_PATHS],
-                ) for item in asked
+                self._new_run(item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS], files)
+                for item, files in zip(asked, assigned)
             ]
         self._tell(runs)
         futures = {}
         for run in runs:
             try:
                 futures[self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS)] = run
-            except RuntimeError as exc:  # no thread to be had: without a result it would count as still at work
-                self._finish(run, _not_run(run, f"it could not be started: {exc}"))
+            except RuntimeError as exc:  # no thread to be had, but the run is in the queue already
+                with self._lock:
+                    if not run.begun:  # else another worker has taken it, and it is waited for as still at work
+                        self._finish(run, _not_run(run, f"it could not be started: {exc}"))
         for future in concurrent.futures.as_completed(futures):
             future.result()
             self._tell([futures[future]])
@@ -342,6 +363,10 @@ class ReviewSession:
                 self._log(f"WARNING showing the reviewers' progress failed: {type(exc).__name__}: {exc}")
 
     def _one(self, run: Run, end: float) -> None:
+        with self._lock:
+            if run.result is not None:
+                return  # given up on before its turn came
+            run.begun = True
         if end - time.monotonic() < MIN_REVIEWER_SECONDS:  # it waited for the ones before it
             return self._finish(run, _not_run(run, "no time was left when its turn came"))
         connection = None
@@ -430,7 +455,7 @@ class ReviewSession:
 
 
 def _not_run(run: Run, why: str) -> Dict[str, Any]:
-    return {"agent": run.agent, "summary": f"the reviewer did not run: {why}", "findings": [], "error": why}
+    return {"agent": run.agent, "summary": f"the reviewer did not run: {why}", "findings": [], "error": why, "not_run": True}
 
 
 def _clip(value: Any) -> Any:

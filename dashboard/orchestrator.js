@@ -98,13 +98,15 @@ export function createOrchestratorHandlers({ getModel, getCatalog, api, render, 
   // Another tab changed the setting: what is typed here stays, and what was not touched follows,
   // or saving the one field would put the other back to what it was.
   const refresh = () => run('loading', () => api.orchestrator(), (model, before) => {
-    if (!model.draft || !before) return follow(model);
+    if (!model.draft || !before) {
+      follow(model);
+      return;
+    }
     const { draft, setting } = model;
     model.draft = {
       model: draft.model === before.model ? setting.model : draft.model,
       effort: draft.effort === before.effort ? setting.effort : draft.effort,
     };
-    return undefined;
   });
 
   return {

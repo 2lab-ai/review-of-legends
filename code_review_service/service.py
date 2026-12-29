@@ -3792,6 +3792,19 @@ def same_repository_config(
     return not note and review_scope.settings_for(config, client.repo, block) == used
 
 
+def pull_request_base(client: Any, number: Any) -> str:
+    """The base commit GitHub names now, "" when it cannot be read.
+
+    Read after the files were listed: a base that moved since the pull request
+    was read means the list may be of another diff than the clone's.
+    """
+    try:
+        return str((client.get_pr(number).get("base") or {}).get("sha") or "")
+    except Exception as exc:  # noqa: BLE001 - unknown is no news: the approval reads the base again before it approves
+        log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
+        return ""
+
+
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
     """Whether a generator's notice in GitHub's patches can be trusted to leave an existing file out.
 
@@ -4704,10 +4717,9 @@ def run_model(
     args = render_runner_command(command, values, policy)
     if mcp_config:
         args += review_tool_args(command, str(tools_file))
-        write_private_text(tools_file, mcp_config)
-    elif any("{mcp_config}" in str(arg) for arg in command):
+    if mcp_config or any("{mcp_config}" in str(arg) for arg in command):
         # A command shared with the reviewers names the file: for a run without tools it holds no server.
-        write_private_text(tools_file, json.dumps({"mcpServers": {}}))
+        write_private_text(tools_file, mcp_config or json.dumps({"mcpServers": {}}))
     if any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in command):
         args += list(options)
     try:
@@ -5510,7 +5522,7 @@ def build_review_body(
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
     extra_rows = [row for row in (summary_meta,) if row]
-    invocations = sum(1 for result in invoked if result.get("reused") is not True) + len(extra_rows)
+    invocations = sum(1 for result in invoked if result.get("reused") is not True and not result.get("not_run")) + len(extra_rows)
     totals = llm_totals(llm_rows + extra_rows)
     if policy:
         lines[-1] += "  "
@@ -7797,6 +7809,7 @@ def review_pr(
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
             listed_files = client.list_files(number)
+            base_moved = pull_request_base(client, number) not in ("", base_sha)
             # The repository's own scope keys, at the base commit (never the head),
             # read first: only files in the scope are worth filling.
             repo_config, repo_config_note = read_repository_config(client, base_sha)
@@ -8192,7 +8205,7 @@ def review_pr(
             called = [agent_id for agent_id in by_id if any(result.get("agent") == agent_id for result in results)]
             answered_by = {str(result.get("agent")) for result in successful_agents}
             # Some of its runs answered, another one failed and was not called again: its part of the change is open.
-            unfinished = {run.agent for run in session.failed_runs()}
+            unfinished = set(session.unfinished())
             min_successful = min(int(config.get("min_successful_agents", len(agents))), len(called))
             # Which files somebody opened to the end. A partial review says how many in the scope nobody did;
             # the reviewed status stays a success (it records review history) and says so too.
@@ -8219,7 +8232,8 @@ def review_pr(
                 stamp = {REVIEWED_BASE_KEY: base_sha, REVIEWED_DIFF_KEY: diff_sha, REVIEWED_LANGUAGE_KEY: review_language}
                 kept = dashboard_execution.bounded_agent_results(
                     [{**{key: value for key, value in result.items() if key != review_session.UNFINISHED}, **stamp,
-                      **({review_session.UNFINISHED: True} if result.get("agent") in unfinished else {})}
+                      **({review_session.UNFINISHED: session.unfinished()[str(result.get("agent"))]}
+                         if result.get("agent") in unfinished else {})}
                      for result in orchestrator.merge_runs(successful_agents)])
                 kept_ids = {item["agent"] for item in kept}
                 left_out = sorted(answered_by - kept_ids)
@@ -8400,7 +8414,7 @@ def review_pr(
                 for group in comment_groups
             ]
             all_agents_succeeded = len(answered_by - unfinished) == len(called)
-            can_approve = approval_enabled(config) and can_approve_pr(client, config, pr)
+            can_approve = approval_enabled(config) and not base_moved and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
@@ -8618,6 +8632,7 @@ def review_pr(
                     patch_gaps=len(patch_gaps),
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
+                    base_moved=base_moved,
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under
