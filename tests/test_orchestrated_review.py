@@ -579,13 +579,14 @@ class OrchestratedReviewTest(Review):
             self.assertTrue(self.review())
         self.assertIn("- `src/extra.py` — nobody opened its whole diff", self.body)
         self.assertTrue(any("not the same change in GitHub's list" in line for line in self.logged))
-        self.lead = [[("diff", {})], [report()], [report()]]
+        self.reviewers["correctness"] = []
+        self.lead = [[call("correctness"), ("diff", {"paths": ["README.md"]})], [report()], [report()]]
         real, seen = svc.ReviewEvidence, []
         with mock.patch.dict(PATCHES[1], {"additions": 7}), \
              mock.patch.object(svc, "ReviewEvidence", lambda **fields: seen.append(fields["seen"]) or real(**fields)):
             self.assertTrue(self.review())
-        self.assertIn("src/rules.py", seen[0][orc.ID])
-        self.assertNotIn("src/extra.py", seen[0][orc.ID], "nor does it settle an earlier thread on that file")
+        self.assertEqual(seen, [{"correctness": {"src/rules.py"}, orc.ID: set()}],
+                         "neither that file nor one outside the review settles an earlier thread")
 
     def test_a_retry_hands_over_what_an_earlier_attempt_found(self) -> None:
         def reuse(head, base):
@@ -719,8 +720,9 @@ class SessionTest(unittest.TestCase):
         session._in_review = tuple(f"app/[locale]/p{n}.tsx" for n in range(30))
         self.assertFalse(session.call(orc.RUN_REVIEWERS, {"reviewers": [
             {"agent": "a", "instructions": "i", "paths": list(session._in_review)}]})[1], "these are names, not globs")
-        with mock.patch.object(session.change, "has", lambda path: path == "app/[id]/page.tsx"):
-            self.assertEqual(session._files_of(["app/[id]/page.tsx"] * 3), ["app/[id]/page.tsx"], "also of a file outside the review")
+        for there in (review_tools.AFTER, review_tools.BEFORE):
+            with mock.patch.object(session.change, "paths", lambda side=review_tools.AFTER: ["app/[id]/page.tsx"] if side == there else []):
+                self.assertEqual(session._files_of(["app/[id]/page.tsx"] * 3), ["app/[id]/page.tsx"], "also of a file outside the review")
         with self.assertRaisesRegex(review_tools.ToolError, "more than 400 paths"):
             session._files_of(["x"] * 401)
 

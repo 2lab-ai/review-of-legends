@@ -8436,8 +8436,10 @@ def review_pr(
                 succeeded=frozenset(
                     str(result.get("agent")) for result in successful_agents if result.get("reused") is not True
                 ),
-                # What the review does not count as read settles no earlier thread either.
-                seen={agent: read - differing for agent, read in session.read_by().items()},
+                # Only files under review whose diff is GitHub's: a rename in the clone also counts its old
+                # name as read, and a model may open files the review leaves out.
+                seen={agent: read & ({str(item.get("filename")) for item in scope.reviewed} - differing)
+                      for agent, read in session.read_by().items()},
                 renamed=renamed,
                 files=frozenset(str(item.get("filename")) for item in files if item.get("filename")),
                 head=str(head_sha),

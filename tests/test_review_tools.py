@@ -196,17 +196,13 @@ class ChangeTest(_Case):
         self.assertNotIn("notes.txt", self.ok(reader, "changed_files"))
         self.assertEqual(self.ok(reader, "search", pattern="KEY", side="before"), rt.NO_MATCHES)
 
-    def test_a_file_is_found_by_its_name_on_either_side_without_a_list(self) -> None:
-        change = self.reader({"app/[id]/old.py": "x\n", "a": "a\n"}, {"app/[id]/old.py": None, "app/[id]/new.py": "y\n"}).change
-        with mock.patch.object(change, "paths", side_effect=rt.ToolError("too large to list")):
-            for path, there in (("app/[id]/old.py", True), ("app/[id]/new.py", True), ("app/[id]", False), ("app/i/new.py", False), ("", False)):
-                with self.subTest(path=path):
-                    self.assertEqual(change.has(path), there)
-
     def test_what_github_lists_is_compared_with_the_clone(self) -> None:
         change = self.reader().change
-        listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0} for item in change.files()]
+        listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0,
+                   **({"previous_filename": item.old_path} if item.old_path else {})} for item in change.files()]
         self.assertEqual(rt.differing(change, listed), frozenset())
+        other_source = [{**item, "previous_filename": "gone.py"} if item["filename"] == "new_name.py" else item for item in listed]
+        self.assertEqual(rt.differing(change, other_source), {"new_name.py"})
         listed[0] = {**listed[0], "additions": 99}
         self.assertEqual(rt.differing(change, [*listed, {"filename": "elsewhere.py"}]), {listed[0]["filename"], "elsewhere.py"})
 

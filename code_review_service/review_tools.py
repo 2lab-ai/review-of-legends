@@ -398,12 +398,6 @@ class Change:
             raise ToolError(f"{path} is a binary file")
         return data.decode("utf-8", errors="replace")
 
-    def has(self, path: str) -> bool:
-        """Whether ``path`` is a file before or after the change, asked by name: a repository can be too large to list."""
-        if not path or "\0" in path:
-            return False
-        return any(self.git(["cat-file", "-t", f"{commit}:{path}"])[1].strip() == b"blob" for commit in self.commits.values())
-
     def paths(self, side: str = AFTER) -> List[str]:
         """Every file on ``side`` but the secret ones."""
         with self._lock:
@@ -887,19 +881,20 @@ def matching(glob: str, files: Iterable[str]) -> List[str]:
 
 
 def differing(change: Change, listed: Iterable[Mapping[str, Any]]) -> FrozenSet[str]:
-    """The files of GitHub's list that are not the same change in the clone, by name and counted lines.
+    """The files of GitHub's list that are not the same change in the clone, by both names and counted lines.
 
     The list is read after the pull request's base commit was: when the base
     moved in between, it describes another diff than the one the models open,
     and what they opened says nothing about it.
     """
     try:
-        here = {item.path: (item.added or 0, item.deleted or 0) for item in change.files()}
+        here = {item.path: (item.old_path, item.added or 0, item.deleted or 0) for item in change.files()}
     except ToolError:
         here = {}
     return frozenset(
         str(item.get("filename")) for item in listed
-        if here.get(str(item.get("filename"))) != (item.get("additions") or 0, item.get("deletions") or 0))
+        if here.get(str(item.get("filename"))) != (
+            str(item.get("previous_filename") or ""), item.get("additions") or 0, item.get("deletions") or 0))
 
 
 def unread(files: Iterable[str], coverage: Coverage) -> List[str]:
