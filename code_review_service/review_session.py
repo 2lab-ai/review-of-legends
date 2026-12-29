@@ -218,11 +218,13 @@ class ReviewSession:
                 "reviewer": run.name, "status": "failed", "why": str(run.result.get("summary") or "")[:300],
                 "was_asked": run.instructions, "paths": list(run.paths),
             }
-        missed = [path for path in run.paths if path in self._in_review and path not in self.coverage.read_by(run.name)]
+        # A kept one speaks for the run that failed beside it: what is still open of that, not what it had opened itself.
+        missed = (self._open_files(run) or []) if run.unfinished else [
+            path for path in run.paths if path in self._in_review and path not in self.coverage.read_by(run.name)]
         return {
             "reviewer": run.name,
             "status": "answered" if not run.reused else "answered in an earlier try on this commit" + (
-                ", but another run of it failed there: call it again on the files it still has to read" if run.unfinished else ""),
+                ", but another run of it failed there: call it again on the files below" if run.unfinished and missed else ""),
             **({"did_not_open_in_full": missed} if missed else {}),
             "summary": str(run.result.get("summary") or "")[:1500],
             "findings": [
@@ -321,6 +323,9 @@ class ReviewSession:
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
+            left = self._calls_left()  # again: another call may have taken them since
+            if len(asked) > left:
+                return f"{left} calls are left in this review; you asked for {len(asked)}", True
             seconds = self._deadline - time.monotonic() - REPORT_RESERVE_SECONDS
             if seconds < MIN_REVIEWER_SECONDS:
                 return "there is no time left to run reviewers: check what you have and submit the report", True
@@ -356,7 +361,7 @@ class ReviewSession:
         cut, it would lose files without anybody being told.
         """
         names = [review_tools.plain_path(str(path)) for path in paths]
-        globs = [name for name in names if name not in self._in_review and review_tools.is_glob(name)]
+        globs = [name for name in names if review_tools.is_glob(name) and not self._is_file(name)]
         if len(globs) > MAX_ASSIGNED_GLOBS:
             raise review_tools.ToolError(f"more than {MAX_ASSIGNED_GLOBS} globs; name files, or use fewer and wider ones")
         found: List[str] = []
@@ -370,6 +375,15 @@ class ReviewSession:
             raise review_tools.ToolError(
                 f"that is {len(found)} files, one call takes {review_tools.MAX_DIFF_PATHS}: split them between several calls")
         return found
+
+    def _is_file(self, name: str) -> bool:
+        """Whether this is a file's name, whatever is in it: "app/[id]/page.tsx" is one. Files outside the review count."""
+        if name in self._in_review:
+            return True
+        try:
+            return name in self.change.paths()
+        except review_tools.ToolError:
+            return False  # a repository too large to list
 
     def _tell(self, runs: Sequence[Run]) -> None:
         """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""

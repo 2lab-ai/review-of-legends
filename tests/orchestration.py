@@ -84,20 +84,16 @@ def call_everyone(session: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
     return {"agent": orchestrator.ID, "summary": session.report.summary, "findings": []}
 
 
-def _unless_it_reads_pulls(real: Any, answer: Any) -> Any:
-    """``real`` for a client that can read a pull request again; most of these tests' clients know one that never changes."""
-    return lambda client, *args: real(client, *args) if hasattr(client, "get_pr") else answer(client, *args)
-
-
 def everyone_reviews() -> None:
     _patches.append((
         mock.patch.object(svc, "open_change", lambda *args: NoChange()),
         mock.patch.object(svc, "run_orchestrator", call_everyone),
         # There is no clone to compare GitHub's list with.
         mock.patch.object(review_tools, "differing", lambda *args: frozenset()),
-        mock.patch.object(svc, "list_files_of_base", _unless_it_reads_pulls(
-            svc.list_files_of_base, lambda client, pr, number: (client.list_files(number), str((pr.get("base") or {}).get("sha") or ""), True))),
-        mock.patch.object(svc, "still_this_diff", _unless_it_reads_pulls(svc.still_this_diff, lambda *args: True)),
+        # Their pull request never changes, and most of these clients cannot read it a second time.
+        mock.patch.object(svc, "list_files_of_base", lambda client, pr, number: (
+            client.list_files(number), str((pr.get("base") or {}).get("sha") or ""), True)),
+        mock.patch.object(svc, "still_this_diff", lambda *args: True),
     ))
     for patch in _patches[-1]:
         patch.start()

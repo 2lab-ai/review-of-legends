@@ -3804,26 +3804,28 @@ def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[li
     is diffed against the commit named here: they must be one, or the models
     open another change than the one the review is posted on. So the base is
     read again after the list, and the list is fetched again when it moved.
-    One that keeps moving, or another branch, fails the attempt: the poll loop
-    starts it again. One that cannot be read again is not confirmed: the review
-    goes on, and nothing is approved on it.
+    One that keeps moving, another branch or a new commit on the pull request
+    fails the attempt: the poll loop starts it again. A base that cannot be read
+    again is not confirmed: the review goes on, and nothing is approved on it.
     """
-    named = pr.get("base") or {}
+    named, head = pr.get("base") or {}, (pr.get("head") or {}).get("sha")
     base = str(named.get("sha") or "")
-    listed: list[dict[str, Any]] = []
     for _ in range(MAX_LISTINGS):
         listed = client.list_files(number)
         try:
-            now = client.get_pr(number).get("base") or {}
+            current = client.get_pr(number)
+            now = current.get("base") or {}
         except Exception as exc:  # noqa: BLE001 - see above
             log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
             return listed, base, False
+        if now.get("ref") not in (None, named.get("ref")):
+            raise ServiceError(f"the pull request was retargeted to {now.get('ref')} while its files were listed")
+        if (current.get("head") or {}).get("sha") not in (None, head):
+            raise ServiceError("the pull request got a new commit while its files were listed")
         if not now.get("sha"):
             return listed, base, False
         if now["sha"] == base:
             return listed, base, True
-        if now.get("ref") not in (None, named.get("ref")):
-            raise ServiceError(f"the pull request was retargeted to {now.get('ref')} while its files were listed")
         log(f"{client.repo} pr #{number}: the base moved from {base[:12]} to {str(now['sha'])[:12]}; listing the files again")
         base = str(now["sha"])
     raise ServiceError(f"the base branch moved {MAX_LISTINGS} times while the changed files were listed")
@@ -8469,8 +8471,6 @@ def review_pr(
             review_event = review_event_for_findings(
                 findings, all_agents_succeeded, can_approve, blocked_by_raw_p0_p1 or bool(verdict_failures)
             )
-            if review_event == "APPROVE" and not still_this_diff(client, number, str(head_sha), base_sha, listed_files):
-                review_event = "COMMENT"
             version = current_version()
             summary_body = None
             # The summary runner reports its own model and tokens; it runs first so the
@@ -8545,6 +8545,10 @@ def review_pr(
             # failure, so the recorder refuses and the POST does not happen.
             recorder.stage("posting", required=True)
             review_url = ""
+            # Last, after the summary's model run and everything else that takes time.
+            if review_event == "APPROVE" and not still_this_diff(client, number, str(head_sha), base_sha, listed_files):
+                log(f"{repo} pr #{number}: posting COMMENT instead of APPROVE: the pull request is not the reviewed diff any more")
+                review_event = "COMMENT"
             try:
                 try:
                     posted = client.create_review(number, head_sha, body, comments, event=review_event)

@@ -506,20 +506,14 @@ def _within(quote: str, code: Any) -> bool:
 def _evidence(given: Any, lookup: Lookup, own: Sequence[Mapping[str, Any]] = ()) -> Tuple[Place, ...]:
     """The places of the quotes that are really there; a quote of the code that a finding of ``own`` is about is none.
 
-    The same lines in another file are another place, provided the finding's
-    own lines do stand in the file it names.
+    Not in another file either: that a copy exists does not say the code in question uses it.
     """
-    codes = [(_path_of(raw), str(raw.get("existing_code") or "")) for raw in own]
-    elsewhere = {path: any(name == path and (lookup(path, "after", code) or lookup(path, "before", code)) for name, code in codes)
-                 for path, _ in codes}
     found: List[Place] = []
     for item in (given if isinstance(given, list) else [])[:MAX_EVIDENCE]:
         if not isinstance(item, dict):
             continue
         path, quote = item.get("path"), item.get("quote")
-        if not isinstance(path, str) or not isinstance(quote, str):
-            continue
-        if any(_within(quote, code) and (name == path or not elsewhere[name]) for name, code in codes):
+        if not isinstance(path, str) or not isinstance(quote, str) or any(_within(quote, raw.get("existing_code")) for raw in own):
             continue
         side = "before" if item.get("side") == "before" else "after"
         line = lookup(path, side, quote)
@@ -764,13 +758,11 @@ def results_after(
     for finding in report.findings:
         agents = [raised[source].agent for source in finding.get("sources") or [] if source in raised]
         blocks = finding.get("severity") == "high" or finding.get("priority") in (0, 1)
-        raised_as_one = any(raised[source].blocking for source in finding.get("sources") or [] if source in raised)
+        said_so = [raised[source].agent for source in finding.get("sources") or [] if source in raised and raised[source].blocking]
         lead = next((agent for agent in agents if agent in needed), agents[0] if agents else ID)
-        merged.get(ID if blocks and not raised_as_one else lead, own)["findings"].append(finding)
-        if blocks:
-            for agent in [raised[source].agent for source in finding.get("sources") or []
-                          if source in raised and raised[source].blocking]:
-                merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
+        merged.get(ID if blocks and not said_so else lead, own)["findings"].append(finding)
+        for agent in said_so if blocks else ():
+            merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
     return [*merged.values(), own]
 
 

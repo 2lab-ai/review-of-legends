@@ -176,16 +176,12 @@ class ReportTest(unittest.TestCase):
         _, problems = read([finding(existing_code=piece, evidence=[{"path": "src/rules.py", "quote": piece}])], [])
         self.assertIn("outside those lines", problems[0])
 
-    def test_the_same_lines_in_another_file_are_evidence(self) -> None:
+    def test_a_copy_of_the_same_lines_in_another_file_is_no_evidence(self) -> None:
         guard = "    allowed(user) or fail()\n    log(user)"
-        with mock.patch.dict(FILES, {("preview.py", "after"): f"def preview():\n{guard}\n", ("write.py", "after"): f"def write():\n{guard}\n"}):
-            item = raised("security#1", 1, "security", path="preview.py", existing_code=guard)
+        with mock.patch.dict(FILES, {("write.py", "after"): f"def write():\n{guard}\n"}):
             out = {"id": "security#1", "why": "wrong", "observation": False, "reason": "write() has the guard.",
                    "evidence": [{"path": "write.py", "quote": guard}]}
-            self.assertEqual(read([], [out], item)[1], [])
-            self.assertTrue(read([], [{**out, "evidence": [{"path": "preview.py", "quote": guard}]}], item)[1])
-            misplaced = raised("security#1", 1, "security", path="other.py", existing_code=guard)
-            self.assertTrue(read([], [out], misplaced)[1], "its own lines are not where it says, so these may be them")
+            self.assertTrue(read([], [out], raised("security#1", 1, "security", path="preview.py", existing_code=guard))[1])
 
     def test_what_stood_there_before_the_change_refutes_nothing(self) -> None:
         gone = [{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}]

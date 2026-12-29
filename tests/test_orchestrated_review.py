@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -468,11 +469,12 @@ class OrchestratedReviewTest(Review):
         self.assertTrue(self.review(**trusted))
         self.assertEqual(self.client.posted[-1][2], "APPROVE", "the control")
         self.lead = [[call("correctness")], [report()]]
-        moved: list = []
-        with mock.patch.object(_Client, "get_pr", lambda client, number: moved.append(1) or {
-                **client.pr, "base": {**client.pr["base"], **({"sha": "f" * 40} if len(moved) > 1 else {})}}):
-            self.assertTrue(self.review(**trusted))
-        self.assertEqual((len(moved), self.client.posted[-1][2]), (2, "COMMENT"), "a parent landed while the models ran")
+        summary: list = []
+        with mock.patch.object(svc, "run_executive_summary_agent", lambda *args, **kwargs: summary.append(1)), \
+             mock.patch.object(_Client, "get_pr", lambda client, number: {
+                 **client.pr, "base": {**client.pr["base"], **({"sha": "f" * 40} if summary else {})}}):
+            self.assertTrue(self.review(**trusted, executive_summary={"enabled": True}))
+        self.assertEqual((summary, self.client.posted[-1][2]), ([1], "COMMENT"), "a parent landed while the last model ran")
         self.lead = [[call("correctness")], [report()], [report()]]
         with mock.patch.dict(PATCHES[1], {"additions": 7}):
             self.assertTrue(self.review(**trusted))
@@ -487,19 +489,33 @@ class OrchestratedReviewTest(Review):
                 self.assertEqual(self.client.posted[-1][2], "COMMENT")
 
     def test_a_base_that_moves_while_the_files_are_listed_has_them_listed_again(self) -> None:
-        def client(*bases):
-            pulls = iter(bases)
+        def client(*bases, head="h"):
             return mock.Mock(repo="o/r", list_files=mock.Mock(side_effect=[["first"], ["second"], ["third"]]),
-                             get_pr=mock.Mock(side_effect=lambda number: {"base": next(pulls)}))
+                             get_pr=mock.Mock(side_effect=[{"base": base, "head": {"sha": head}} for base in bases]))
 
-        pr = {"base": {"sha": "a", "ref": "main"}}
+        pr = {"base": {"sha": "a", "ref": "main"}, "head": {"sha": "h"}}
         at = lambda sha, ref="main": {"sha": sha, "ref": ref}
         self.assertEqual(svc.list_files_of_base(client(at("a")), pr, 1), (["first"], "a", True))
         self.assertEqual(svc.list_files_of_base(client(at("b"), at("b")), pr, 1), (["second"], "b", True))
         self.assertEqual(svc.list_files_of_base(client(), pr, 1), (["first"], "a", False), "it could not be read again")
-        for bases, why in (([at("b"), at("c"), at("d")], "moved 3 times"), ([at("b", "release")], "retargeted to release")):
+        for bases, why in (([at("b"), at("c"), at("d")], "moved 3 times"), ([at("a", "release")], "retargeted to release")):
             with self.assertRaisesRegex(svc.ServiceError, why):
                 svc.list_files_of_base(client(*bases), pr, 1)
+        with self.assertRaisesRegex(svc.ServiceError, "got a new commit"):
+            svc.list_files_of_base(client(at("b"), head="h2"), pr, 1)
+
+    def test_a_secrets_rename_that_only_github_sees_is_hidden_from_the_models(self) -> None:
+        def told(request):
+            self.assertEqual([block.get("is_error") for block in results(request)], [True, None])
+            self.assertIn("secret path", results(request)[0]["content"])
+            self.assertNotIn("KEY", results(request)[1]["content"])
+            return [report()]
+
+        listed = [*PATCHES, {"filename": ".env", "previous_filename": "notes.txt", "status": "renamed", "additions": 0, "deletions": 0}]
+        self.lead = [[("read_file", {"path": "notes.txt", "side": "before"}), ("diff", {})], told, [report()]]
+        with mock.patch.dict(BEFORE, {"notes.txt": "KEY=1\n"}), mock.patch.dict(AFTER, {"notes.txt": None}), \
+             mock.patch(f"{__name__}.PATCHES", listed):
+            self.assertTrue(self.review())
 
     def test_a_command_shared_with_the_reviewers_finds_its_file_in_a_run_without_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -651,6 +667,8 @@ class SessionTest(unittest.TestCase):
         session._in_review = tuple(f"app/[locale]/p{n}.tsx" for n in range(30))
         self.assertFalse(session.call(orc.RUN_REVIEWERS, {"reviewers": [
             {"agent": "a", "instructions": "i", "paths": list(session._in_review)}]})[1], "these are names, not globs")
+        with mock.patch.object(session.change, "paths", return_value=["app/[id]/page.tsx"]):
+            self.assertEqual(session._files_of(["app/[id]/page.tsx"]), ["app/[id]/page.tsx"], "also of a file outside the review")
 
     def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
         told: list = []
@@ -676,17 +694,45 @@ class SessionTest(unittest.TestCase):
 
     def test_a_reviewer_taken_by_a_worker_although_its_submission_failed_is_waited_for(self) -> None:
         session = self.session()
-        submit = session._pool.submit
+        submit, started, failed, release = session._pool.submit, threading.Event(), threading.Event(), threading.Event()
 
-        def taken_then_failed(work, run, end):
-            submit(work, run, end)
-            while not run.begun:
-                time.sleep(0.01)
+        def run(call_, tools, seconds):
+            started.set()
+            release.wait(20)
+            return {"agent": call_.agent, "summary": "ok", "findings": [LOST]}
+
+        def taken_then_failed(*args):
+            submit(*args)
+            started.wait(20)
+            failed.set()
             raise RuntimeError("can't start new thread")
 
+        session._run_reviewer = run
+        answers: list = []
         with mock.patch.object(session._pool, "submit", taken_then_failed):
-            text, _ = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
-        self.assertIn('"id": "a#1"', text)
+            caller = threading.Thread(target=lambda: answers.append(
+                session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})))
+            caller.start()
+            self.assertTrue(failed.wait(20))
+            caller.join(0.3)
+            self.assertEqual((caller.is_alive(), answers), (True, []), "it waits for the reviewer at work")
+            release.set()
+            caller.join(20)
+        self.assertIn('"id": "a#1"', answers[0][0])
+
+    def test_two_calls_at_once_share_the_calls_that_are_left(self) -> None:
+        session = self.session(max_runs=1)
+        real, first = session._files_of, [True]
+
+        def files_of(paths):
+            if first.pop() if first else False:  # the other call comes while this one is being worked out
+                session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "b", "instructions": "i"}]})
+            return real(paths)
+
+        session._files_of = files_of
+        text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
+        self.assertEqual((failed, [run.name for run in session.runs]), (True, ["b"]))
+        self.assertIn("0 calls are left", text)
 
     def test_what_a_failed_run_leaves_open_shrinks_with_what_is_read_since(self) -> None:
         session = self.session(kept=[{"agent": "a", "summary": "s", "findings": [], review_session.UNFINISHED: ["src/rules.py", "src/extra.py"]}])
@@ -696,8 +742,10 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session.unfinished(), {"a": ["src/extra.py", "src/rules.py"]})
         session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": ["src/rules.py"]}]})
         self.assertEqual(session.unfinished(), {"a": ["src/extra.py"]})
+        self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"\n  ]', session.status())
         session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": ["src/extra.py"]}]})
         self.assertEqual((session.unfinished(), session.failed_runs()), ({}, []))
+        self.assertNotIn("another run of it failed", session.status())
 
     def test_a_repository_that_cannot_be_read_just_now_settles_nothing(self) -> None:
         session = self.session()
