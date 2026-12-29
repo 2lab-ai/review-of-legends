@@ -5546,7 +5546,8 @@ def build_review_body(
             " ".join(str(result.get("agent_overall_correctness") or "").split()),
         )
         for result in results
-        if result.get("overall_correctness")
+        # The orchestrator's covers only what it found itself: "correct" would read as its word on the whole change.
+        if result.get("overall_correctness") and (result.get("agent") != orchestrator.ID or result.get("findings"))
     ]
     if verdicts:
         lines.append("### Correctness verdicts")

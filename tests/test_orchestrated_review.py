@@ -183,6 +183,8 @@ class OrchestratedReviewTest(Review):
         self.assertEqual((comment["path"], comment["line"]), ("src/rules.py", 3))
         self.assertIn("P1 - Address rules are lost on save", comment["body"])
         self.assertIn("_Raised by correctness, security._", comment["body"])
+        self.assertIn("- **correctness**: patch is incorrect", self.body)
+        self.assertNotIn("- **orchestrator**: patch is", self.body, "it found nothing itself; this would read as its verdict")
         self.assertEqual(self.status(), "failure")
         self.assertIn("Files read in full: 2/3", self.body)
         self.assertIn("- `README.md` — documentation", self.body)
