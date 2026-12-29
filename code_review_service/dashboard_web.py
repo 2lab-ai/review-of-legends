@@ -542,6 +542,9 @@ def project_model_policy(candidate: Any) -> Optional[Dict[str, Any]]:
         }
         if kept:
             projected["aliases"] = kept
+    lead = candidate.get("orchestrator")
+    if isinstance(lead, dict) and isinstance(lead.get("model"), str) and lead["model"].strip():
+        projected["orchestrator"] = {"model": sanitize_text(lead["model"], 80), "effort": sanitize_text(lead.get("effort") or "", 16)}
     return projected
 
 

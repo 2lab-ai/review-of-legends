@@ -71,6 +71,10 @@ class _Client(_FakeClient):
         super().__init__()
         self.statuses: list = []
         self.posted: list = []
+        self.pr: dict = {}
+
+    def get_pr(self, number):
+        return self.pr
 
     def list_files(self, number):
         return [dict(item) for item in PATCHES]
@@ -138,6 +142,7 @@ class Review(unittest.TestCase):
             config_path.write_text(json.dumps(config), encoding="utf-8")
             pr = {"number": 3, "head": {"sha": head, "ref": "feature"}, "base": {"sha": base, "ref": "main"}, "title": "t", "body": "",
                   "user": {"login": "x"}, "html_url": "https://github.invalid/pr/3"}
+            self.client.pr = pr
             if reuse is not None:
                 reuse = reuse(head, base)
             with mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: git(root, "clone", "-q", str(origin), str(run_dir))), \
@@ -463,9 +468,11 @@ class OrchestratedReviewTest(Review):
         self.assertTrue(self.review(**trusted))
         self.assertEqual(self.client.posted[-1][2], "APPROVE", "the control")
         self.lead = [[call("correctness")], [report()]]
-        with mock.patch.object(_Client, "get_pr", lambda client, number: {"base": {"sha": "f" * 40, "ref": "release"}}, create=True):
+        moved: list = []
+        with mock.patch.object(_Client, "get_pr", lambda client, number: moved.append(1) or {
+                **client.pr, "base": {**client.pr["base"], **({"sha": "f" * 40} if len(moved) > 1 else {})}}):
             self.assertTrue(self.review(**trusted))
-        self.assertEqual(self.client.posted[-1][2], "COMMENT", "it was retargeted while the files were listed")
+        self.assertEqual((len(moved), self.client.posted[-1][2]), (2, "COMMENT"), "a parent landed while the models ran")
         self.lead = [[call("correctness")], [report()], [report()]]
         with mock.patch.dict(PATCHES[1], {"additions": 7}):
             self.assertTrue(self.review(**trusted))
@@ -487,17 +494,23 @@ class OrchestratedReviewTest(Review):
 
         pr = {"base": {"sha": "a", "ref": "main"}}
         at = lambda sha, ref="main": {"sha": sha, "ref": ref}
-        self.assertEqual(svc.list_files_of_base(client(at("a")), pr, 1), (["first"], "a", False))
-        self.assertEqual(svc.list_files_of_base(client(at("b"), at("b")), pr, 1), (["second"], "b", False))
-        self.assertEqual(svc.list_files_of_base(client(at("b"), at("c"), at("d")), pr, 1), (["third"], "d", True))
-        self.assertEqual(svc.list_files_of_base(client(at("b", "release")), pr, 1), (["first"], "a", True), "retargeted")
+        self.assertEqual(svc.list_files_of_base(client(at("a")), pr, 1), (["first"], "a", True))
+        self.assertEqual(svc.list_files_of_base(client(at("b"), at("b")), pr, 1), (["second"], "b", True))
         self.assertEqual(svc.list_files_of_base(client(), pr, 1), (["first"], "a", False), "it could not be read again")
+        for bases, why in (([at("b"), at("c"), at("d")], "moved 3 times"), ([at("b", "release")], "retargeted to release")):
+            with self.assertRaisesRegex(svc.ServiceError, why):
+                svc.list_files_of_base(client(*bases), pr, 1)
 
     def test_a_command_shared_with_the_reviewers_finds_its_file_in_a_run_without_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runner = {"command": ["/bin/cat", "{mcp_config}"]}
             run = svc.run_model("summary", "p", runner, Path(tmp), Path(tmp), "o/r", {"number": 1}, contract="text", timeout=30)
-        self.assertEqual((run.failure, json.loads(run.answer)), ("", {"mcpServers": {}}))
+            self.assertEqual((run.failure, json.loads(run.answer)), ("", {"mcpServers": {}}))
+            # The executive summary renders the command by itself.
+            with mock.patch.object(svc, "run_command", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as ran:
+                svc.run_executive_summary_agent({"agent_runner": runner, "executive_summary": {"enabled": True, "prompt_path": str(ROOT / "agents/executive-summary.md")}},
+                                                Path(tmp), Path(tmp), "o/r", {"number": 1}, [], [], [])
+            self.assertEqual(json.loads(Path(ran.call_args.args[0][1]).read_text(encoding="utf-8")), {"mcpServers": {}})
 
     def test_a_list_of_another_diff_than_the_clones_is_not_covered_by_reading_the_clone(self) -> None:
         self.lead = [[("diff", {})], [report()]]
@@ -640,7 +653,8 @@ class SessionTest(unittest.TestCase):
             {"agent": "a", "instructions": "i", "paths": list(session._in_review)}]})[1], "these are names, not globs")
 
     def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
-        session = self.session()
+        told: list = []
+        session = self.session(on_change=lambda runs: told.append([(run.name, run.failed) for run in runs]))
         session._one(late := session._new_run("a"), time.monotonic() + review_session.MIN_REVIEWER_SECONDS - 5)
         self.assertEqual((late.failed, self.ran), (True, []))
         queued: list = []
@@ -653,6 +667,7 @@ class SessionTest(unittest.TestCase):
             text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "b", "instructions": "i"}]})
         self.assertFalse(failed)
         self.assertIn("could not be started", text)
+        self.assertEqual(told[-1], [("b", True)], "and it is shown as failed, not as running")
         for work, args in queued:
             work(*args)  # another worker comes by later
         self.assertEqual(self.ran, [], "what was given up on does not run after all")

@@ -104,6 +104,8 @@ export function createOrchestratorHandlers({ getModel, getCatalog, api, render, 
   // or saving the one field would put the other back to what it was.
   const refresh = () => run('loading', () => api.orchestrator(), (model) => {
     const { draft, edited } = model;
+    // The service could not read its config: what it names is a guess, and saving would make it the setting.
+    if (draft && model.setting.error && model.setting.source !== 'dashboard') return;
     follow(model);
     for (const field of edited) model.draft[field] = draft[field];
     model.edited = edited;

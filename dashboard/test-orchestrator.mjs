@@ -168,6 +168,16 @@ describe('the requests', () => {
     assert.deepEqual(model.draft, { model: 'astra', effort: 'low' });
   });
 
+  it('does not take over a value the service had to guess', async () => {
+    let inEffect = { ...CONFIG, model: 'astra', config: { model: 'astra', effort: 'high' } };
+    const { model, handlers } = harness(() => inEffect);
+    await handlers.loadOrchestrator();
+    handlers.editOrchestrator({ effort: 'low' });
+    inEffect = { ...CONFIG, source: 'default', config: null, error: 'the config cannot be read' };
+    await handlers.loadOrchestrator({ keepDraft: true });
+    assert.deepEqual(model.draft, { model: 'astra', effort: 'low' });
+  });
+
   it('leaves the reason of a failed save on the page when a refresh follows', async () => {
     let release;
     const answers = {

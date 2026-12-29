@@ -503,14 +503,23 @@ def _within(quote: str, code: Any) -> bool:
     return isinstance(code, str) and bool(wanted) and (wanted in _squeeze(code) or wanted in _bare(code))
 
 
-def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple[Place, ...]:
-    """The places of the quotes that are really there; a quote of ``not_from`` (the finding's own code) is none."""
+def _evidence(given: Any, lookup: Lookup, own: Sequence[Mapping[str, Any]] = ()) -> Tuple[Place, ...]:
+    """The places of the quotes that are really there; a quote of the code that a finding of ``own`` is about is none.
+
+    The same lines in another file are another place, provided the finding's
+    own lines do stand in the file it names.
+    """
+    codes = [(_path_of(raw), str(raw.get("existing_code") or "")) for raw in own]
+    elsewhere = {path: any(name == path and (lookup(path, "after", code) or lookup(path, "before", code)) for name, code in codes)
+                 for path, _ in codes}
     found: List[Place] = []
     for item in (given if isinstance(given, list) else [])[:MAX_EVIDENCE]:
         if not isinstance(item, dict):
             continue
         path, quote = item.get("path"), item.get("quote")
-        if not isinstance(path, str) or not isinstance(quote, str) or any(_within(quote, code) for code in not_from):
+        if not isinstance(path, str) or not isinstance(quote, str):
+            continue
+        if any(_within(quote, code) and (name == path or not elsewhere[name]) for name, code in codes):
             continue
         side = "before" if item.get("side") == "before" else "after"
         line = lookup(path, side, quote)
@@ -592,7 +601,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         note = problem = ""
         if worst is not None and priority > 1:
             reason = _squeeze(_text(item.get("lowered_because"), MAX_REASON_CHARS))
-            proof = _evidence(item.get("evidence"), lookup, [source.raw.get("existing_code") for source in covered])
+            proof = _evidence(item.get("evidence"), lookup, [source.raw for source in covered])
             if reason and _holds_now(proof):
                 note = f"Raised as a P{worst}, lowered after a check in the code: {plain(reason)} ({places(proof)})"
                 report.lowered.extend(Left(source, LOWERED, reason, proof) for source in covered if source.blocking)
@@ -603,8 +612,8 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                     else "evidence that is in the repository after the change and outside the lines it quotes")
         elif priority <= 1 and worst is None:
             # No reviewer called it a P0/P1, so nobody else is behind that: that its own lines exist shows nothing.
-            own = [item.get("existing_code"), *(source.raw.get("existing_code") for source in covered)]
-            if not _text(own[0]) or not _evidence(item.get("evidence"), lookup, own):
+            if not _text(item.get("existing_code")) or not _evidence(
+                    item.get("evidence"), lookup, [item, *(source.raw for source in covered)]):
                 problem = (f"{place} is a P{priority} no reviewer raised as one: it needs existing_code, and evidence that is in "
                            "the repository and outside those lines, as whole lines exactly as read_file or diff showed them")
             elif covered:
@@ -643,7 +652,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         if found is None:
             continue
         why, reason = str(item.get("why") or "").strip().lower(), _squeeze(_text(item.get("reason"), MAX_REASON_CHARS))
-        evidence = _evidence(item.get("evidence"), lookup, [found.raw.get("existing_code")])
+        evidence = _evidence(item.get("evidence"), lookup, [found.raw])
         problem = ""
         if why not in WHY or not reason:
             problem = f"{place} ({found.id}) needs why ({', '.join(WHY)}) and a reason"
@@ -759,7 +768,8 @@ def results_after(
         lead = next((agent for agent in agents if agent in needed), agents[0] if agents else ID)
         merged.get(ID if blocks and not raised_as_one else lead, own)["findings"].append(finding)
         if blocks:
-            for agent in agents:
+            for agent in [raised[source].agent for source in finding.get("sources") or []
+                          if source in raised and raised[source].blocking]:
                 merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
     return [*merged.values(), own]
 

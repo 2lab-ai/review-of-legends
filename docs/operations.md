@@ -350,7 +350,7 @@ although it is wrong.
   are needed; `high` calls one for every subject the change touches and looks a second time at files
   without a finding; `xhigh` and `max` add a second round of reviewers and look at every changed file
   again. The reviewers themselves run at the model policy's effort.
-- `timeout_seconds` (default `5400`, at least `300`) — for the whole review, reviewers included. Reviewers may run in
+- `timeout_seconds` (default `5400`, at least `1800`) — for the whole review, reviewers included. Reviewers may run in
   the first 60% of it, less ten minutes kept for checking their answers. A sixth of it is kept for a
   model that takes over.
 - `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
@@ -775,8 +775,8 @@ A review **passes** when all of these hold:
 - **every changed file of the pull request was reviewed**: somebody opened each one in full. Any
   file on the review's "not read in full" list blocks approval, whatever the reason: opened by nobody,
   binary, or left out by the review scope (generated, documentation, vendored, `review_scope.exclude`,
-  secret paths). So does a file GitHub sent no whole patch for, and a base branch that kept moving while
-  the files were listed (the list is fetched up to three times).
+  secret paths). So does a file GitHub sent no whole patch for, and a base commit that could not be read
+  again after the files were listed. When it moved, they are listed again; after three times the attempt fails.
   A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.

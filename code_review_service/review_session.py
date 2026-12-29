@@ -342,7 +342,9 @@ class ReviewSession:
             future.result()
             self._tell([futures[future]])
         for run in runs:
-            run.done.wait()  # also one a worker took although its submission failed: there is no future for it
+            if run not in futures.values():  # its submission failed: given up on, or taken by a worker all the same
+                run.done.wait()
+                self._tell([run])
         answer = orchestrator.raised_json(map(self._answer, runs))
         note = self._unread_note()
         return (f"{answer}\n\n{note}" if note else answer), False

@@ -215,6 +215,7 @@ class Change:
         self._lock = threading.Lock()
         self._files: Optional[Tuple[ChangedFile, ...]] = None
         self._secret_names: Optional[FrozenSet[str]] = None
+        self._hidden: FrozenSet[str] = frozenset()
         self._paths: Dict[str, List[str]] = {}
         self._diffs: "collections.OrderedDict[Tuple[str, int], List[str]]" = collections.OrderedDict()
         self._diff_chars = 0
@@ -298,7 +299,14 @@ class Change:
 
     def secret(self, path: str) -> bool:
         """Whether ``path`` may never be shown: by its name, or by the other name of a rename in this change."""
-        return review_scope.is_secret_path(path) or path in self._renamed_secrets()
+        return review_scope.is_secret_path(path) or path in self._hidden or path in self._renamed_secrets()
+
+    def secret_file(self, item: ChangedFile) -> bool:
+        return self.secret(item.path) or bool(item.old_path) and self.secret(item.old_path)
+
+    def hide(self, paths: Iterable[Any]) -> None:
+        """Never show ``paths`` either: called before anybody reads."""
+        self._hidden = frozenset(map(str, paths))
 
     def _renamed_secrets(self) -> FrozenSet[str]:
         files = self.files()
@@ -517,7 +525,7 @@ class Reader:
         for item in self.change.files():
             if wanted is not None and not wanted.fullmatch(item.path):
                 continue
-            if _secret(item):
+            if self.change.secret_file(item):
                 secret += 1
                 continue
             total += 1
@@ -541,13 +549,13 @@ class Reader:
 
     def diff(self, args: Dict[str, Any]) -> str:
         context = min(max(_whole(args.get("context_lines"), DEFAULT_CONTEXT_LINES), 0), MAX_CONTEXT_LINES)
+        if self.diff_left <= 0:
+            raise ToolError(f"you have opened {self.max_diff_chars} characters of diff, the most one conversation may; "
+                            "go on with what you have read")
         chosen = self._chosen(args.get("paths"))
         start = max(1, _whole(args.get("start_line"), 1))
         if start > 1 and len(chosen) != 1:
             raise ToolError("start_line goes with exactly one path")
-        if self.diff_left <= 0:
-            raise ToolError(f"you have opened {self.max_diff_chars} characters of diff, the most one conversation may; "
-                            "go on with what you have read")
         room = min(MAX_DIFF_RESULT_CHARS, self.diff_left)
         out: List[str] = []
         left: List[str] = []
@@ -596,7 +604,7 @@ class Reader:
     def _chosen(self, paths: Any) -> List[ChangedFile]:
         files = self.change.files()
         if paths is None or paths == []:
-            chosen = [item for item in files if item.path not in self.outside and not _secret(item)]
+            chosen = [item for item in files if item.path not in self.outside and not self.change.secret_file(item)]
             if not chosen:
                 raise ToolError("no changed file is in this review")
             return chosen
@@ -610,10 +618,10 @@ class Reader:
             matched = [item for item in files if name in (item.path, item.old_path)]
             if not matched and is_glob(name):
                 wanted = _glob(name)
-                matched = [item for item in files if wanted.fullmatch(item.path) and not _secret(item)]
+                matched = [item for item in files if wanted.fullmatch(item.path) and not self.change.secret_file(item)]
             if not matched:
                 raise ToolError(f"{name[:200]} is not a changed file; changed_files lists them")
-            if any(_secret(item) for item in matched):
+            if any(self.change.secret_file(item) for item in matched):
                 raise ToolError(f"{name[:200]} is a secret path and is never shown")
             found.update((item.path, item) for item in matched)
         return list(found.values())
@@ -687,6 +695,7 @@ class Reader:
         if code not in (0, 1):
             raise ToolError("git could not search for that pattern (POSIX extended regex, balanced parentheses)")
         out: List[str] = []
+        shown: Dict[str, bool] = {}
         total = used = 0
         for raw in data.decode("utf-8", errors="replace").split("\n"):
             # With -z and -n git ends the path AND the line number with a NUL: "<commit>:<path>\0<line>\0<text>".
@@ -694,7 +703,9 @@ class Reader:
             commit, _, path = parts[0].partition(":")
             if len(parts) != 3 or commit != self.change.commits[side]:
                 continue  # a path that holds a line feed: its end alone would pass for a path of its own
-            if self.change.secret(path) or (wanted is not None and not wanted.fullmatch(path)):
+            if path not in shown:  # once for each file, not for each of its lines
+                shown[path] = not self.change.secret(path) and (wanted is None or wanted.fullmatch(path))
+            if not shown[path]:
                 continue
             total += 1
             line = f"{path}:{parts[1]}: {_clip(parts[2].strip())}"

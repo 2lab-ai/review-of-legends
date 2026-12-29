@@ -186,6 +186,16 @@ class ChangeTest(_Case):
         self.assertEqual(self.ok(reader, "search", pattern="KEY", side="before"), rt.NO_MATCHES)
         self.assertEqual(self.ok(reader, "list_files", glob="notes*", side="before"), "no files match")
 
+    def test_what_github_calls_the_rename_of_a_secret_is_hidden_too(self) -> None:
+        reader = self.reader({"notes.txt": "KEY\n", "a": "a\n"}, {"notes.txt": None, "b": "b\n"})
+        self.assertIn("KEY", self.ok(reader, "diff", paths=["notes.txt"]))
+        reader.change.hide(["notes.txt"])
+        self.assertIn("secret path", self.refused(reader, "diff", paths=["notes.txt"]))
+        self.assertIn("secret path", self.refused(reader, "read_file", path="notes.txt", side="before"))
+        self.assertNotIn("KEY", self.ok(reader, "diff"))
+        self.assertNotIn("notes.txt", self.ok(reader, "changed_files"))
+        self.assertEqual(self.ok(reader, "search", pattern="KEY", side="before"), rt.NO_MATCHES)
+
     def test_what_github_lists_is_compared_with_the_clone(self) -> None:
         change = self.reader().change
         listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0} for item in change.files()]

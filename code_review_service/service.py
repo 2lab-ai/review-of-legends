@@ -1263,8 +1263,9 @@ def agent_model_ladder(ladder: dict[str, Any] | None, model: str | None) -> dict
     }
 
 
-#: Less leaves no time for one reviewer and the report after it.
-MIN_ORCHESTRATOR_SECONDS = 300
+#: Less leaves no time for a reviewer: what REVIEWER_TIME_SHARE gives them has to hold
+#: review_session.REPORT_RESERVE_SECONDS and MIN_REVIEWER_SECONDS, and some minutes to work in.
+MIN_ORCHESTRATOR_SECONDS = 1800
 
 
 def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
@@ -3797,13 +3798,15 @@ MAX_LISTINGS = 3
 
 
 def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[list[dict[str, Any]], str, bool]:
-    """``(the changed files, the base commit they are for, whether the base kept moving)``.
+    """``(the changed files, the base commit they are for, whether that was confirmed)``.
 
     GitHub lists the files for the base it knows at that moment, and the clone
     is diffed against the commit named here: they must be one, or the models
     open another change than the one the review is posted on. So the base is
     read again after the list, and the list is fetched again when it moved.
-    A base that cannot be read again is no news: an approval reads it once more.
+    One that keeps moving, or another branch, fails the attempt: the poll loop
+    starts it again. One that cannot be read again is not confirmed: the review
+    goes on, and nothing is approved on it.
     """
     named = pr.get("base") or {}
     base = str(named.get("sha") or "")
@@ -3815,13 +3818,26 @@ def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[li
         except Exception as exc:  # noqa: BLE001 - see above
             log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
             return listed, base, False
-        if not now.get("sha") or now["sha"] == base:
+        if not now.get("sha"):
             return listed, base, False
+        if now["sha"] == base:
+            return listed, base, True
         if now.get("ref") not in (None, named.get("ref")):
-            return listed, base, True  # retargeted: the next poll reviews it against its new base
+            raise ServiceError(f"the pull request was retargeted to {now.get('ref')} while its files were listed")
         log(f"{client.repo} pr #{number}: the base moved from {base[:12]} to {str(now['sha'])[:12]}; listing the files again")
         base = str(now["sha"])
-    return listed, base, True
+    raise ServiceError(f"the base branch moved {MAX_LISTINGS} times while the changed files were listed")
+
+
+def still_this_diff(client: Any, number: Any, head: str, base: str, listed: list[dict[str, Any]]) -> bool:
+    """Whether the pull request is still the diff that was reviewed. Anything that cannot be read is a no."""
+    try:
+        now = client.get_pr(number)
+        return (((now.get("head") or {}).get("sha"), (now.get("base") or {}).get("sha")) == (head, base)
+                and approver.diff_identity(client.list_files(number)) == approver.diff_identity(listed))
+    except Exception as exc:  # noqa: BLE001 - see above
+        log(f"{client.repo} pr #{number}: not approved, the pull request could not be read again: {exc}")
+        return False
 
 
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
@@ -4378,6 +4394,9 @@ def run_executive_summary_agent(
         "pr_number": str(pr.get("number")),
         "head_sha": str(pr.get("head", {}).get("sha", "")),
     }
+    # It reads no repository: a command shared with the reviewers finds a file without a server.
+    values["mcp_config"] = str(artifact_dir / "executive-summary.mcp.json")
+    write_private_text(Path(values["mcp_config"]), json.dumps({"mcpServers": {}}))
     args = render_runner_command(command, values, policy)
     env = build_agent_environ(runner, artifact_dir, config_dir)
     try:
@@ -5490,6 +5509,7 @@ def build_review_body(
     counts: str = "",
     called: str = "",
     invoked: list[dict[str, Any]] | None = None,
+    summary_ran: bool = False,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5541,7 +5561,8 @@ def build_review_body(
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
     extra_rows = [row for row in (summary_meta,) if row]
-    invocations = sum(1 for result in invoked if result.get("reused") is not True and not result.get("not_run")) + len(extra_rows)
+    invocations = sum(1 for result in invoked if result.get("reused") is not True and not result.get("not_run"))
+    invocations += 1 if summary_ran or extra_rows else 0
     totals = llm_totals(llm_rows + extra_rows)
     if policy:
         lines[-1] += "  "
@@ -7827,7 +7848,7 @@ def review_pr(
             # ``files`` stays every file of the PR (lists, renames, thread
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
-            listed_files, base_sha, base_moved = list_files_of_base(client, pr, number)
+            listed_files, base_sha, base_confirmed = list_files_of_base(client, pr, number)
             # The repository's own scope keys, at the base commit (never the head),
             # read first: only files in the scope are worth filling.
             repo_config, repo_config_note = read_repository_config(client, base_sha)
@@ -8055,8 +8076,13 @@ def review_pr(
                 recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
                 progress("Reviewer agents running")
 
+            change = open_change(source_dir, base_sha, str(head_sha))
+            # GitHub may see a rename where this clone's git sees two files.
+            change.hide(name for item in files for name in (item.get("filename"), item.get("previous_filename")) if name
+                        and item.get("previous_filename") and any(
+                            review_scope.is_secret_path(str(item.get(key))) for key in ("filename", "previous_filename")))
             session = review_session.ReviewSession(
-                open_change(source_dir, base_sha, str(head_sha)),
+                change,
                 [{"id": agent_id, "about": reviewer_subject(agent, prompt_texts.get(agent_id))} for agent_id, agent in by_id.items()],
                 call_reviewer,
                 in_review=in_review,
@@ -8432,7 +8458,7 @@ def review_pr(
                 for group in comment_groups
             ]
             all_agents_succeeded = len(answered_by - unfinished) == len(called)
-            can_approve = approval_enabled(config) and not base_moved and not differing and can_approve_pr(client, config, pr)
+            can_approve = approval_enabled(config) and base_confirmed and not differing and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
@@ -8443,6 +8469,8 @@ def review_pr(
             review_event = review_event_for_findings(
                 findings, all_agents_succeeded, can_approve, blocked_by_raw_p0_p1 or bool(verdict_failures)
             )
+            if review_event == "APPROVE" and not still_this_diff(client, number, str(head_sha), base_sha, listed_files):
+                review_event = "COMMENT"
             version = current_version()
             summary_body = None
             # The summary runner reports its own model and tokens; it runs first so the
@@ -8478,6 +8506,7 @@ def review_pr(
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
                 report=report, counts=report_note, called=reviewers_line(session.runs, by_id, session.failed_runs()),
                 invoked=[*session.results(), lead_result],
+                summary_ran=bool(config.get("executive_summary", {}).get("enabled", False)),
             )
 
             if dry_run:
@@ -8650,7 +8679,7 @@ def review_pr(
                     patch_gaps=len(patch_gaps),
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
-                    base_moved=base_moved,
+                    base_confirmed=base_confirmed,
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under

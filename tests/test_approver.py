@@ -1491,7 +1491,7 @@ class ReviewPrWiringTest(unittest.TestCase):
                 return super().list_files(number) + list(extra_files or [])
 
             def get_pr(self, number):
-                return {"head": {"sha": "abc123456789"}, "base": {"ref": "main"}, "state": "open"}
+                return {"head": {"sha": "abc123456789"}, "base": {"sha": "b" * 12, "ref": "main"}, "state": "open"}
 
             def create_review(self, number, commit_id, body, comments, event="COMMENT"):
                 if post_error is not None:
