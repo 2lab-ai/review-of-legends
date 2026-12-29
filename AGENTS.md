@@ -8,8 +8,8 @@ Documentation ownership after feature work: [`rules/documents.md`](rules/documen
 ## What this is
 
 A self-hosted GitHub pull request review bot. The daemon (`code_review_service/`) polls
-repositories, runs several reviewer agents through an llmux endpoint, and posts one review
-per head as a GitHub App. The optional dashboard (`code_review_service/dashboard_*`,
+repositories, lets an orchestrator model choose and call reviewer agents through an llmux
+endpoint, and posts its report as one review per head as a GitHub App. The optional dashboard (`code_review_service/dashboard_*`,
 `dashboard/`) is a separate launchd job with its own virtualenv.
 
 ## Architecture rules
@@ -24,6 +24,10 @@ per head as a GitHub App. The optional dashboard (`code_review_service/dashboard
   `config/reviewer.json` and `config/deploy.env` (see `docs/operations.md`
   "Deployment settings"). Fixtures use `acme-corp/*`, `owner@company.example` and
   `example.com`.
+- **No prompt carries a diff.** Models open the change with the MCP review tools
+  (`review_tools.py`, `review_mcp.py`); what a tool may show is decided there, once.
+- **A model's report is checked in code** (`orchestrator.py`): what it leaves out, lowers or
+  forgets follows those rules, not its word.
 - **Secrets never enter the tree.** App keys and dashboard OAuth secrets live outside it,
   mode `0600`. Agent subprocesses get an allowlisted environment only.
 - **Review state is idempotent.** `data/state.json` is the posted-review ledger; a deploy

@@ -15,6 +15,8 @@ from unittest import mock
 from code_review_service import pr_diff
 from code_review_service import review_scope as scope
 from code_review_service import service as svc
+from tests import orchestration
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 # A pull request diff as GitHub's ``application/vnd.github.v3.diff`` sends it.
 DIFF = "\n".join([
@@ -357,17 +359,15 @@ class PatchTurnsTest(unittest.TestCase):
 class ScopeAfterFillTest(unittest.TestCase):
     DEFAULTS = scope.settings_for({}, "acme-corp/app")
 
-    def _not_read(self, files):
-        selected = scope.select_files(files, self.DEFAULTS)
-        _, shown = svc.diff_and_shown_files(list(selected.reviewed), max_chars=180000)
-        return scope.files_not_read(selected, shown)
+    def _gaps(self, files):
+        return scope.patch_gaps(scope.select_files(files, self.DEFAULTS))
 
-    def test_a_filled_file_is_read_and_the_review_is_not_partial(self) -> None:
+    def test_a_filled_file_has_its_patch(self) -> None:
         files = [_file("app.py", patch="@@ -1 +1 @@\n-a\n+b", additions=1, deletions=1),
                  _file("scripts/big.js", additions=3, status="added")]
-        self.assertEqual(self._not_read(files), [("scripts/big.js", scope.NO_PATCH)], "before: unread")
+        self.assertEqual(self._gaps(files), [("scripts/big.js", scope.NO_PATCH)], "before")
         filled, _ = pr_diff.fill_missing_patches(files, lambda: DIFF)
-        self.assertEqual(self._not_read(filled), [])
+        self.assertEqual(self._gaps(filled), [])
 
 
 MERGE_BASE, HEAD_SHA = "9e" * 20, "c" * 40
@@ -394,7 +394,7 @@ class ReviewPrFillTest(unittest.TestCase):
     def review(self, listed, diff=DIFF, rol_config=None, trees=None, findings=(), blobs=None):
         """review_pr over ``listed``, with ``diff`` as the pull request's diff, ``rol_config``
         as its ``.github/rol.config``, ``trees`` ({sha: {name: (type, sha)}}) as the git trees of
-        the merge base, the head and their directories, and ``findings`` from the agent: (the agents' diffs, settle's kwargs,
+        the merge base, the head and their directories, and ``findings`` from the agent: (the files under review, settle's kwargs,
         the client, whose ``pull_diff`` is a mock and whose ``reviews`` hold (body, comments))."""
 
         class Client:
@@ -443,8 +443,8 @@ class ReviewPrFillTest(unittest.TestCase):
 
         seen = []
 
-        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, *args, **kwargs):
-            seen.append(diff_text)
+        def fake_run_agent(agent, *args, **kwargs):
+            seen.append(list(orchestration.sessions[-1]._in_review))
             return {"agent": agent["id"], "summary": "ok", "findings": [dict(finding) for finding in findings]}
 
         client = Client()
@@ -489,7 +489,7 @@ class ReviewPrFillTest(unittest.TestCase):
         # The scope was read at that base too: a moved base re-checks it before approving.
         self.assertEqual(settled[0]["scope_base"], "b" * 40)
         self.assertTrue(settled[0]["scope_holds"]("b" * 40), "no file at either base: the same scope")
-        self.assertIn("+const a = 1", seen[0])
+        self.assertIn("scripts/big.js", seen[0])
         self.assertIn("Files read in full: 2/2  \n", client.reviews[0])
 
     def test_no_diff_is_fetched_for_a_file_the_scope_leaves_out(self) -> None:
@@ -503,7 +503,7 @@ class ReviewPrFillTest(unittest.TestCase):
             with self.subTest(filename=excluded["filename"]):
                 seen, settled, client = self.review([app, excluded], rol_config=rol_config)
                 client.pull_diff.assert_not_called()
-                self.assertIn("+new", seen[0], "app.py still reaches the agents")
+                self.assertEqual(seen[0], ["app.py"], "app.py is still reviewed")
                 self.assertEqual(settled[0]["reasons"], [s for s in settled[0]["reasons"] if "pull request's diff" not in s])
                 self.assertNotIn("Recovered from the pull request's diff", client.reviews[0])
 
@@ -519,7 +519,7 @@ class ReviewPrFillTest(unittest.TestCase):
             _file("src/client.ts", additions=2, status="added"),
         ], diff=diff)
         client.pull_diff.assert_called_once_with(7, deadline=mock.ANY)
-        self.assertNotIn("export const x", seen[0], "left out as generated")
+        self.assertEqual(seen[0], ["app.py"], "left out as generated")
         # Classified as generated (the fill worked), not unread for want of a patch.
         self.assertIn("`src/client.ts` — generated file", client.reviews[0])
         self.assertNotIn("GitHub sent no patch", client.reviews[0])
@@ -528,7 +528,7 @@ class ReviewPrFillTest(unittest.TestCase):
 
     def test_an_unverified_fill_alone_blocks_the_approval(self) -> None:
         # app.py has GitHub's patch; src/b.py's recovered patch does not match the merge base. The
-        # agents pass it; the only blocker left is the unverified file, and the review is partial.
+        # agents opened both themselves; the only blocker left is the patch GitHub did not send.
         diff = "\n".join(["diff --git a/src/b.py b/src/b.py", "index 4444444..5555555 100644", "--- a/src/b.py",
                           "+++ b/src/b.py", "@@ -1,2 +1,2 @@", " keep", "-old b", "+new b", ""])
         trees = {MERGE_BASE: {"src": ("tree", T_MS, "040000")}, HEAD_SHA: {"src": ("tree", T_HS, "040000")},
@@ -536,14 +536,14 @@ class ReviewPrFillTest(unittest.TestCase):
         listed = [_file("app.py", patch="@@ -1 +1 @@\n-old\n+new", additions=1, deletions=1),
                   _file("src/b.py", additions=1, deletions=1)]
         seen, settled, client = self.review(listed, diff=diff, trees=trees)
-        self.assertEqual(["1 changed file(s) not reviewed in full (unverified 1)"], settled[0]["reasons"])
-        self.assertIn("Files read in full: 1/2 (partial review)", client.reviews[0])
+        self.assertEqual(["GitHub sent no whole patch for 1 file(s)"], settled[0]["reasons"])
+        self.assertIn("Files read in full: 2/2", client.reviews[0])
 
-    def test_only_a_fill_that_checks_out_is_read_and_gets_inline_comments(self) -> None:
+    def test_only_a_fill_that_checks_out_gets_inline_comments(self) -> None:
         # Two files GitHub sent without a patch, both in the pull request's diff. src/a.py's blobs
         # are the reviewed commits'; src/b.py's old side is not the file at the merge base (a base
-        # moved and back while the diff was served). Only src/a.py reaches the agents and gets an
-        # inline comment; src/b.py goes back out and is listed unverified.
+        # moved and back while the diff was served). Both are reviewed, with the reviewers' own diff;
+        # only src/a.py has lines an inline comment can go on.
         diff = "\n".join([
             "diff --git a/src/a.py b/src/a.py", "index 1111111..2222222 100644", "--- a/src/a.py", "+++ b/src/a.py",
             "@@ -1,2 +1,2 @@", " keep", "-old a", "+new a",
@@ -558,12 +558,10 @@ class ReviewPrFillTest(unittest.TestCase):
         listed = [_file("src/a.py", additions=1, deletions=1), _file("src/b.py", additions=1, deletions=1)]
         blobs = {"1111111" + "f" * 33: "keep\nold a\n", "2222222" + "f" * 33: "keep\nnew a\n"}
         seen, settled, client = self.review(listed, diff=diff, trees=trees, findings=findings, blobs=blobs)
-        self.assertIn("+new a", seen[0])
-        self.assertNotIn("the line only the transient base had", seen[0])
+        self.assertEqual(seen[0], ["src/a.py", "src/b.py"])
         self.assertEqual(["src/a.py"], [comment["path"] for comment in client.comments])
-        self.assertIn("Files read in full: 1/2", client.reviews[0])
-        self.assertIn("`src/b.py` — GitHub sent no patch, and the pull request's diff for it could not be "
-                      "verified against the reviewed commits", client.reviews[0])
+        self.assertIn("a finding on b", client.reviews[0], "listed as a finding without a place")
+        self.assertIn("GitHub sent no whole patch for 1 file(s)", settled[0]["reasons"])
 
 
 class UnverifiedFillsTest(unittest.TestCase):
@@ -582,11 +580,11 @@ class UnverifiedFillsTest(unittest.TestCase):
         self.assertFalse([line for line in logged if "\n" in line], logged)
 
     def test_only_a_patchless_record_of_a_doubled_path_is_listed_unverified(self) -> None:
-        # The file list named x.py twice, once with GitHub's patch: that record was read.
+        # The file list named x.py twice, once with GitHub's patch: that record has it.
         files = [_file("x.py", patch="@@ -1 +1 @@\n-a\n+b", additions=1, deletions=1),
                  _file("x.py", additions=1, deletions=1)]
         selected = scope.select_files(files, scope.settings_for({}, "acme-corp/app"))
-        listed = scope.files_not_read(selected, {"x.py"}, ["x.py"])
+        listed = scope.patch_gaps(selected, ["x.py"])
         self.assertEqual([("x.py", scope.UNVERIFIED)], listed)
 
 

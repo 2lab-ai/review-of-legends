@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 from tests.test_finding_lifecycle import BOT, _LifecycleClient, _meta_line, _review, _thread
 
 HEADING = "Earlier findings people answered on this pull request:"
@@ -585,26 +586,26 @@ class RenderPromptAnsweredTest(unittest.TestCase):
     BLOCK = f"{HEADING}\n- [P2] correctness `a.py:2` resolved: Retry key misses the base\n  Reply from alice: keep as is"
 
     def test_the_block_goes_in_before_the_output_contract(self) -> None:
-        prompt = svc.render_prompt("o/r", PR, [], "diff", "agent", answered=self.BLOCK)
+        prompt = svc.render_prompt("o/r", PR, "agent", answered=self.BLOCK)
         self.assertIn(self.BLOCK, prompt)
         self.assertLess(prompt.index(self.BLOCK), prompt.index("Return only valid JSON"))
         self.assertEqual(prompt.count(HEADING), 1)
 
     def test_an_empty_block_changes_nothing(self) -> None:
-        plain = svc.render_prompt("o/r", PR, [], "diff", "agent")
-        self.assertEqual(svc.render_prompt("o/r", PR, [], "diff", "agent", answered=""), plain)
+        plain = svc.render_prompt("o/r", PR, "agent")
+        self.assertEqual(svc.render_prompt("o/r", PR, "agent", answered=""), plain)
         self.assertNotIn(HEADING, plain)
 
     def test_the_block_survives_the_language_block(self) -> None:
-        prompt = svc.render_prompt("o/r", PR, [], "diff", "agent", language="Korean", answered=self.BLOCK)
+        prompt = svc.render_prompt("o/r", PR, "agent", language="Korean", answered=self.BLOCK)
         self.assertIn(self.BLOCK, prompt)
 
     def test_a_p2_or_p3_never_makes_the_patch_incorrect(self) -> None:
-        text = " ".join(svc.render_prompt("o/r", PR, [], "diff", "agent").split())
+        text = " ".join(svc.render_prompt("o/r", PR, "agent").split())
         self.assertIn("A P2 or P3 never makes the patch incorrect", text)
 
     def test_the_priority_mapping_no_longer_calls_p2_a_normal_bug(self) -> None:
-        text = " ".join(svc.render_prompt("o/r", PR, [], "diff", "agent").split())
+        text = " ".join(svc.render_prompt("o/r", PR, "agent").split())
         self.assertNotIn("P2=normal bug", text)
         # The output contract keeps both verdict literals (test_author_language, test_mentions).
         self.assertIn("patch is correct|patch is incorrect", text)
@@ -621,7 +622,7 @@ class RunAgentAnsweredTest(unittest.TestCase):
             tmp_path = Path(tmp)
             with self.assertRaises(_Stop):
                 svc.run_agent({"id": "correctness", "prompt_path": "x"}, {"agent_runner": {"command": ["true"]}},
-                              tmp_path, tmp_path / "run", "o/r", PR, [], "diff", prompt_text="agent",
+                              tmp_path, tmp_path / "run", "o/r", PR, prompt_text="agent",
                               answered="BLOCK")
         self.assertEqual(render.call_args.kwargs["answered"], "BLOCK")
 
@@ -730,7 +731,7 @@ class ReviewPrAnsweredTest(unittest.TestCase):
             self.assertNotIn("answered", kwargs)
         self.assertNotIn("list_review_threads", client.calls[:client.calls.index("run_agent")])
 
-    def test_nothing_is_read_for_the_agents_when_none_runs(self) -> None:
+    def test_the_block_is_read_for_the_orchestrator_when_every_result_was_kept(self) -> None:
         client = _LifecycleClient([_answered("T1", line=2, resolved=True)])
         diff = svc.review_diff_fingerprint(client.list_files(5))
         kept = {agent_id: {"agent": agent_id, "summary": "kept", "findings": [],
@@ -740,7 +741,7 @@ class ReviewPrAnsweredTest(unittest.TestCase):
                                                        "results": kept})
         self.assertTrue(posted)
         self.assertEqual(captured, {}, "every result was reused")
-        self.assertEqual(client.calls.count("list_review_threads"), 1, "only the read that plans the threads")
+        self.assertEqual(client.calls.count("list_review_threads"), 2, "for the orchestrator, then to plan the threads")
 
 
 if __name__ == "__main__":

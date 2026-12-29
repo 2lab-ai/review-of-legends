@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 class _FakeClient:
@@ -94,12 +95,11 @@ class ReviewWorkspaceTest(unittest.TestCase):
                 run_dir,
                 repo,
                 pr,
-                files,
-                diff_text,
                 repository_rules="",
                 artifact_root=None,
                 policy=None,
                 prompt_text=None,
+                **kwargs,
             ):
                 seen_agent_runs.append((run_dir, repository_rules))
                 return {"agent": agent["id"], "summary": "ok", "findings": []}
@@ -329,7 +329,7 @@ class ReviewWorkspaceTest(unittest.TestCase):
                 return "trusted base rule"
 
             def fake_run_agent(*args, **kwargs):
-                seen_rules.append(args[8])
+                seen_rules.append(args[6])
                 return {"agent": "correctness", "summary": "ok", "findings": []}
 
             with mock.patch.object(
@@ -532,8 +532,6 @@ class ReviewWorkspaceTest(unittest.TestCase):
                 source_dir,
                 "owner/repo",
                 pr,
-                [],
-                "",
                 "## rules/a.md\n\nrepo rule",
                 artifact_root=artifact_root,
             )

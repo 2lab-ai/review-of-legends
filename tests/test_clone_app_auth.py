@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 TOKEN = "ghs_cloneTestToken0123456789"
 APP = {"app_id": 1, "installation_id": 2, "private_key_path": "/nonexistent.pem", "bot_login": "rol[bot]"}

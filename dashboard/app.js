@@ -89,6 +89,7 @@ import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
 import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
 import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
+import { createOrchestratorHandlers, emptyOrchestratorModel as emptyOrchestrator } from './orchestrator.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
@@ -200,6 +201,7 @@ const state = {
   usage: { data: null, loading: false, error: null, loaded: false },
   settings: { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false },
   agents: emptyAgents(),
+  orchestrator: emptyOrchestrator(),
   limits: emptyLimits(),
   repositories: emptyRepositories(),
   admins: emptyAdmins(),
@@ -236,6 +238,7 @@ function toSignIn(reason) {
   state.usage = { data: null, loading: false, error: null, loaded: false };
   state.settings = { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false };
   state.agents = emptyAgents();
+  state.orchestrator = emptyOrchestrator();
   state.limits = emptyLimits();
   state.repositories = emptyRepositories();
   state.admins = emptyAdmins();
@@ -399,6 +402,10 @@ const {
   getModel: () => state.limits, api, render, handleError,
 });
 
+const { loadOrchestrator, editOrchestrator, saveOrchestrator, resetOrchestrator } = createOrchestratorHandlers({
+  getModel: () => state.orchestrator, getCatalog: () => state.settings.catalog, api, render, handleError,
+});
+
 const refreshers = {
   active: createCoalescer(() => refreshBucket('active')),
   attention: createCoalescer(() => refreshBucket('attention')),
@@ -410,6 +417,7 @@ const refreshers = {
   // Re-read the policy in effect (draft kept) once it is held at all.
   settings: createCoalescer(() => (state.settings.loaded ? loadSettings({ keepDraft: true }) : null)),
   agents: createCoalescer(() => (state.agents.loaded ? loadAgentSettings({ keepDrafts: true }) : null)),
+  orchestrator: createCoalescer(() => (state.orchestrator.loaded ? loadOrchestrator({ keepDraft: true }) : null)),
   limits: limitsRefresher,
   repositories: createCoalescer(() => (state.repositories.loaded ? loadRepositorySettings() : null)),
   // Also while the first load runs: the change it announces may postdate that read.
@@ -1065,6 +1073,13 @@ function renderMain() {
       onReset: () => resetPolicy(),
       onReload: () => loadSettings(),
       readOnly: !canAct(state.identity),
+      orchestrator: {
+        model: state.orchestrator,
+        onDraft: editOrchestrator,
+        onSave: saveOrchestrator,
+        onReset: resetOrchestrator,
+        onReload: () => loadOrchestrator({ keepDraft: true }),
+      },
       limits: {
         model: state.limits,
         onDraft: editLimitDraft,
@@ -1259,6 +1274,9 @@ function onRouteChange() {
     state.repositories.actionError = null;
     state.admins.notice = null;
     state.admins.actionError = null;
+    state.orchestrator.notice = null;
+    state.orchestrator.error = null;
+    if (!state.orchestrator.loaded) loadOrchestrator();
     // Keeps a read error (and its Reload), and re-reads what could not be confirmed.
     enterLimitSettings();
     if (!state.repositories.loaded) loadRepositorySettings();
@@ -1351,6 +1369,7 @@ function onStreamEvent(event) {
   if (isSettingEvent(event)) {
     refreshers.settings.schedule();
     refreshers.agents.schedule();
+    refreshers.orchestrator.schedule();
     refreshers.limits.schedule();
     refreshers.repositories.schedule();
     refreshers.admins.schedule();
@@ -1397,6 +1416,7 @@ function resyncFromDurableData() {
   if (state.route.view === 'accounts') refreshers.usage.schedule();
   refreshers.settings.schedule();
   refreshers.agents.schedule();
+  refreshers.orchestrator.schedule();
   refreshers.limits.schedule();
   refreshers.repositories.schedule();
   refreshers.admins.schedule();

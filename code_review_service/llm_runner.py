@@ -15,9 +15,10 @@ shows that text.
 The request body carries nothing but the model, the token budget, the prompt,
 and the optional effort: no vendor client-identity or account metadata.
 
-With ``--repo-dir`` (the finding check; no reviewer has it) the model also gets
-read-only tools over one commit of that clone (repo_tools), and the request
-carries its calls and their results until it answers.
+With ``--mcp-config`` the model also gets the tools of the MCP servers that file
+names (the review's own server, review_mcp.py): the request carries its calls
+and their results until it answers, or until it called ``--final-tool``. Only
+loopback servers are used, so a review's content reaches no third party here.
 
 Fail-closed by construction:
 - ``--base-url`` must point at a proxy. Direct vendor endpoints
@@ -162,14 +163,27 @@ JSON_NUDGE = (
 )
 
 
-# The same nudge in a conversation that had tools (--repo-dir): the model could open files.
+# The same nudge in a conversation that had tools (--mcp-config): the model could open files.
 TOOLS_JSON_NUDGE = (
     "Your previous reply was not the JSON object asked for. Reply now, without any more tool calls, with exactly "
     "one JSON object of the shape given at the end of the first message, and nothing else."
 )
 TOOLS_SPENT = "No more tool calls are possible: answer now, from what you have read, in the format asked for."
-# Turns a model gets to answer once its tool calls are refused.
-TOOL_CLOSING_TURNS = 2
+FINAL_TOOL_ONLY = "Only {name} can still be called: call it now, from what you have read."
+FINAL_TOOL_NUDGE = (
+    "Your answer counts only once {name} has accepted it. Call {name} now; if it named problems before, fix them first."
+)
+# Turns a model gets to answer once its tool calls are refused; a report sent back for repair takes a few.
+TOOL_CLOSING_TURNS = 6
+# How often a model that answers in words is told to call the final tool.
+FINAL_TOOL_NUDGES = 2
+# A turn that failed on a passing error is sent again as it was: the conversation so far is worth keeping.
+TURN_RETRIES = 2
+# Past this a request was cut, not refused: the same one would be cut again (see --model-ceiling).
+TURN_RETRY_MAX_SECONDS = 300.0
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_CONNECT_SECONDS = 30.0
 # The share of a conversation's time after which tool calls are refused, so an answer still fits.
 TOOL_TIME_SHARE = 0.75
 
@@ -422,38 +436,156 @@ def _add_usage(total: dict, usage: dict | None) -> dict:
     return total
 
 
+class McpTools:
+    """The tools of the MCP servers in ``--mcp-config``, as the model sees and calls them.
+
+    A small client of MCP's Streamable HTTP transport: JSON-RPC over POST with
+    plain JSON answers, which is what the review's server speaks. The file is
+    the standard ``mcpServers`` one, so it may name more than one server.
+    """
+
+    def __init__(self, path: str) -> None:
+        try:
+            servers = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"]
+            self.servers = [(str(server["url"]), dict(server.get("headers") or {})) for server in servers.values()]
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RunnerError(f"--mcp-config is no mcpServers file: {type(exc).__name__}") from exc
+        for url, _ in self.servers:
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS:
+                raise RunnerError("--mcp-config names a server that is not on this host")
+        self.definitions: list = []
+        self._server_of: dict = {}
+        self._ids = 0
+        self.calls = 0
+
+    def _post(self, server: tuple, message: dict, timeout: float) -> dict:
+        url, headers = server
+        request = urllib.request.Request(url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
+            "content-type": "application/json", "accept": "application/json, text/event-stream",
+            "mcp-protocol-version": MCP_PROTOCOL_VERSION, **headers,
+        })
+        try:
+            with _OPENER.open(request, timeout=max(timeout, 1.0)) as response:
+                raw = response.read()
+            body = json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raise RunnerError(f"the tool server answered HTTP {exc.code}") from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise RunnerError(f"the tool server could not be reached: {exc}") from exc
+        return body if isinstance(body, dict) else {}
+
+    def _request(self, server: tuple, method: str, params: dict, timeout: float) -> dict:
+        self._ids += 1
+        return self._post(server, {"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}, timeout)
+
+    def start(self) -> None:
+        """A new conversation: the server gives it a reading budget of its own."""
+        self.definitions, self._server_of, self.calls = [], {}, 0
+        for server in self.servers:
+            opened = self._request(server, "initialize", {
+                "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+                "clientInfo": {"name": "llm_runner", "version": str(META_SCHEMA)},
+            }, MCP_CONNECT_SECONDS)
+            if "result" not in opened:
+                raise RunnerError("the tool server refused the connection")
+            self._post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"}, MCP_CONNECT_SECONDS)
+            listed = self._request(server, "tools/list", {}, MCP_CONNECT_SECONDS).get("result") or {}
+            for tool in listed.get("tools") or []:
+                self._server_of[tool["name"]] = server
+                self.definitions.append({
+                    "name": tool["name"], "description": tool.get("description", ""),
+                    "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
+                })
+        if not self.definitions:
+            raise RunnerError("the tool server offers no tools")
+
+    def call(self, name: object, arguments: object, timeout: float) -> tuple[str, bool]:
+        """``(result text, is_error)``. RunnerError only when the server itself is gone."""
+        self.calls += 1
+        server = self._server_of.get(name)
+        if server is None:
+            return f"there is no tool {str(name)[:60]!r}", True
+        answer = self._request(server, "tools/call", {"name": name, "arguments": arguments or {}}, timeout)
+        if "error" in answer:
+            return str((answer["error"] or {}).get("message") or "the tool failed"), True
+        result = answer.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+            return "the tool server gave no result", True  # never the answer that ends the conversation
+        blocks = result["content"]
+        text = "\n".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
+        return text or "(empty)", result.get("isError") is True
+
+
 def converse(
-    args: argparse.Namespace, repo, model: str, effort: str, timeout: float, messages: list,
+    args: argparse.Namespace, tools: McpTools, model: str, effort: str, timeout: float, messages: list,
     quota_skip: float = 0.0, on_request=None,
 ) -> tuple[str, dict]:
-    """The model's answer after as many read-only tool calls as it needs.
+    """The model's answer after as many tool calls as it needs.
 
     ``messages`` is extended with every turn, so a nudge can go on from it. The
     whole conversation gets ``timeout`` seconds. Past ``--max-tool-turns``, or
     past TOOL_TIME_SHARE of the time, a call gets TOOLS_SPENT instead of a
     result; a model that still does not answer fails this attempt.
+
+    With ``--final-tool`` the conversation ends when that tool accepts a call
+    (its result is the answer): it is never refused for lack of turns or time,
+    and a model that answers in words instead is told to call it.
     """
     started = time.monotonic()
     usage: dict = {}
+    final = args.final_tool
+    nudges = 0
+
+    def left() -> float:
+        return timeout - (time.monotonic() - started)
+
+    def ask(turn: dict) -> tuple[str, dict]:
+        for attempt in range(TURN_RETRIES + 1):
+            if left() <= 1:
+                break
+            if on_request is not None:
+                on_request()
+            sent = time.monotonic()
+            try:
+                return call_messages(
+                    args.base_url, model, "", args.max_tokens, effort, left(), args.api_key,
+                    quota_skip=quota_skip, messages=messages, tools=tools.definitions, turn=turn,
+                )
+            except QuotaExhaustedError:
+                raise
+            except TransientError as exc:
+                pause = max(args.retry_delay * (attempt + 1), exc.retry_after or 0.0)
+                if (attempt == TURN_RETRIES or len(messages) == 1 or pause >= left()
+                        or time.monotonic() - sent > TURN_RETRY_MAX_SECONDS):
+                    raise
+                time.sleep(pause)
+        raise RunnerError(f"no answer within the {timeout:.0f}s of this attempt")
+
     for number in range(args.max_tool_turns + TOOL_CLOSING_TURNS):
-        remaining = timeout - (time.monotonic() - started)
-        if remaining <= 1:
-            raise RunnerError(f"no answer within the {timeout:.0f}s of this attempt")
-        if on_request is not None:
-            on_request()
         turn: dict = {}
-        text, response_meta = call_messages(
-            args.base_url, model, "", args.max_tokens, effort, remaining, args.api_key,
-            quota_skip=quota_skip, messages=messages, tools=repo.definitions, turn=turn,
-        )
+        text, response_meta = ask(turn)
         _add_usage(usage, response_meta.get("usage"))
+        response_meta.update(usage=usage, tool_calls=tools.calls)
         if "content" not in turn:
-            response_meta.update(usage=usage, tool_calls=repo.calls, tool_reads=repo.reads)
-            return text, response_meta
+            if not final:
+                return text, response_meta
+            nudges += 1
+            if nudges > FINAL_TOOL_NUDGES:
+                raise RunnerError(f"the model ended without a {final} call that was accepted: {text[:300]}")
+            messages.append({"role": "assistant", "content": text})
+            messages.append({"role": "user", "content": FINAL_TOOL_NUDGE.format(name=final)})
+            continue
         spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
         results = []
         for use in tool_uses({"stop_reason": "tool_use", "content": turn["content"]}):
-            result, failed = (TOOLS_SPENT, True) if spent else repo.call(use.get("name"), use.get("input"))
+            if spent and use.get("name") != final:
+                result, failed = (FINAL_TOOL_ONLY.format(name=final) if final else TOOLS_SPENT), True
+            else:
+                result, failed = tools.call(use.get("name"), use.get("input"), left())
+                if final and use.get("name") == final and not failed:
+                    response_meta["tool_calls"] = tools.calls
+                    return result, response_meta
             block = {"type": "tool_result", "tool_use_id": use["id"], "content": result}
             if failed:
                 block["is_error"] = True
@@ -511,9 +643,8 @@ class RunMeta:
         self.record["model"] = model
         for key in ("response_model", "response_id", "stop_reason", "usage", "response_headers"):
             self.record[key] = response_meta.get(key)
-        for key in ("tool_calls", "tool_reads"):
-            if key in response_meta:
-                self.record[key] = response_meta[key]
+        if "tool_calls" in response_meta:
+            self.record["tool_calls"] = response_meta["tool_calls"]
 
     def failed(self, error: str) -> None:
         self.record["outcome"] = "failed"
@@ -523,22 +654,6 @@ class RunMeta:
         self.record["finished_at"] = _now_iso()
         self.record["elapsed_seconds"] = round(time.monotonic() - self.started, 3)
         return self.record
-
-
-def open_repo(args: argparse.Namespace):
-    """The read-only tools over ``--repo-dir``, or None without it (every reviewer: prompt only)."""
-    if not getattr(args, "repo_dir", ""):
-        return None
-    # This file runs as a script: its own directory is on sys.path, the package's parent is not.
-    root = str(Path(__file__).resolve().parents[1])
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from code_review_service import repo_tools
-
-    try:
-        return repo_tools.RepoTools(args.repo_dir, args.repo_commit)
-    except ValueError as exc:
-        raise RunnerError(f"--repo-commit: {exc}") from exc
 
 
 def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> str:
@@ -554,7 +669,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     # Start of the HTTP request in flight: a transient error from the JSON
     # nudge must be timed from the nudge, not from the reply before it.
     request_started = [0.0]
-    repo = open_repo(args)
+    tools = McpTools(args.mcp_config) if getattr(args, "mcp_config", "") else None
     # The conversation of the attempt in flight (tools only), for its nudge.
     talk: list = []
 
@@ -562,14 +677,14 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         request_started[0] = time.monotonic()
 
     def ask(model: str, effort: str, timeout: float) -> tuple[str, dict]:
-        if repo is None:
+        if tools is None:
             return call_messages(
                 args.base_url, model, prompt, args.max_tokens, effort, timeout, args.api_key, quota_skip=quota_skip,
             )
         talk[:] = [{"role": "user", "content": prompt}]
         # Every attempt reads for itself: a failed one must not leave the next without a budget.
-        repo.reset()
-        return converse(args, repo, model, effort, timeout, talk, quota_skip=quota_skip, on_request=mark_request)
+        tools.start()
+        return converse(args, tools, model, effort, timeout, talk, quota_skip=quota_skip, on_request=mark_request)
 
     def deliver(model: str, attempt: int, text: str, response_meta: dict, effort: str, started: float, fallback_pending: bool, success_outcome: str = "succeeded") -> str | None:
         """Accept the answer, or nudge once when the contract is JSON and none came.
@@ -605,18 +720,18 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         request_started[0] = nudge_started
         history = (talk or [{"role": "user", "content": prompt}]) + [
             {"role": "assistant", "content": text},
-            {"role": "user", "content": (JSON_NUDGE if repo is None else TOOLS_JSON_NUDGE)
+            {"role": "user", "content": (JSON_NUDGE if tools is None else TOOLS_JSON_NUDGE)
              + (f' Its top-level key is "{json_key}".' if json_key else "")},
         ]
         try:
-            if repo is None:
+            if tools is None:
                 text2, meta2 = call_messages(
                     args.base_url, model, prompt, args.max_tokens, effort, nudge_timeout, args.api_key,
                     quota_skip=quota_skip, messages=history,
                 )
             else:
                 text2, meta2 = converse(
-                    args, repo, model, effort, nudge_timeout, history, quota_skip=quota_skip, on_request=mark_request,
+                    args, tools, model, effort, nudge_timeout, history, quota_skip=quota_skip, on_request=mark_request,
                 )
         except TransientError:
             # Quota (skip / wait out the window) and paced retries are the
@@ -795,13 +910,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="json: a reply without a JSON object is nudged once on the same model before moving on",
     )
     parser.add_argument(
-        "--repo-dir",
+        "--mcp-config",
         default="",
-        help="give the model read-only tools (read_file, search, list_files) over this git clone; without it the model has none",
+        help="an mcpServers JSON file (loopback HTTP servers): the model gets their tools; without it the model has none",
+    )
+    parser.add_argument(
+        "--final-tool",
+        default="",
+        help="with --mcp-config: the answer is this tool's first accepted call, not the model's last words",
     )
     parser.add_argument("--json-key", default="", help="with --output-contract json: a top-level key the object must have")
-    parser.add_argument("--repo-commit", default="", help="the commit those tools read (full object id)")
-    parser.add_argument("--max-tool-turns", type=int, default=40, help="turns of tool calls before the model must answer")
+    parser.add_argument("--max-tool-turns", type=int, default=60, help="turns of tool calls before the model must answer")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per HTTP attempt")
     parser.add_argument("--attempts", type=int, default=2, help="attempts per model on transient errors")
     parser.add_argument("--retry-delay", type=float, default=5, help="base backoff seconds between attempts")

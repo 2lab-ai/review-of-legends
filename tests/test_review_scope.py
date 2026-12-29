@@ -15,6 +15,8 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import review_scope as scope
 from code_review_service import service as svc
+from tests import orchestration
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 DEFAULTS = scope.settings_for({}, "acme-corp/app")
 
@@ -168,25 +170,24 @@ class FilesNotReadTest(unittest.TestCase):
             _file("moved.py", patch=None, additions=0, deletions=0, status="renamed", previous_filename="old.py"),
         ]
         selected = scope.select_files(files, DEFAULTS)
-        _, shown = svc.diff_and_shown_files(list(selected.reviewed), max_chars=300)
-        not_read = scope.files_not_read(selected, shown)
+        not_read = scope.files_not_read(selected, {"app.py"})
         # The ones that make the review partial first, then the rest, each in GitHub's order.
         self.assertEqual(not_read, [
-            ("big.py", scope.BUDGET),
-            ("huge.sql", scope.NO_PATCH),
+            ("big.py", scope.NOT_OPENED),
+            ("huge.sql", scope.NOT_OPENED),
             ("README.md", scope.DOCUMENTATION),
             ("logo.png", scope.BINARY),
         ])
         self.assertTrue(scope.is_partial(not_read))
 
-    def test_a_patch_github_cut_short_makes_the_review_partial(self) -> None:
-        cut = _file("big.sql", patch="@@ -1,1 +1,3 @@\n a\n+b\n+c\n", additions=900, deletions=12)
-        whole = _file("ok.py", patch="@@ -1,2 +1,2 @@\n-x\n++++y\n", additions=1, deletions=1)
-        selected = scope.select_files([cut, whole], DEFAULTS)
-        _, shown = svc.diff_and_shown_files(list(selected.reviewed), max_chars=180000)
-        not_read = scope.files_not_read(selected, shown)
-        self.assertEqual(not_read, [("big.sql", scope.CUT_PATCH)])
-        self.assertTrue(scope.is_partial(not_read))
+    def test_a_file_github_sent_no_whole_patch_for_is_read_once_somebody_opened_it(self) -> None:
+        files = [_file("huge.sql", patch=None, additions=4000), _file("cut.sql", patch="@@ -1,1 +1,2 @@\n a\n+b\n", additions=900),
+                 _file("ok.py", patch="@@ -1,2 +1,2 @@\n-x\n++++y\n", additions=1, deletions=1)]
+        selected = scope.select_files(files, DEFAULTS)
+        self.assertEqual(scope.files_not_read(selected, {"huge.sql", "cut.sql", "ok.py"}), [])
+        # GitHub's own patches still fall short there: no approval rests on them.
+        self.assertEqual(scope.patch_gaps(selected), [("huge.sql", scope.NO_PATCH), ("cut.sql", scope.CUT_PATCH)])
+        self.assertEqual(scope.patch_gaps(selected, {"huge.sql"})[0], ("huge.sql", scope.UNVERIFIED))
 
     def test_left_out_by_scope_alone_is_not_partial(self) -> None:
         self.assertFalse(scope.is_partial([("README.md", scope.DOCUMENTATION), ("logo.png", scope.BINARY)]))
@@ -195,29 +196,11 @@ class FilesNotReadTest(unittest.TestCase):
 class PromptAndBodyTest(unittest.TestCase):
     PR = {"number": 7, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "f", "sha": "abc1234567"}}
 
-    def test_the_agent_prompt_marks_files_outside_the_diff(self) -> None:
-        files = [_file("app.py"), _file("README.md")]
-        prompt = svc.render_prompt("acme-corp/app", self.PR, files, "diff", "agent", not_read={"README.md": "documentation"})
-        self.assertIn("- README.md (modified, +1, -0) [not in the diff below: documentation]", prompt)
-        self.assertIn("- app.py (modified, +1, -0)\n", prompt)
-        self.assertIn("do not report on them", prompt)
-        plain = svc.render_prompt("acme-corp/app", self.PR, files, "diff", "agent")
-        self.assertNotIn("not in the diff below", plain)
-
-    def test_a_patch_github_cut_is_marked_as_partly_shown_not_as_absent(self) -> None:
-        files = [_file("app.py"), _file("big.sql")]
-        prompt = svc.render_prompt("acme-corp/app", self.PR, files, "diff", "agent",
-                                   not_read={"big.sql": scope.CUT_PATCH})
-        self.assertIn("- big.sql (modified, +1, -0) [only part of this change is in the diff below", prompt)
-        self.assertIn("report on their visible hunks", prompt)
-        self.assertNotIn("[not in the diff below", prompt)
-        self.assertNotIn("do not report on them", prompt)
-
-    def test_the_visual_outline_gets_the_scoped_diff(self) -> None:
+    def test_the_visual_outline_opens_the_change_itself(self) -> None:
         seen: dict = {}
 
-        def fake_outline(config, config_dir, source_dir, repo, pr, files, diff_text, **kwargs):
-            seen["diff"] = diff_text
+        def fake_outline(config, config_dir, source_dir, repo, pr, **kwargs):
+            seen.update(kwargs)
             return None
 
         files = [_file("app.py"), _file(".env", patch="@@ -0,0 +1,1 @@\n+API_KEY=sk-live-123\n"), _file("README.md")]
@@ -237,9 +220,9 @@ class PromptAndBodyTest(unittest.TestCase):
                     mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {"agent": agent["id"], "summary": "ok",
                                                                              "findings": []}):
                 svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, {"reviewed": {}})
-        self.assertIn("diff --git a/app.py", seen["diff"])
-        self.assertNotIn("sk-live-123", seen["diff"])
-        self.assertNotIn("README.md", seen["diff"])
+        self.assertEqual({item["name"] for item in seen["tools"].reader.definitions},
+                         {"changed_files", "diff", "read_file", "search", "list_files"})
+        self.assertIn("http://127.0.0.1:", seen["tools"].config)
 
     def body(self, not_read, total=4) -> str:
         return svc.build_review_body(
@@ -248,12 +231,12 @@ class PromptAndBodyTest(unittest.TestCase):
         )
 
     def test_the_body_counts_and_lists_unread_files(self) -> None:
-        body = self.body([("README.md", scope.DOCUMENTATION), ("big.py", scope.BUDGET)])
+        body = self.body([("README.md", scope.DOCUMENTATION), ("big.py", scope.NOT_OPENED)])
         self.assertIn("Files read in full: 2/4 (partial review)", body)
         self.assertIn("### Files this review did not read", body)
         self.assertIn("**Partial review:**", body)
         self.assertIn("- `README.md` — documentation", body)
-        self.assertIn("- `big.py` — past the diff budget (max_diff_chars)", body)
+        self.assertIn("- `big.py` — nobody opened its whole diff", body)
 
     def test_a_scope_only_exclusion_is_listed_without_the_partial_warning(self) -> None:
         body = self.body([("README.md", scope.DOCUMENTATION)], total=2)
@@ -299,7 +282,7 @@ class _Client:
 
 class ReviewPrScopeTest(unittest.TestCase):
     def run_review(self, files: list[dict], max_diff_chars: int = 180000,
-                   findings: list[dict] | None = None) -> tuple[_Client, list[dict]]:
+                   findings: list[dict] | None = None, unopened: set = frozenset()) -> tuple[_Client, list[dict]]:
         seen: list[dict] = []
         if findings is None:
             findings = [
@@ -307,8 +290,9 @@ class ReviewPrScopeTest(unittest.TestCase):
                 {"path": "app.py", "line": 2, "priority": 2, "title": "[P2] code", "body": "b"},
             ]
 
-        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, *args, **kwargs):
-            seen.append({"files": files, "diff": diff_text, "not_read": kwargs.get("not_read")})
+        def fake_run_agent(agent, *args, **kwargs):
+            session = orchestration.sessions[-1]
+            seen.append({"in_review": list(session._in_review), "outside": dict(session._outside)})
             return {"agent": agent["id"], "summary": "ok", "findings": [dict(item) for item in findings]}
 
         client = _Client(files)
@@ -327,16 +311,14 @@ class ReviewPrScopeTest(unittest.TestCase):
             pr = {"number": 5, "head": {"sha": "abcdef1234567890"}, "base": {"ref": "main"},
                   "title": "t", "body": "", "user": {"login": "someone"}}
             with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None), \
+                    mock.patch.object(orchestration, "unopened", set(unopened)), \
                     mock.patch.object(svc, "run_agent", fake_run_agent):
                 svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, {"reviewed": {}})
         return client, seen
 
     def test_documentation_is_kept_out_of_the_diff_and_the_line_comments(self) -> None:
         client, seen = self.run_review([_file("app.py"), _file("README.md")])
-        self.assertIn("diff --git a/app.py", seen[0]["diff"])
-        self.assertNotIn("README.md", seen[0]["diff"])
-        self.assertEqual(seen[0]["not_read"], {"README.md": scope.DOCUMENTATION})
-        self.assertEqual([item["filename"] for item in seen[0]["files"]], ["app.py", "README.md"])
+        self.assertEqual(seen[0], {"in_review": ["app.py"], "outside": {"README.md": "documentation"}})
         body, comments = client.reviews[0]
         self.assertEqual([comment["path"] for comment in comments], ["app.py"])
         self.assertIn("Files read in full: 1/2", body)
@@ -344,10 +326,9 @@ class ReviewPrScopeTest(unittest.TestCase):
         reviewed = [s for s in client.statuses if s[0].startswith(svc.REVIEWED_STATUS_CONTEXT)]
         self.assertEqual(reviewed[0][1:], ("success", "reviewed (abcdef123456)"))
 
-    def test_a_cut_diff_makes_the_review_and_its_status_partial(self) -> None:
+    def test_a_file_nobody_opened_makes_the_review_and_its_status_partial(self) -> None:
         files = [_file("app.py"), _file("big.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 900 + "\n")]
-        client, seen = self.run_review(files, max_diff_chars=400)
-        self.assertEqual(seen[0]["not_read"], {"big.py": scope.BUDGET})
+        client, _ = self.run_review(files, unopened={"big.py"})
         body, _ = client.reviews[0]
         self.assertIn("Files read in full: 1/2 (partial review)", body)
         reviewed = [s for s in client.statuses if s[0].startswith(svc.REVIEWED_STATUS_CONTEXT)]
@@ -356,30 +337,24 @@ class ReviewPrScopeTest(unittest.TestCase):
     def test_a_secret_file_never_reaches_an_agent(self) -> None:
         secret = _file(".env", patch="@@ -0,0 +1,1 @@\n+API_KEY=sk-live-123\n")
         client, seen = self.run_review([_file("app.py"), secret])
-        self.assertNotIn("sk-live-123", seen[0]["diff"])
-        self.assertEqual(seen[0]["not_read"], {".env": scope.SECRET})
+        self.assertEqual(seen[0], {"in_review": ["app.py"], "outside": {".env": "secret path, left out of every prompt"}})
         self.assertIn("- `.env` — secret path, left out of every prompt", client.reviews[0][0])
 
-    def test_a_file_github_sent_without_a_patch_alone_makes_the_review_partial(self) -> None:
+    def test_a_file_github_sent_without_a_patch_is_reviewed_all_the_same(self) -> None:
         client, seen = self.run_review([_file("app.py"), _file("huge.sql", patch=None, additions=5000)])
-        self.assertEqual(seen[0]["not_read"], {"huge.sql": scope.NO_PATCH})
-        body, _ = client.reviews[0]
-        self.assertIn("Files read in full: 1/2 (partial review)", body)
-        self.assertIn("**Partial review:**", body)
-        reviewed = [s for s in client.statuses if s[0].startswith(svc.REVIEWED_STATUS_CONTEXT)]
-        self.assertEqual(reviewed[0][2], "reviewed (abcdef123456); partial: 1 of 2 files in scope not read")
+        self.assertEqual(seen[0]["in_review"], ["app.py", "huge.sql"], "the reviewers diff it themselves")
+        self.assertIn("Files read in full: 2/2", client.reviews[0][0])
+        self.assertNotIn("Partial review", client.reviews[0][0])
 
-    def test_the_prompt_written_for_the_runner_carries_no_secret_patch(self) -> None:
+    def test_no_prompt_carries_a_changed_line(self) -> None:
         # The real run_agent: the prompt file the runner reads is what the model gets.
-        files = [_file("app.py"), _file(".env", patch="@@ -0,0 +1,1 @@\n+API_KEY=sk-live-123\n"),
-                 _file("cfg.txt", patch="@@ -1,1 +1,1 @@\n-A=1\n+TOKEN=sk-live-456\n",
-                       previous_filename="id_rsa", status="renamed")]
+        files = [_file("app.py", patch="@@ -1,1 +1,2 @@\n context\n+only_in_the_diff\n")]
         client = _Client(files)
         reply = json.dumps({"summary": "ok", "findings": []})
         with tempfile.TemporaryDirectory() as tmp:
             config = {
                 "agents": [{"id": "correctness", "enabled": True, "prompt_path": "../agents/correctness.md"}],
-                "agent_runner": {"command": ["/bin/sh", "-c", 'printf "%s" "$1" > "$0"', "{response_file}", reply]},
+                "agent_runner": {"command": ["/bin/sh", "-c", 'printf "%s" "$1" > "$0"', "{response_file}", reply, "{mcp_config}"]},
                 "min_successful_agents": 0,
                 "max_review_comments": 30,
                 "work_dir": str(Path(tmp) / "work"),
@@ -389,21 +364,21 @@ class ReviewPrScopeTest(unittest.TestCase):
             }
             pr = {"number": 6, "head": {"sha": "abcdef1234567890"}, "base": {"ref": "main"},
                   "title": "t", "body": "", "user": {"login": "someone"}}
-            with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None):
+            with mock.patch.object(svc, "clone_pr_source", lambda repo, number, head, run_dir, **k: run_dir.mkdir(parents=True)):
                 svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, {"reviewed": {}})
             prompts = list((Path(tmp) / "work").rglob("correctness.prompt.md"))
             self.assertEqual(len(prompts), 1)
             prompt = prompts[0].read_text(encoding="utf-8")
-        self.assertIn("diff --git a/app.py", prompt)
-        self.assertNotIn("sk-live-123", prompt)
-        self.assertNotIn("sk-live-456", prompt)
-        self.assertIn("- .env (modified, +1, -0) [not in the diff below: secret path, left out of every prompt]", prompt)
-        self.assertEqual(len(client.reviews), 1)
+            self.assertEqual(list((Path(tmp) / "work").rglob("*.mcp.json")), [], "the tools' key goes with the run")
+        self.assertNotIn("only_in_the_diff", prompt)
+        self.assertNotIn("@@ ", prompt)
+        self.assertIn("Nothing of the change is shown here. Open it yourself", prompt)
+        self.assertIn("agent opened no part of the change", client.reviews[0][0], "its answer is no review")
 
     def test_a_pr_whose_every_file_is_out_of_scope_still_gets_a_review_naming_them(self) -> None:
         client, seen = self.run_review([_file("README.md"), _file("package-lock.json")])
-        self.assertEqual(seen[0]["diff"], "")
-        self.assertEqual(seen[0]["not_read"], {"README.md": scope.DOCUMENTATION, "package-lock.json": scope.GENERATED})
+        self.assertEqual(seen[0]["in_review"], [])
+        self.assertEqual(seen[0]["outside"], {"README.md": "documentation", "package-lock.json": "generated file"})
         body, comments = client.reviews[0]
         self.assertEqual(comments, [])
         self.assertIn("Files read in full: 0/2\n", body)
@@ -414,7 +389,7 @@ class ReviewPrScopeTest(unittest.TestCase):
     def test_the_status_counts_files_in_scope_and_the_body_counts_every_file(self) -> None:
         files = [_file("app.py"), _file("README.md"),
                  _file("big.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 900 + "\n")]
-        client, _ = self.run_review(files, max_diff_chars=400)
+        client, _ = self.run_review(files, unopened={"big.py"})
         self.assertIn("Files read in full: 1/3 (partial review)", client.reviews[0][0])
         reviewed = [s for s in client.statuses if s[0].startswith(svc.REVIEWED_STATUS_CONTEXT)]
         self.assertEqual(reviewed[0][2], "reviewed (abcdef123456); partial: 1 of 2 files in scope not read")

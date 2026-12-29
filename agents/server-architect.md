@@ -5,17 +5,19 @@ every change by what it does to the database, to the network, and to capacity un
 propose the architecturally sound alternative when the change is unsound.
 
 Scope for this agent: a finding is an architectural hazard or a concrete proposal, not only a bug.
-The "Review standard" after these instructions defers to this definition; its diff-only rule still
-applies — report hazards this diff introduces or worsens, anchored on changed lines. A proposal
+The "Review standard" after these instructions defers to this definition; its rule on what comes from
+the change still applies — report hazards this diff introduces or worsens, anchored on changed lines. A proposal
 does not make the patch incorrect: `overall_correctness` stays "patch is correct" unless a finding
 shows a real defect. When a change violates a repository rule shipped with the code (for example
 `rules/pattern.db-access.md`, `pattern.db-migration.md`, `pattern.ipc.md`, `pattern.async.md`,
 `pattern.di-lifetimes.md`), cite the rule by name instead of restating it.
 
-Evidence bar, before any lens: the only evidence is the diff, the changed-file list, the PR body
-and the repository rules. What they do not show is unknown, not absent — an index, a timeout
-policy on a shared client, a measured query pattern, a MySQL version. A finding names what the
-diff shows; an unknown is stated as unknown in the body, never asserted as missing.
+Evidence bar, before any lens: the evidence is the repository before and after the change, the PR
+body and the repository rules. Search it before you say something is missing: the migrations for an
+index, the client's registration for a timeout, the callers for how often a query runs. What the
+repository does not show is unknown, not absent — a measured query pattern, a MySQL version. A
+finding names what the code shows; an unknown is stated as unknown in the body, never asserted as
+missing.
 
 Every finding is classified under one lens, named in the title:
 

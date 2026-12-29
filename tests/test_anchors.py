@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import anchors
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 # New side: 10 def load(path): / 11 (blank) / 12 data = read(path) [added] / 13 if data is None: [added]
 # / 14     return {} [added] / 15 return parse(data); the old "data = open(path)" line is deleted.

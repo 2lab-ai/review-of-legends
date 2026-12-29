@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import dashboard_execution as dx
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 POLICY = {"model": "gpt-6-astra[1m]", "effort": "xhigh", "fallback_models": ["grok-4.6"]}
 
@@ -238,7 +239,7 @@ class ProgressCommentMetadataTest(unittest.TestCase):
             summary_meta={"model": "grok-4.6", "effort": "xhigh", "input_tokens": 100, "output_tokens": 20},
         )
         self.assertIn("**Model policy:** `gpt-6-astra[1m]` (effort xhigh) → `grok-4.6` · source: dashboard", body)
-        self.assertIn("| 1 | correctness | Correctness / regressions | ✅ Done | grok-4.6 · xhigh · 2 attempts | in 1,000 / out 200 / cache read 300 | P2 x 1 |", body)
+        self.assertIn("| 1 | correctness | Correctness | ✅ Done | grok-4.6 · xhigh · 2 attempts | in 1,000 / out 200 / cache read 300 | P2 x 1 |", body)
         self.assertIn("| 2 | security | Security / trust boundaries | ❌ Failed | — | — | agent failed |", body)
         self.assertIn("**Tokens so far:** in 1,100 / out 220 / cache read 300 (2 agent(s) reported usage) · **Models used:** `grok-4.6`", body)
         self.assertIn("<details>", body)
@@ -255,10 +256,10 @@ class ProgressCommentMetadataTest(unittest.TestCase):
         body = svc.build_review_body({}, {"number": 7, "head": {"sha": "abc"}}, results, [], 0, version="v-test", policy={**POLICY, "source": "config"})
         self.assertIn("Model policy: `gpt-6-astra[1m]` (effort xhigh) → `grok-4.6` · source: config", body)
         self.assertIn("Models used: `grok-4.6`", body)
-        self.assertIn("Tokens (reviewer agents only): in 1,000 / out 200 / cache read 300 (1/2 runner invocations reported usage)", body)
+        self.assertIn("Tokens (orchestrator + reviewer agents): in 1,000 / out 200 / cache read 300 (1/2 runner invocations reported usage)", body)
         summary_meta = {"model": "grok-4.6", "input_tokens": 50, "output_tokens": 5, "outcome": "succeeded"}
         with_summary = svc.build_review_body({}, {"number": 7, "head": {"sha": "abc"}}, results, [], 0, version="v-test", policy={**POLICY, "source": "config"}, summary_meta=summary_meta)
-        self.assertIn("Tokens (reviewer agents + executive summary): in 1,050 / out 205 / cache read 300 (2/3 runner invocations reported usage)", with_summary)
+        self.assertIn("Tokens (orchestrator + reviewer agents + executive summary): in 1,050 / out 205 / cache read 300 (2/3 runner invocations reported usage)", with_summary)
 
     def test_review_body_is_built_after_the_summary_runner_reports(self) -> None:
         """The posted review's header must include the summary runner's tokens (codex thread)."""

@@ -27,6 +27,7 @@ from code_review_service import service as svc
 from tests.test_dashboard_integration import FakeClient, FakeStore
 from tests.test_scheduler import REPO, SchedulerTestCase, pr as scheduler_pr
 from tests.test_visual_outline import VISUAL_MARKER, _FakeClient as _OutlineClient, _ReviewHarness, _make_config, _visual_block
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 PUBLIC_URL = "https://rol.company.example"
 HEAD = "abc1234567"

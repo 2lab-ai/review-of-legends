@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 VISUAL_MARKER = svc.VISUAL_MARKER
@@ -366,8 +367,6 @@ class VisualOutlineRunnerTest(unittest.TestCase):
                 run_dir,
                 "owner/repo",
                 pr,
-                [],
-                "diff",
                 artifact_root=run_dir,
                 policy={**POLICY, "source": "config"},
             )
@@ -397,8 +396,6 @@ class VisualOutlineRunnerTest(unittest.TestCase):
                 run_dir,
                 "owner/repo",
                 pr,
-                [],
-                "diff",
                 artifact_root=run_dir,
                 policy={**POLICY, "source": "config"},
             )
@@ -437,7 +434,7 @@ class StripMarkdownFenceTest(unittest.TestCase):
 
 
 class RenderVisualOutlinePromptTest(unittest.TestCase):
-    def test_prompt_carries_metadata_and_diff_but_no_review_schema(self) -> None:
+    def test_prompt_carries_metadata_but_no_diff_and_no_review_schema(self) -> None:
         pr = {
             "number": 12,
             "title": "add the thing",
@@ -445,16 +442,12 @@ class RenderVisualOutlinePromptTest(unittest.TestCase):
             "base": {"ref": "main"},
             "head": {"ref": "feat/thing", "sha": "abc1234567"},
         }
-        files = [{"filename": "a.py", "status": "modified", "additions": 3, "deletions": 1}]
-        prompt = svc.render_visual_outline_prompt(
-            "owner/repo", pr, files, "@@ -1 +1 @@\n-a\n+b\n", "OUTLINE INSTRUCTIONS"
-        )
+        prompt = svc.render_visual_outline_prompt("owner/repo", pr, "OUTLINE INSTRUCTIONS")
 
         self.assertIn("add the thing", prompt)
         self.assertIn("why the thing", prompt)
-        self.assertIn("a.py (modified, +3, -1)", prompt)
         self.assertIn("OUTLINE INSTRUCTIONS", prompt)
-        self.assertIn("+b", prompt)
+        self.assertIn("The change is not shown here. Open it yourself", prompt)
         self.assertNotIn('"findings"', prompt)
         self.assertNotIn("overall_correctness", prompt)
 
@@ -474,7 +467,7 @@ class VisualOutlinePromptFileTest(unittest.TestCase):
     def setUp(self) -> None:
         self.instructions = (ROOT / "agents" / "visual-outline.md").read_text(encoding="utf-8")
         pr = {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "f", "sha": "abc"}}
-        self.prompt = svc.render_visual_outline_prompt("owner/repo", pr, [], "", self.instructions)
+        self.prompt = svc.render_visual_outline_prompt("owner/repo", pr, self.instructions)
 
     def test_the_four_sections_are_required_in_order(self) -> None:
         self.assertIn("exactly these four", self.prompt)

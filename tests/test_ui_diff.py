@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import service as svc
 from code_review_service import ui_diff
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 REPO = "acme-corp/web"
 HEAD = "b" * 40
@@ -1613,7 +1614,7 @@ class ReviewIntegrationTest(unittest.TestCase):
                     Path(arg).write_text("## outline")
             return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-        config["agent_runner"] = {"command": ["runner", "{response_file}"]}
+        config["agent_runner"] = {"command": ["runner", "{response_file}", "{mcp_config}"]}
         with mock.patch.object(svc.dashboard_execution.DashboardRecorder, "setting",
                                lambda self, key: stored if key == ui_diff.SETTING else None), \
                 mock.patch.object(svc, "run_command", runner), \

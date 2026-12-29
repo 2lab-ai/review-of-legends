@@ -2,21 +2,23 @@
 
 **A self-hosted code review bot that brings several specialist reviewers to every pull request.**
 
-Connect your own llmux accounts, choose GitHub repositories, and let the bot post actionable inline findings, a change outline, and an executive summary. Reviews run on your machine; the configured model provider receives the review prompts, the diff and, when a P0/P1 finding is checked, the repository files that check reads.
+Connect your own llmux accounts, choose GitHub repositories, and let the bot post actionable inline findings, a change outline, and an executive summary. Reviews run on your machine; the configured model provider receives the review prompts and what the reviewers open of the change and the repository.
 
 ## What it does today
 
-- **Seven review perspectives:** correctness, security, maintainability, tests, reliability, red-team, and simplification. Enable the optional server architect per repository.
-- **Blocking findings checked in the code:** reviewers read the diff; before a P0/P1 is posted, one more run opens the repository and leaves out what the code contradicts, with the lines that prove it.
+- **An orchestrator that leads each review:** it reads the change, decides which reviewers to call and what each should look at, checks every finding in the code, merges duplicates, and writes the one report that is posted. Its model and effort are settings.
+- **Eight review perspectives it can call:** correctness, regression, security, maintainability, tests, reliability, red-team, and simplification. Enable the optional server architect per repository.
+- **Reviewers that open the code themselves:** no prompt carries a diff. Read-only MCP tools let each reviewer diff the change and read, search and list the repository before and after it.
+- **A report that is checked:** no finding disappears without a reason, and a blocking one is dropped or lowered only with lines quoted from the repository, which the service looks up itself.
 - **Reviews that follow the conversation:** merge findings on the same line, avoid repeating open findings, respect earlier answers, and tally feedback. Resolving outdated threads requires optional Contents write permission.
-- **A review scope that says what it skipped:** generated files, documentation and vendored dependencies stay out of the agents' diff unless a repository asks for them, secret files such as `.env` stay out of every prompt, and every review names the files no agent read — marked partial when the diff budget cut one.
-- **Visible progress:** a live PR comment reports each agent's progress; a visual outline explains the change and a separate summary synthesizes the results.
+- **A review scope that says what it skipped:** generated files, documentation and vendored dependencies are not reviewed unless a repository asks for them, secret files such as `.env` are never shown to a model, and every review names the files nobody opened.
+- **Visible progress:** a live PR comment reports whom the orchestrator called and each one's progress; a visual outline explains the change and a separate summary synthesizes the results.
 - **UI diff for web frontends:** switch it on per repository and the visual outline also carries before/after screenshots of the changed screens with the changed pixels highlighted, made by [ui-diff](https://github.com/imuratalpay/ui-diff) and stored on the repository's own `ui-diff-assets` branch. The PR's code it starts can run in a Docker container that sees nothing of the host.
 - **A contributor gate for public repositories:** review, and approve fork CI for, only approved contributors listed in the repository's own `.github/APPROVED_CONTRIBUTORS`; company accounts get in by verifying their email domain, anyone else by signing a contributor pledge that a maintainer accepts with one merge.
 - **Continuous review without a webhook server:** poll open PRs, skip drafts, review new commits, cap concurrency, and retry failed attempts with backoff.
 - **Your models and rules:** use llmux's ChatGPT/Codex accounts, configure fallback models, tune prompts, and incorporate repository rules from the PR's base revision.
-- **Controlled merge checks:** minimum reviewer quorum and optional required reviewers. The `reviewed/<branch>` status records review history, not proof that the latest head passed.
-- **Auto-approve:** when every changed file was reviewed and every reviewer agent passes, a second GitHub account approves the PR at the reviewed commit, through `gh` with that account's own key. It is on for every repository by default and switched per repository in the config or on the dashboard. Nothing is approved until you set the key with `rol approver set`: a fine-grained token limited to the reviewed repositories with *Pull requests: Read and write*. A later commit that fails review dismisses that approval. See [Auto-approve](docs/operations.md#auto-approve).
+- **Controlled merge checks:** minimum reviewer quorum and optional required reviewers, whose blocking findings fail a commit status. The `reviewed/<branch>` status records review history, not proof that the latest head passed.
+- **Auto-approve:** when every changed file was opened in full and no blocking finding was raised, a second GitHub account approves the PR at the reviewed commit, through `gh` with that account's own key. It is on for every repository by default and switched per repository in the config or on the dashboard. Nothing is approved until you set the key with `rol approver set`: a fine-grained token limited to the reviewed repositories with *Pull requests: Read and write*. A later commit that fails review dismisses that approval. See [Auto-approve](docs/operations.md#auto-approve).
 - **Optional operator dashboard:** queue, history, retries, model policy, prompts, repository settings, and account usage. Its web/OAuth deployment is separate from the CLI quick start.
 
 ## Install and set up

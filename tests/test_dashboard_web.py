@@ -3421,6 +3421,52 @@ class ModelPolicySettingsTest(AppTestCase):
         self.assertEqual(client.delete("/api/settings/agents/arch", headers={"Origin": PUBLIC_URL}).status_code, 401)
 
 
+class OrchestratorSettingTest(AppTestCase):
+    """The orchestrator's model and effort on the Settings page: every session reads them, the admin sets them."""
+
+    URL = "/api/settings/orchestrator"
+
+    def put(self, client, identity, body):
+        return client.put(self.URL, content=json.dumps(body), headers=self.auth_headers(identity))
+
+    def test_the_default_then_the_dashboard_then_back(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        payload = client.get(self.URL).json()
+        self.assertEqual((payload["model"], payload["effort"], payload["source"]), ("", "high", "default"))
+        response = self.put(client, identity, {"model": "gpt-6-astra[1m]", "effort": "xhigh"})
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual((payload["model"], payload["effort"], payload["source"]), ("gpt-6-astra[1m]", "xhigh", "dashboard"))
+        self.assertEqual(payload["config"], {"model": "", "effort": "high"})
+        self.assertEqual(payload["updated_by"], ADMIN_EMAIL)
+        self.assertEqual(self.store.calls_named("set_setting")[-1][1][:2],
+                         ("orchestrator", {"model": "gpt-6-astra[1m]", "effort": "xhigh"}))
+        deleted = client.delete(self.URL, headers=self.auth_headers(identity))
+        self.assertEqual((deleted.status_code, deleted.json()["source"]), (200, "default"))
+
+    def test_what_the_service_would_refuse_is_not_stored(self) -> None:
+        client = self.make_client()
+        identity = self.login(client)
+        for body in ({"effort": "huge"}, {"model": "claude-opus-5-6", "effort": "high"}, {"modle": "x"}, {"model": 3}):
+            with self.subTest(body=body):
+                self.assertEqual(self.put(client, identity, body).status_code, 400)
+        self.assertEqual(self.store.calls_named("set_setting"), [])
+
+    def test_only_an_admin_with_the_guards_writes(self) -> None:
+        body = json.dumps({"model": "", "effort": "low"})
+        self.assertEqual(self.make_client().get(self.URL).status_code, 401)
+        client = self.make_client()
+        identity = self.login(client)
+        self.assertEqual(client.put(self.URL, content=body, headers={"content-type": "application/json"}).status_code, 403)
+        self.assertEqual(client.delete(self.URL).status_code, 403)
+        self.oauth.token = {"access_token": "at", "userinfo": dict(VIEWER_USERINFO)}
+        viewer = self.make_client()
+        identity = self.login(viewer)
+        self.assertEqual(viewer.get(self.URL).status_code, 200)
+        self.assertEqual(self.put(viewer, identity, {"model": "", "effort": "low"}).status_code, 403)
+
+
 class ReviewLimitsSettingsTest(AppTestCase):
     """max_diff_chars on the Settings page: every session reads it, the admin sets it (review_limits)."""
 

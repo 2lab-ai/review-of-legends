@@ -2,16 +2,16 @@
   "repositories": [
     "example/project"
   ],
-  "_repository_agents_comment": "opt_in agents run only where a repository switches them on here; a default agent can be switched off per repository the same way",
+  "_repository_agents_comment": "which agents the orchestrator may call: opt_in agents only where a repository switches them on here; a default agent can be switched off per repository the same way",
   "repository_agents": {},
-  "_review_scope_comment": "Which changed files the agents read. exclude_categories: generated (lock files, minified bundles, generator output, snapshots, dist/), documentation (*.md, *.rst, *.adoc, LICENSE, CHANGELOG, ...) and vendored (vendor/, node_modules/, ...) are left out of the diff unless removed from this list. include: globs reviewed anyway (e.g. skills/**/*.md where Markdown is code). exclude: globs left out on top; it beats include. generated: globs of generated code, left out as the generated category (they add up across levels). exclude_comments: true asks the agents not to review comment text (the diff keeps every line: a comment can be code). A repository sets generated and exclude_comments itself in .github/rol.config, read at each pull request's base commit. repositories: per owner/name, each key set there replaces the global one. Secret paths (.env, id_rsa, *.pem, ...) are left out of every prompt (diff and repository rules), whatever is set. Every file the agents did not read in full is named on the review; a file cut by max_diff_chars or sent without a patch makes the review partial. See docs/operations.md 'Review scope'.",
+  "_review_scope_comment": "Which changed files are under review; the reviewers open them with their own tools, no prompt carries a diff. exclude_categories: generated (lock files, minified bundles, generator output, snapshots, dist/), documentation (*.md, *.rst, *.adoc, LICENSE, CHANGELOG, ...) and vendored (vendor/, node_modules/, ...) are left out of the review unless removed from this list. include: globs reviewed anyway (e.g. skills/**/*.md where Markdown is code). exclude: globs left out on top; it beats include. generated: globs of generated code, left out as the generated category (they add up across levels). exclude_comments: true asks the agents not to review comment text. A repository sets generated and exclude_comments itself in .github/rol.config, read at each pull request's base commit. repositories: per owner/name, each key set there replaces the global one. Secret paths (.env, id_rsa, *.pem, ...) are refused by the tools and left out of every prompt, whatever is set. Every file nobody opened in full is named on the review; one that is under review makes it partial. See docs/operations.md 'Review scope'.",
   "review_scope": {
     "exclude_categories": ["generated", "documentation", "vendored"],
     "include": [],
     "exclude": [],
     "repositories": {}
   },
-  "_scheduler_comment": "The daemon re-reads this file and lists every repository's open PRs every watch_interval_seconds (conditional requests: an unchanged list costs no rate limit; below 300 calls left it lists every poll_interval_seconds instead). A PR's first review starts as soon as it is seen unless max_concurrent_reviews reviews (operator retries included) already run, the hard safety cap; updates of reviewed PRs run at most max_concurrent_update_reviews at a time. Each review runs up to max_parallel_agents agents, so up to max_concurrent_reviews x max_parallel_agents llmux calls can run at once. Drafts are reviewed once marked ready, unless review_drafts is true.",
+  "_scheduler_comment": "The daemon re-reads this file and lists every repository's open PRs every watch_interval_seconds (conditional requests: an unchanged list costs no rate limit; below 300 calls left it lists every poll_interval_seconds instead). A PR's first review starts as soon as it is seen unless max_concurrent_reviews reviews (operator retries included) already run, the hard safety cap; updates of reviewed PRs run at most max_concurrent_update_reviews at a time. Each review runs its orchestrator and up to max_parallel_agents reviewers beside it, so up to max_concurrent_reviews x (max_parallel_agents + 1) llmux calls can run at once. Drafts are reviewed once marked ready, unless review_drafts is true.",
   "watch_interval_seconds": 20,
   "max_concurrent_reviews": 8,
   "max_concurrent_update_reviews": 2,
@@ -26,9 +26,12 @@
     "feedback_tally": true
   },
   "_mentions_comment": "PR authors talk to the bot with @review-of-legends comments (lang <code>, lang off, settings, or feedback); the daemon reads PR comments after each listing because GitHub never notifies an App's bot. default_reply_language (ko or en) is the language of replies and of the one-time welcome comment for an author who has not set one.",
-  "_finding_check_comment": "each P0/P1 is checked against the whole repository before it is posted; false posts them as the agents raised them",
-  "finding_check": {
-    "enabled": true
+  "_orchestrator_comment": "The model run that leads each review: it reads the change, decides which of the agents below to call and with what assignment, checks every finding in the code, merges duplicates and writes the report that is posted. The agents and repository_agents say who may be called, not who must. model: an id or alias as in model_policy; empty means model_policy's model. effort: low, medium, high, xhigh, max or ultra; it is the model's reasoning effort and also says how much the orchestrator does. The dashboard's Settings page can set both. When its model fails, model_policy's models take over. timeout_seconds bounds the whole review, reviewers included; max_reviewer_runs how often it may call one; prompt_path replaces the shipped agents/orchestrator.md. See docs/operations.md 'The orchestrator'.",
+  "orchestrator": {
+    "model": "",
+    "effort": "high",
+    "timeout_seconds": 5400,
+    "max_reviewer_runs": 16
   },
   "mentions": {
     "default_reply_language": "en"
@@ -36,10 +39,11 @@
   "poll_interval_seconds": 180,
   "max_parallel_agents": 6,
   "max_review_comments": 30,
-  "_max_diff_chars_comment": "Characters (not lines) of diff the agents read; past it the review is partial and tells the author to split the pull request into stacked ones. The dashboard Settings page (Review limits) shows the value in effect and an admin can replace it there. See docs/operations.md 'Review limits on the dashboard'.",
+  "_max_diff_chars_comment": "Characters (not lines) of diff one reviewer may open; the orchestrator splits a larger change between several. A review in which files stayed unopened says so, and past this size asks the author to split the pull request into stacked ones. The dashboard Settings page (Review limits) shows the value in effect and an admin can replace it there. See docs/operations.md 'Review limits on the dashboard'.",
   "max_diff_chars": 180000,
   "agent_timeout_seconds": 2300,
   "clone_timeout_seconds": 900,
+  "_min_successful_agents_comment": "of the agents the orchestrator called, at least this many must answer (all of them when it called fewer), or the review is not posted",
   "min_successful_agents": 3,
   "_auto_retry_comment": "A head whose review was not posted (quorum or a required agent failed, or the review raised: clone, diff fetch, GitHub API error) is retried by the poll loop at most auto_retry_attempts times in total, waiting auto_retry_backoff_seconds * 2^(failures-1) after each failure. A new push resets the count; an admin retry from the dashboard always runs.",
   "auto_retry_attempts": 3,
@@ -66,7 +70,7 @@
     "enabled": false
   },
   "auto_approve": {
-    "_comment": "After a review is posted and passes (every agent finished, no P0/P1 finding raw or placed, no failed required reviewer, and every changed file of the pull request read in full by the agents: a file cut for size or by GitHub, binary, sent without a patch or left out by review_scope blocks it), approve the pull request at the reviewed commit as a second GitHub account, through gh with that account's key; when a later review of the PR does not pass, that account's earlier approvals are dismissed. enabled: the default for every repository (true when absent); repositories {owner/name: {enabled}} overrides it per repository and the dashboard's Settings switch overrides both. Nothing is approved until the key exists, set up with `approver set` (mode 600): token_path, relative to this file; without it approver.token next to this file, or ~/.config/review-of-legends/approver.token when this file is in an installed tree (a deploy replaces the tree; approver set refuses a path inside it). Before a head is reviewed, that account's approvals of other commits are dismissed, and a failing head dismisses all of them, whatever the switch says. When the dashboard's choices cannot be read, nothing is approved. Only in a repository where an approval never outlives a push: every active ruleset (its own and the organization's) that asks for an approval dismisses stale approvals on push, and no branch has classic protection. Use a fine-grained token limited to the reviewed repositories with Pull requests: Read and write (GitHub has no approve-only permission); the account needs write access for its approval to count. See docs/operations.md 'Auto-approve'.",
+    "_comment": "After a review is posted and passes (every agent finished, no P0/P1 finding raw or placed, no failed required reviewer, no P0/P1 lowered or left out by the orchestrator, and every changed file of the pull request opened in full by somebody: a binary file, one GitHub sent no whole patch for or one left out by review_scope blocks it), approve the pull request at the reviewed commit as a second GitHub account, through gh with that account's key; when a later review of the PR does not pass, that account's earlier approvals are dismissed. enabled: the default for every repository (true when absent); repositories {owner/name: {enabled}} overrides it per repository and the dashboard's Settings switch overrides both. Nothing is approved until the key exists, set up with `approver set` (mode 600): token_path, relative to this file; without it approver.token next to this file, or ~/.config/review-of-legends/approver.token when this file is in an installed tree (a deploy replaces the tree; approver set refuses a path inside it). Before a head is reviewed, that account's approvals of other commits are dismissed, and a failing head dismisses all of them, whatever the switch says. When the dashboard's choices cannot be read, nothing is approved. Only in a repository where an approval never outlives a push: every active ruleset (its own and the organization's) that asks for an approval dismisses stale approvals on push, and no branch has classic protection. Use a fine-grained token limited to the reviewed repositories with Pull requests: Read and write (GitHub has no approve-only permission); the account needs write access for its approval to count. See docs/operations.md 'Auto-approve'.",
     "enabled": true,
     "repositories": {}
   },
@@ -131,6 +135,11 @@
       "prompt_path": "../agents/correctness.md"
     },
     {
+      "id": "regression",
+      "enabled": true,
+      "prompt_path": "../agents/regression.md"
+    },
+    {
       "id": "security",
       "enabled": true,
       "prompt_path": "../agents/security.md"
@@ -164,7 +173,7 @@
       "id": "server-architect",
       "enabled": true,
       "opt_in": true,
-      "_comment": "required: if this agent does not finish (timeout, every model exhausted, invalid JSON) the review is not posted and the attempt fails; if it judges the patch incorrect or reports a P0/P1 the review is posted and the review-of-legends/required/<base branch> commit status fails (require that context in the branch's protection to block merging). The dashboard Settings page can override required and the prompt.",
+      "_comment": "required: a P0/P1 of the final report that this agent raised fails the review-of-legends/required/<base branch> commit status (require that context in the branch's protection to block merging); so does one the orchestrator found itself, and any at all when the orchestrator did not call this agent. If it was called and never finished (timeout, every model exhausted, invalid JSON) the review is not posted and the attempt fails. The dashboard Settings page can override required and the prompt.",
       "required": true,
       "prompt_path": "../agents/server-architect.md"
     }

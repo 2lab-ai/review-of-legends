@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 class _FakeClient:
@@ -94,10 +95,10 @@ class ProgressCommentTest(unittest.TestCase):
         )
 
         self.assertIn("## Auto Review In Progress", body)
-        self.assertIn("Reviewer agents **2개**", body)
+        self.assertIn("오케스트레이터가 리뷰어 **2개**를 호출했습니다.", body)
         self.assertIn("**진행 상황: 1 / 2 완료**", body)
         self.assertIn("| # | Reviewer | Focus | Status | Model · effort | Tokens | 결과 요약 |", body)
-        self.assertIn("| 1 | correctness | Correctness / regressions | ✅ Done | — | — | P2 x 1 |", body)
+        self.assertIn("| 1 | correctness | Correctness | ✅ Done | — | — | P2 x 1 |", body)
         self.assertIn("| 2 | security | Security / trust boundaries | ⏸ Queued | — | — | — |", body)
         self.assertNotIn("Model policy:", body)
         self.assertNotIn("<details>", body)
@@ -214,7 +215,7 @@ class ProgressCommentTest(unittest.TestCase):
             self.assertEqual(client.review_calls, 1)
             self.assertEqual(client.review_events, ["APPROVE"])
             self.assertGreaterEqual(len(client.progress_bodies), 4)
-            self.assertIn("Dispatching reviewer agents", client.progress_bodies[0])
+            self.assertIn("The orchestrator reads the change and chooses the reviewers", client.progress_bodies[0])
             self.assertIn("**진행 상황: 2 / 2 완료**", client.progress_bodies[-1])
             self.assertIn("**Phase:** Complete", client.progress_bodies[-1])
             self.assertIn("APPROVE review posted with 0 inline comments.", client.progress_bodies[-1])

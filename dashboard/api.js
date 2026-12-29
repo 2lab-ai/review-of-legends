@@ -155,7 +155,20 @@ export class ApiClient {
     return this.request('/api/settings/model-policy', { method: 'DELETE', csrf: true });
   }
 
-  /** How many characters of diff the agents read, and where the value comes from.
+  /** The model and effort of the run that leads each review. */
+  orchestrator() {
+    return this.get('/api/settings/orchestrator');
+  }
+
+  putOrchestrator(setting) {
+    return this.request('/api/settings/orchestrator', { method: 'PUT', body: setting, csrf: true });
+  }
+
+  deleteOrchestrator() {
+    return this.request('/api/settings/orchestrator', { method: 'DELETE', csrf: true });
+  }
+
+  /** How many characters of diff one reviewer opens, and where the value comes from.
    *  Not deduplicated like `get`: the read after a write must not be answered by one
    *  that started before it. `signal` aborts a read a newer one replaced. */
   reviewLimits({ signal = null } = {}) {

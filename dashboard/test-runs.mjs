@@ -479,17 +479,11 @@ describe('retry panel state', () => {
 describe('retry buttons', () => {
   const agents = ['correctness', 'security', 'tests', 'red-team'].map((id) => ({ id, status: 'done' }));
 
-  it('offers the failed agents first and every agent second when results were kept', () => {
+  it('offers to reuse kept results first and to start over second', () => {
     const choices = retryChoices(run({ status: 'failed', agents, reusable_agents: ['correctness', 'security'] }));
     assert.deepEqual(choices.reused, ['correctness', 'security']);
-    assert.equal(choices.rerun, 2);
-    assert.deepEqual(choices.primary, { scope: 'failed', label: 'Retry failed agents (2)' });
-    assert.deepEqual(choices.secondary, { scope: 'all', label: 'Retry all agents' });
-  });
-
-  it('counts from the recorded total when the attempt has no agent rows', () => {
-    const choices = retryChoices(run({ status: 'failed', agents: null, total_agents: 5, reusable_agents: ['tests'] }));
-    assert.equal(choices.primary.label, 'Retry failed agents (4)');
+    assert.deepEqual(choices.primary, { scope: 'failed', label: 'Retry and reuse 2 results' });
+    assert.deepEqual(choices.secondary, { scope: 'all', label: 'Retry from scratch' });
   });
 
   it('offers the whole review only when nothing was kept, as before', () => {
@@ -503,16 +497,16 @@ describe('retry buttons', () => {
 
   it('names the pinned model on either button', () => {
     const kept = retryChoices(run({ status: 'failed', agents, reusable_agents: ['tests'] }), 'grok-4.7[1m]');
-    assert.equal(kept.primary.label, 'Retry failed agents (3) with grok-4.7[1m]');
-    assert.equal(kept.secondary.label, 'Retry all agents with grok-4.7[1m]');
+    assert.equal(kept.primary.label, 'Retry and reuse 1 result with grok-4.7[1m]');
+    assert.equal(kept.secondary.label, 'Retry from scratch with grok-4.7[1m]');
     assert.equal(retryChoices(run({ status: 'failed' }), 'grok-4.7[1m]').primary.label,
       'Confirm retry of the entire review with grok-4.7[1m]');
   });
 
   it('describes the scope a request was created with', () => {
-    assert.equal(retryScopeLabel('failed'), 'failed agents only; the others are reused');
-    assert.equal(retryScopeLabel('all'), 'every agent');
-    assert.equal(retryScopeLabel(null), 'every agent', 'a request queued before scopes existed');
+    assert.equal(retryScopeLabel('failed'), 'as the orchestrator decides; earlier results are reused');
+    assert.equal(retryScopeLabel('all'), 'as the orchestrator decides, from scratch');
+    assert.equal(retryScopeLabel(null), 'as the orchestrator decides, from scratch', 'a request queued before scopes existed');
   });
 });
 

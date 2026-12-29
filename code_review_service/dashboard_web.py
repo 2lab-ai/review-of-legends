@@ -65,6 +65,7 @@ from . import approver
 from . import contributors
 from . import dashboard_auth
 from . import mentions
+from . import orchestrator
 from . import review_limits
 from . import service as svc
 from . import ui_diff
@@ -1999,8 +2000,60 @@ def create_app(
         await run_in_threadpool(active_store.delete_setting, MODEL_POLICY_SETTING, session["email"])
         return _json(await _policy_payload(active_store))
 
+    # ------------------------------------------------------------ orchestrator
+    # The model and effort of the run that leads each review (store key
+    # orchestrator.SETTING). An empty model is the model policy's default one.
+    async def _orchestrator_payload(active_store: Any) -> Dict[str, Any]:
+        config, config_error = {}, None  # type: Dict[str, Any], Optional[str]
+        try:
+            config = await current_config()
+        except (svc.ServiceError, ValueError) as exc:
+            config_error = sanitize_text(f"config orchestrator setting unavailable: {exc}", 300)
+        stored = None
+        if active_store is not None:
+            stored = await run_in_threadpool(active_store.get_setting, orchestrator.SETTING)
+        value = stored.get("value") if isinstance(stored, dict) else None
+        chosen = svc.resolve_orchestrator(config, value if isinstance(value, dict) else None)
+        in_config = svc.resolve_orchestrator(config)
+        payload = {
+            "model": chosen["model"], "effort": chosen["effort"], "source": chosen["source"],
+            "config": {"model": in_config["model"], "effort": in_config["effort"]},
+            **_attribution(stored if chosen["source"] == "dashboard" else None),
+        }  # type: Dict[str, Any]
+        if config_error:
+            payload["error"] = config_error
+        return payload
+
+    async def get_orchestrator(request: Request) -> Response:
+        await require_session(request)
+        return _json(await _orchestrator_payload(store))
+
+    async def put_orchestrator(request: Request) -> Response:
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        active_store = require_store()
+        body = await _read_json_object(request)
+        try:
+            value = svc.validate_orchestrator_setting(body)
+        except ValueError as exc:
+            raise _bad_request(sanitize_text(str(exc), 300)) from None
+        if value["model"]:
+            await _refuse_unusable({"model": value["model"]})
+        try:
+            await run_in_threadpool(active_store.set_setting, orchestrator.SETTING, value, session["email"])
+        except ValueError:
+            raise _bad_request("the orchestrator setting was rejected by the store") from None
+        return _json(await _orchestrator_payload(active_store))
+
+    async def delete_orchestrator(request: Request) -> Response:
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        active_store = require_store()
+        await run_in_threadpool(active_store.delete_setting, orchestrator.SETTING, session["email"])
+        return _json(await _orchestrator_payload(active_store))
+
     # ----------------------------------------------------------- review limits
-    # How many characters of diff the agents read (store key review_limits.SETTING).
+    # How many characters of diff one reviewer opens (store key review_limits.SETTING).
     # Every session reads what is in effect and where it comes from; the admin sets a
     # value or hands it back to config/reviewer.json (DELETE); the daemon reads it at
     # the start of every review attempt. A store that cannot be read fails the GET
@@ -3382,6 +3435,9 @@ def create_app(
         Route("/api/settings/model-policy", get_model_policy, methods=["GET"]),
         Route("/api/settings/model-policy", put_model_policy, methods=["PUT"]),
         Route("/api/settings/model-policy", delete_model_policy, methods=["DELETE"]),
+        Route("/api/settings/orchestrator", get_orchestrator, methods=["GET"]),
+        Route("/api/settings/orchestrator", put_orchestrator, methods=["PUT"]),
+        Route("/api/settings/orchestrator", delete_orchestrator, methods=["DELETE"]),
         Route("/api/settings/review-limits", get_review_limits, methods=["GET"]),
         Route("/api/settings/review-limits", put_review_limits, methods=["PUT"]),
         Route("/api/settings/review-limits", delete_review_limits, methods=["DELETE"]),
