@@ -163,6 +163,10 @@ class ToolError(ValueError):
     """The call cannot be answered; the text goes back to the model."""
 
 
+class GitTimeout(ToolError):
+    """Git did not answer in time: nothing is known, which is not the same as nothing being there."""
+
+
 @dataclasses.dataclass(frozen=True)
 class ChangedFile:
     """One file of the change. ``added`` and ``deleted`` are None for what git calls binary."""
@@ -240,7 +244,7 @@ class Change:
         finally:
             timer.cancel()
         if timed_out.is_set():
-            raise ToolError(f"that took longer than {GIT_TIMEOUT_SECONDS}s; narrow it with a glob")
+            raise GitTimeout(f"that took longer than {GIT_TIMEOUT_SECONDS}s; narrow it with a glob")
         return (0 if cut else code), data[:limit], cut
 
     def _merge_base(self, base: str, head: str) -> str:

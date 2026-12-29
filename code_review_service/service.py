@@ -4793,7 +4793,12 @@ def run_agent(
         parsed.pop("error", None)
     parsed["agent"] = agent_id
     parsed.setdefault("summary", "")
-    parsed.setdefault("findings", [])
+    findings = parsed.get("findings") or []
+    findings = [findings] if isinstance(findings, dict) else findings
+    if not isinstance(findings, list) or not all(isinstance(item, dict) for item in findings):
+        # Dropping what cannot be read would leave an answer that says it found nothing.
+        return failed("agent returned findings in a shape nobody can read", f"findings: {str(findings)[:500]}")
+    parsed["findings"] = findings
     parsed["llm"] = run.llm
     return parsed
 

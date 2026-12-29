@@ -11,8 +11,9 @@ The report is a model's answer, so this module does not take its word for it:
 - every finding a reviewer raised is accounted for: posted (alone or merged),
   or listed as not posted with a reason. One the report forgets is posted as it
   was raised;
-- a P0/P1 that is lowered or left out needs lines quoted from the repository,
-  which are looked up in the commit; without them it stays as raised;
+- a P0/P1 that is lowered or left out needs lines quoted from the repository as
+  it is after the change, which are looked up in the commit; without them it
+  stays as raised;
 - a P0/P1 the report keeps needs such a quote as well: a check that opened
   nothing is no check. Without one the raised findings behind it stay as they
   were raised, and one of the orchestrator's own is not posted;
@@ -169,7 +170,7 @@ def tool_definitions(agent_ids: Sequence[str]) -> List[Dict[str, Any]]:
                                     "type": "boolean",
                                     "description": "is what the finding says about the code true, whatever follows from it",
                                 },
-                                "evidence": {**_EVIDENCE, "description": "the lines that decide it; required for a P0/P1"},
+                                "evidence": {**_EVIDENCE, "description": "the lines that decide it; required for a P0/P1, one of them from after the change"},
                             },
                             "required": ["id", "why", "reason"],
                         },
@@ -303,8 +304,9 @@ def render_prompt(
 - Every id a reviewer's finding came with appears once: in the sources of one finding, or in not_posted.
 - A P0/P1 that a reviewer raised can be left out only as "{WRONG}" (what it says about the code is
   false, observation false) or "{BY_DESIGN}" (the repository gives the reason, and the reason holds; never for
-  a security hole or lost data), each with evidence from outside the lines it quotes. When what it says
-  is true but the harm is bounded, or does not follow yet, post it as a P2 with lowered_because.
+  a security hole or lost data). When what it says is true but the harm is bounded, or does not follow yet,
+  post it as a P2 with lowered_because. Both need evidence from outside the lines it quotes, at least one
+  quote of it from the "after" side: what stood there before the change no longer protects anybody.
 - A break of a repository rule counts only when you can quote the rule's sentence and the line that breaks it.
 - Do not add findings to reach a number, and do not praise. No finding is a fine result.
 
@@ -320,6 +322,9 @@ def render_reviewer_prompt(
     comments_excluded: bool = False, assignment: str = "", paths: Sequence[str] = (),
 ) -> str:
     """The prompt one reviewer reads: its subject, its assignment and its answer's shape; never a diff."""
+    # The assignment is another model's text, written after it read the pull request. That is the point of an
+    # orchestrator. It can narrow what a reviewer looks at, not its answer's rules, which come last; a P0/P1
+    # it steers away from is still open to every other reviewer and to the orchestrator's own reading.
     blocks = [
         "You are one specialized code review agent, called by the orchestrator of an automated review.",
         pull_request_block(repo, pr),
@@ -509,6 +514,11 @@ def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple
     return tuple(found)
 
 
+def _holds_now(evidence: Iterable[Place]) -> bool:
+    """Whether a quote is from after the change: a guard that this change removed refutes nothing."""
+    return any(side == "after" for _, _, side in evidence)
+
+
 def _priority(value: Any) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
@@ -561,6 +571,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         elif priority < 3 and not scenario:
             missing.append("failure_scenario")
         if missing:
+            # Only the scenario is missing: it is asked for, but a finding that is proven is not lost over it.
             problems.append(f"{place} has no {', '.join(missing)}")
             if missing != ["failure_scenario"]:
                 given = item.get("sources")
@@ -577,18 +588,23 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         if worst is not None and priority > 1:
             reason = _squeeze(_text(item.get("lowered_because"), MAX_REASON_CHARS))
             proof = _evidence(item.get("evidence"), lookup, [source.raw.get("existing_code") for source in covered])
-            if reason and proof:
+            if reason and _holds_now(proof):
                 note = f"Raised as a P{worst}, lowered after a check in the code: {plain(reason)} ({places(proof)})"
                 report.lowered.extend(Left(source, LOWERED, reason, proof) for source in covered if source.blocking)
             else:
                 names = ", ".join(source.id for source in covered if source.blocking)
                 problem = f"{place} lowers {names} (P{worst}) without " + (
-                    "lowered_because" if not reason else "evidence that is in the repository and outside the lines it quotes")
-        elif priority <= 1 and not _evidence(item.get("evidence"), lookup, () if covered else [item.get("existing_code")]):
-            # What no reviewer raised has nobody else behind it: that its own line exists shows nothing.
-            problem = (f"{place} is a P{priority} without evidence that is in the repository"
-                       + ("" if covered else " and outside the lines it is about")
-                       + ": quote whole lines, exactly as read_file or diff showed them")
+                    "lowered_because" if not reason
+                    else "evidence that is in the repository after the change and outside the lines it quotes")
+        elif priority <= 1 and worst is None:
+            # No reviewer called it a P0/P1, so nobody else is behind that: that its own lines exist shows nothing.
+            own = [item.get("existing_code"), *(source.raw.get("existing_code") for source in covered)]
+            if not _text(own[0]) or not _evidence(item.get("evidence"), lookup, own):
+                problem = (f"{place} is a P{priority} no reviewer raised as one: it needs existing_code, and evidence that is in "
+                           "the repository and outside those lines, as whole lines exactly as read_file or diff showed them")
+        elif priority <= 1 and not _evidence(item.get("evidence"), lookup):
+            problem = (f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
+                       "exactly as read_file or diff showed them")
         if problem:
             problems.append(problem)
             named.update(source.id for source in covered)
@@ -631,9 +647,9 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         elif found.blocking and why == BY_DESIGN and item.get("observation") is False:
             problem = (f"{place}: {found.id} cannot be \"{BY_DESIGN}\" when what it says about the code is false; "
                        f"it is \"{WRONG}\" then")
-        elif found.blocking and not evidence:
-            problem = (f"{place}: {found.id} is a P0/P1; quote the lines that decide it, as they are in the repository and "
-                       "outside the lines the finding quotes")
+        elif found.blocking and not _holds_now(evidence):
+            problem = (f"{place}: {found.id} is a P0/P1; quote the lines that decide it, as they are in the repository after "
+                       "the change and outside the lines the finding quotes")
         if problem:
             problems.append(problem)
             named.add(found.id)

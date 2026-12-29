@@ -320,7 +320,7 @@ finding it merged into one on another file, with the reason.
   or *not part of this change*.
 - A P0/P1 is left out only as untrue or as a documented decision, and only with lines quoted from the
   repository. The service looks each quote up in the reviewed commits, as whole lines; the finding's
-  own quote does not count. When what it says is true but the harm is bounded, it is posted as a P2
+  own quote does not count, and at least one must stand in the code after the change. When what it says is true but the harm is bounded, it is posted as a P2
   that says what bounds it.
 - A P0/P1 the report keeps needs such a quote too, and every finding down to P2 a failure scenario.
 - What is missing or not backed by the code goes back to the orchestrator to repair, up to four times.

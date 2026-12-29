@@ -144,7 +144,7 @@ class ReportTest(unittest.TestCase):
                 items = [raised("correctness#1")] if sources else []
                 report, problems = read([finding(*sources, evidence=[{"path": "src/rules.py", "quote": "not in the file at all"}])], [], *items)
                 self.assertEqual(len(problems), 1, problems)
-                self.assertIn("is a P1 without evidence", problems[0])
+                self.assertIn("is a P1 without evidence" if sources else "is a P1 no reviewer raised as one", problems[0])
                 # What a reviewer raised stays as it was; what only this report says is named and not posted.
                 self.assertEqual([item["title"] for item in report.findings], ["[P1] rules are lost"] if sources else [])
                 self.assertEqual([(item.raised.agent, item.why) for item in report.left], [] if sources else [(orc.ID, orc.UNPROVEN)])
@@ -155,9 +155,29 @@ class ReportTest(unittest.TestCase):
     def test_its_own_line_is_no_evidence_for_what_only_the_orchestrator_says(self) -> None:
         own_line = [{"path": "src/rules.py", "quote": "    payload = country(rules)"}]
         _, problems = read([finding(evidence=own_line)], [])
-        self.assertIn("outside the lines it is about", problems[0])
+        self.assertIn("outside those lines", problems[0])
         _, problems = read([finding("correctness#1", evidence=own_line)], [], raised("correctness#1"))
         self.assertEqual(problems, [], "a reviewer raised it too")
+
+    def test_a_p2_the_orchestrator_raises_to_a_p1_needs_the_same(self) -> None:
+        own_line = [{"path": "src/rules.py", "quote": "    payload = country(rules)"}]
+        for change in ({"evidence": own_line}, {"existing_code": ""}, {"existing_code": "", "evidence": own_line}):
+            with self.subTest(change):
+                report, problems = read([finding("tests#1", **change)], [], raised("tests#1", 2, "tests"))
+                self.assertIn("no reviewer raised as one", problems[0])
+                self.assertEqual([item["title"] for item in report.findings], ["[P2] rules are lost"])
+        self.assertEqual(read([finding("tests#1")], [], raised("tests#1", 2, "tests"))[1], [])
+        self.assertIn("no reviewer raised as one", read([finding(existing_code="", evidence=own_line)], [])[1][0])
+
+    def test_what_stood_there_before_the_change_refutes_nothing(self) -> None:
+        gone = [{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}]
+        out = {"id": "correctness#1", "why": "wrong", "observation": False, "reason": "There is a guard.", "evidence": gone}
+        lowered = finding("correctness#1", priority=2, lowered_because="There is a guard.", evidence=gone)
+        for answer in (([], [out]), ([lowered], [])):
+            report, problems = read(*answer, raised("correctness#1"))
+            self.assertEqual((len(problems), report.as_raised), (1, ["correctness#1"]))
+            self.assertIn("after the change", problems[0].replace("\n", " "))
+        self.assertEqual(read([], [{**out, "evidence": [*gone, QUOTE]}], raised("correctness#1"))[1], [])
 
     def test_an_entry_nobody_can_read_makes_the_report_unusable(self) -> None:
         for entry, usable in ((["[P1] text"], False), ([finding(title="")], False), ([finding("correctness#1", title="")], True)):
@@ -170,8 +190,9 @@ class ReportTest(unittest.TestCase):
         report, problems = read([finding("correctness#1", title="", priority="soon")], [], raised("correctness#1"))
         self.assertIn("findings[1] has no title, priority (0-3)", problems)
         self.assertEqual(report.as_raised, ["correctness#1"])
-        _, problems = read([finding("correctness#1", failure_scenario="")], [], raised("correctness#1"))
+        report, problems = read([finding("correctness#1", failure_scenario="")], [], raised("correctness#1"))
         self.assertEqual(problems, ["findings[1] has no failure_scenario"])
+        self.assertEqual((len(report.findings), report.usable), (1, True), "asked for, but a proven finding is not lost over it")
 
     def test_any_answer_at_all_gives_a_complete_report(self) -> None:
         for answer in (None, [], "text", {}, {"findings": 3, "not_posted": {"a": 1}}, {"findings": [None], "not_posted": [7]}):

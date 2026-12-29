@@ -162,8 +162,9 @@ class ReviewSession:
     def close(self) -> None:
         """Waits for reviewers still running: they work in the clone the caller removes next. Safe to call twice."""
         self._pool.shutdown(wait=True)
-        if not self._closed:
-            self._closed = True
+        with self._telling:  # progress shown after this would be of a review that is over
+            first, self._closed = not self._closed, True
+        if first:
             self._server.close()
 
     # --------------------------------------------------------------- tools
@@ -195,9 +196,26 @@ class ReviewSession:
         return "\n".join(lines)
 
     def _answer(self, run: Run) -> Dict[str, Any]:
-        """One run as the orchestrator reads it, with the files it was given and did not open in full."""
+        """One run as the orchestrator reads it."""
+        if run.result is None:
+            return {"reviewer": run.name, "status": "still at work"}
+        if run.failed:
+            # With what it was asked: the model that takes over from the first one has not seen the call.
+            return {
+                "reviewer": run.name, "status": "failed", "why": str(run.result.get("summary") or "")[:300],
+                "was_asked": run.instructions, "paths": list(run.paths),
+            }
         missed = [path for path in run.paths if path in self._in_review and path not in self.coverage.read_by(run.name)]
-        return {**_answer(run), **({"did_not_open_in_full": missed} if missed and run.result is not None else {})}
+        return {
+            "reviewer": run.name,
+            "status": "answered in an earlier try on this commit" if run.reused else "answered",
+            **({"did_not_open_in_full": missed} if missed else {}),
+            "summary": str(run.result.get("summary") or "")[:1500],
+            "findings": [
+                {"id": item.id, **{key: _clip(item.raw[key]) for key in _FINDING_FIELDS if item.raw.get(key) not in (None, "")}}
+                for item in run.raised
+            ],
+        }
 
     def _calls_left(self) -> int:
         """What an earlier attempt called takes nothing from this one, which may have to open the files again."""
@@ -208,20 +226,17 @@ class ReviewSession:
 
         One that answered beside it, or later on other files, had another
         assignment. What counts is what the later ones opened, not what they
-        were asked to. A call that named no files is repeated by another one
-        that names none: what either had to open is in its instructions.
+        were asked to. A call that named no files was about all of them.
         """
         def repeated(run: Run) -> bool:
             later = [
                 other for other in self.runs
                 if other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
             ]
-            if not run.paths:
-                return any(not other.paths for other in later)
             opened = {path for other in later for path in self.coverage.read_by(other.name)}
             # A path that is no file under review (a glob, a file outside it) goes by the assignment.
             opened |= {path for other in later for path in other.paths if path not in self._in_review}
-            return set(run.paths) <= opened
+            return bool(later) and set(run.paths or self._in_review) <= opened
 
         with self._lock:
             return [run for run in self.runs if run.failed and not repeated(run)]
@@ -296,6 +311,8 @@ class ReviewSession:
     def _tell(self, runs: Sequence[Run]) -> None:
         """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""
         with self._telling:
+            if self._closed:
+                return
             try:
                 self._on_change(runs)
             except Exception as exc:  # noqa: BLE001 - see above
@@ -327,7 +344,10 @@ class ReviewSession:
             unread = self._unread()
             if self._in_review and len(unread) == len(self._in_review) and not self._opened():
                 return "nobody has opened the change: diff it before you report on it", True
-            report, problems = orchestrator.read_report(args, self.raised(), self._look_up)
+            try:
+                report, problems = orchestrator.read_report(args, self.raised(), self._look_up)
+            except (review_tools.GitTimeout, OSError):
+                return "the repository could not be read to check your quotes; submit the same report again", True
             if unread and not self._told_unread:
                 self._told_unread = True
                 problems = problems + [
@@ -355,7 +375,9 @@ class ReviewSession:
     def _look_up(self, path: str, side: str, quote: str) -> Optional[int]:
         try:
             return orchestrator.find_quote(self.change.file_text(path, side), quote)
-        except (review_tools.ToolError, OSError):
+        except review_tools.GitTimeout:
+            raise  # nobody looked: the quote is neither there nor missing
+        except review_tools.ToolError:
             return None
 
     # ------------------------------------------------------------- outcome
@@ -378,23 +400,6 @@ class ReviewSession:
             for run in self.runs:
                 found[run.agent] = found.get(run.agent, frozenset()) | self.coverage.read_by(run.name)
         return found
-
-
-def _answer(run: Run) -> Dict[str, Any]:
-    """One run as the orchestrator reads it."""
-    if run.result is None:
-        return {"reviewer": run.name, "status": "still at work"}
-    if run.failed:
-        return {"reviewer": run.name, "status": "failed", "why": str(run.result.get("summary") or "")[:300]}
-    return {
-        "reviewer": run.name,
-        "status": "answered in an earlier try on this commit" if run.reused else "answered",
-        "summary": str(run.result.get("summary") or "")[:1500],
-        "findings": [
-            {"id": item.id, **{key: _clip(item.raw[key]) for key in _FINDING_FIELDS if item.raw.get(key) not in (None, "")}}
-            for item in run.raised
-        ],
-    }
 
 
 def _clip(value: Any) -> Any:

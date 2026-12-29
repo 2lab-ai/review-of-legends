@@ -220,12 +220,13 @@ class OrchestratedReviewTest(Review):
                       "this list. (`src/rules.py:2`)", self.body)
 
     def test_a_lowered_p1_is_listed_with_its_reason_even_without_a_line_to_post_it_on(self) -> None:
-        lowered = {**KEEP, "priority": 2, "lowered_because": "A retry sends them again.", "line": 900, "existing_code": "not in the diff"}
+        lowered = {**KEEP, "priority": 2, "lowered_because": "A retry sends them again.", "line": 900, "existing_code": "not in the diff",
+                   "evidence": DROP["evidence"]}
         self.lead = [[call("correctness")], [report([lowered])]]
         self.assertTrue(self.review())
         self.assertEqual((self.comments, self.status()), ([], "success"))
         self.assertIn("did not take over as raised: 1 P0/P1 lowered</summary>", self.body)
-        self.assertIn("(correctness): Rules are lost — _posted with a lower priority_: A retry sends them again. (`src/rules.py:3` before the change)", self.body)
+        self.assertIn("(correctness): Rules are lost — _posted with a lower priority_: A retry sends them again. (`src/rules.py:2`)", self.body)
 
     def test_a_long_list_of_what_was_left_out_never_makes_the_body_too_long(self) -> None:
         self.reviewers["correctness"] = [{**GUARD, "title": "[P2] " + "t" * 150} for _ in range(120)]
@@ -349,6 +350,19 @@ class OrchestratedReviewTest(Review):
         self.lead = [[call("security")], told]
         self.assertFalse(self.review(), "the only reviewer called did not review")
         self.assertEqual(self.run_row["stage"], "quorum")
+
+    def test_an_answer_with_findings_nobody_can_read_has_failed(self) -> None:
+        self.reviewers.update(security="the token is logged", tests=[LOST, "and more"], correctness=LOST)
+
+        def told(request):
+            text = results(request)[0]["content"]
+            self.assertEqual(text.count("findings in a shape nobody can read"), 2)
+            self.assertIn('"id": "correctness#1"', text, "a single object is a list of one")
+            return [report([KEEP])]
+
+        self.lead = [[call("correctness", "security", "tests")], told, [report([KEEP])]]
+        self.review(min_successful_agents=1)
+        self.assertEqual(len(self.comments), 1)
 
     def test_a_fallback_model_does_not_inherit_what_the_first_one_opened(self) -> None:
         play = self.play
@@ -514,7 +528,26 @@ class SessionTest(unittest.TestCase):
         self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"', self.answer)
         self.assertEqual(ask("open", "./src/extra.py"), [])
         self.assertEqual(ask("fail"), ["a.6"])
-        self.assertEqual(ask("open"), [], "both without files")
+        self.assertIn('"was_asked": "fail"', self.answer)
+        self.assertEqual(ask("open", "src/rules.py", "README.md"), ["a.6"], "it was asked about every file")
+        self.assertEqual(ask("open"), [])
+
+    def test_a_repository_that_cannot_be_read_just_now_settles_nothing(self) -> None:
+        session = self.session()
+        session.call("diff", {})
+        with mock.patch.object(session.change, "file_text", side_effect=review_tools.GitTimeout("slow")):
+            for _ in range(orc.MAX_REPAIRS + 2):
+                text, failed = session.call(orc.SUBMIT_REPORT, report([{**KEEP, "sources": []}])[1])
+                self.assertTrue(failed)
+                self.assertIn("could not be read", text)
+        self.assertEqual((session.repairs, session.call(orc.SUBMIT_REPORT, report([{**KEEP, "sources": []}])[1])), (0, ("accepted", False)))
+
+    def test_nothing_is_shown_once_the_review_is_over(self) -> None:
+        shown: list = []
+        session = self.session(on_change=shown.append)
+        session.close()
+        session._tell([])
+        self.assertEqual(shown, [])
 
     def test_an_answer_that_is_no_report_is_never_accepted(self) -> None:
         session = self.session()
