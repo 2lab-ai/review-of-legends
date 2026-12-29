@@ -156,6 +156,35 @@ describe('the requests', () => {
     assert.deepEqual(model.draft, { model: 'astra', effort: 'low' }, 'saving must not put the old model back');
   });
 
+  it('keeps a choice that another tab made too, when that tab changes its mind', async () => {
+    let inEffect = CONFIG;
+    const { model, handlers } = harness(() => inEffect);
+    await handlers.loadOrchestrator();
+    handlers.editOrchestrator({ effort: 'low' });
+    for (const effort of ['low', 'max']) {
+      inEffect = { ...DASHBOARD, effort };
+      await handlers.loadOrchestrator({ keepDraft: true });
+    }
+    assert.deepEqual(model.draft, { model: 'astra', effort: 'low' });
+  });
+
+  it('leaves the reason of a failed save on the page when a refresh follows', async () => {
+    let release;
+    const answers = {
+      orchestrator: async () => CONFIG,
+      putOrchestrator: () => new Promise((_, reject) => { release = () => reject(new Error('down')); }),
+    };
+    const { model, handlers } = harness((name) => answers[name]());
+    await handlers.loadOrchestrator();
+    handlers.editOrchestrator({ effort: 'low' });
+    const saving = handlers.saveOrchestrator();
+    await handlers.loadOrchestrator({ keepDraft: true });
+    release();
+    await saving;
+    assert.equal(model.error.title, 'down');
+    assert.equal(model.draft.effort, 'low');
+  });
+
   it('asks again when a refresh comes while an older answer is on its way', async () => {
     const answers = [CONFIG, DASHBOARD];
     let release;

@@ -423,8 +423,6 @@ class OrchestratedReviewTest(Review):
         self.assertEqual(text, "no P0/P1 finding; the orchestrator did not call correctness")
 
     def test_a_retry_remembers_that_a_run_of_a_reviewer_had_failed(self) -> None:
-        kept: list = []
-
         def reuse(head, base):
             # The commits of each review of this test are new ones; the kept results are for these.
             return {"run_id": "r0", "head_sha": head, "results": {item["agent"]: {**item, svc.REVIEWED_BASE_KEY: base} for item in kept}}
@@ -440,7 +438,7 @@ class OrchestratedReviewTest(Review):
         self.lead = [[twice, call("security")]]  # then it hands in no report
         self.assertFalse(self.review(min_successful_agents=1, model_policy={"model": "m-1", "effort": "low", "fallback_models": []},
                                      orchestrator={"model": "", "effort": "high"}))
-        kept += self.run_row["agent_results"]
+        kept = list(self.run_row["agent_results"])
         self.assertEqual({item["agent"]: item.get(review_session.UNFINISHED) for item in kept}, {"correctness": ["src/extra.py"], "security": None})
         found = report([{**KEEP, "sources": ["security#1"]}])
         self.lead = [[(orc.REVIEW_STATUS, {}), ("diff", {})], [found], [found]]
@@ -465,9 +463,13 @@ class OrchestratedReviewTest(Review):
         self.assertTrue(self.review(**trusted))
         self.assertEqual(self.client.posted[-1][2], "APPROVE", "the control")
         self.lead = [[call("correctness")], [report()]]
-        with mock.patch.object(_Client, "get_pr", lambda client, number: {"base": {"sha": "f" * 40}}, create=True):
+        with mock.patch.object(_Client, "get_pr", lambda client, number: {"base": {"sha": "f" * 40, "ref": "release"}}, create=True):
             self.assertTrue(self.review(**trusted))
-        self.assertEqual(self.client.posted[-1][2], "COMMENT", "the base moved while the files were listed")
+        self.assertEqual(self.client.posted[-1][2], "COMMENT", "it was retargeted while the files were listed")
+        self.lead = [[call("correctness")], [report()], [report()]]
+        with mock.patch.dict(PATCHES[1], {"additions": 7}):
+            self.assertTrue(self.review(**trusted))
+        self.assertEqual(self.client.posted[-1][2], "COMMENT", "the list is of another diff")
         elsewhere = {**KEEP, "sources": [], "line": 900, "existing_code": "guard(rules) is gone"}
         for raised, answer in (([], report([elsewhere])), ([LOST], report([], [DROP])),
                                ([LOST], report([{**KEEP, "priority": 2, "lowered_because": "x", "evidence": DROP["evidence"]}]))):
@@ -476,6 +478,26 @@ class OrchestratedReviewTest(Review):
                 self.lead = [[call("correctness")], [answer]]
                 self.assertTrue(self.review(required=(), **trusted))
                 self.assertEqual(self.client.posted[-1][2], "COMMENT")
+
+    def test_a_base_that_moves_while_the_files_are_listed_has_them_listed_again(self) -> None:
+        def client(*bases):
+            pulls = iter(bases)
+            return mock.Mock(repo="o/r", list_files=mock.Mock(side_effect=[["first"], ["second"], ["third"]]),
+                             get_pr=mock.Mock(side_effect=lambda number: {"base": next(pulls)}))
+
+        pr = {"base": {"sha": "a", "ref": "main"}}
+        at = lambda sha, ref="main": {"sha": sha, "ref": ref}
+        self.assertEqual(svc.list_files_of_base(client(at("a")), pr, 1), (["first"], "a", False))
+        self.assertEqual(svc.list_files_of_base(client(at("b"), at("b")), pr, 1), (["second"], "b", False))
+        self.assertEqual(svc.list_files_of_base(client(at("b"), at("c"), at("d")), pr, 1), (["third"], "d", True))
+        self.assertEqual(svc.list_files_of_base(client(at("b", "release")), pr, 1), (["first"], "a", True), "retargeted")
+        self.assertEqual(svc.list_files_of_base(client(), pr, 1), (["first"], "a", False), "it could not be read again")
+
+    def test_a_command_shared_with_the_reviewers_finds_its_file_in_a_run_without_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = {"command": ["/bin/cat", "{mcp_config}"]}
+            run = svc.run_model("summary", "p", runner, Path(tmp), Path(tmp), "o/r", {"number": 1}, contract="text", timeout=30)
+        self.assertEqual((run.failure, json.loads(run.answer)), ("", {"mcpServers": {}}))
 
     def test_a_list_of_another_diff_than_the_clones_is_not_covered_by_reading_the_clone(self) -> None:
         self.lead = [[("diff", {})], [report()]]
@@ -600,18 +622,22 @@ class SessionTest(unittest.TestCase):
         session._run_reviewer = lambda run, tools, seconds: (
             tools.reader.call("diff", {"paths": ["src/rules.py"]}), {"agent": run.agent, "summary": "s", "findings": []})[1]
         text, _ = session.call(orc.RUN_REVIEWERS, {"reviewers": [
-            {"agent": "a", "instructions": "i", "paths": ["src/*.py", "src/rules.py", "other/*.py"]}]})
-        self.assertEqual(session.runs[0].paths, ("src/rules.py", "src/extra.py", "other/*.py"))
+            {"agent": "a", "instructions": "i", "paths": ["src/*.py", "src/rules.py", "docs/outside.md"]}]})
+        self.assertEqual(session.runs[0].paths, ("src/rules.py", "src/extra.py", "docs/outside.md"))
         self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"\n  ]', text)
 
     def test_an_assignment_that_is_too_large_is_refused_and_not_cut(self) -> None:
         session = self.session()
         session._in_review = tuple(f"src/f{n}.py" for n in range(201))
-        for paths, why in ((["src/*.py"], "that is 201 files, one call takes 200"), ([f"{n}*" for n in range(21)], "more than 20 globs")):
+        for paths, why in ((["src/*.py"], "that is 201 files, one call takes 200"), ([f"{n}*" for n in range(21)], "more than 20 globs"),
+                           (["src/f1.py", "lib/*.py"], "lib/*.py matches no file under review"), (["{a,b}" * 7], "more than 64 patterns")):
             text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": paths}]})
             self.assertTrue(failed)
             self.assertIn(why, text)
         self.assertEqual((self.ran, session.runs), ([], []))
+        session._in_review = tuple(f"app/[locale]/p{n}.tsx" for n in range(30))
+        self.assertFalse(session.call(orc.RUN_REVIEWERS, {"reviewers": [
+            {"agent": "a", "instructions": "i", "paths": list(session._in_review)}]})[1], "these are names, not globs")
 
     def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
         session = self.session()
@@ -632,6 +658,31 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.ran, [], "what was given up on does not run after all")
         session.call("diff", {})
         self.assertNotIn("still at work", session.call(orc.SUBMIT_REPORT, report()[1])[0])
+
+    def test_a_reviewer_taken_by_a_worker_although_its_submission_failed_is_waited_for(self) -> None:
+        session = self.session()
+        submit = session._pool.submit
+
+        def taken_then_failed(work, run, end):
+            submit(work, run, end)
+            while not run.begun:
+                time.sleep(0.01)
+            raise RuntimeError("can't start new thread")
+
+        with mock.patch.object(session._pool, "submit", taken_then_failed):
+            text, _ = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
+        self.assertIn('"id": "a#1"', text)
+
+    def test_what_a_failed_run_leaves_open_shrinks_with_what_is_read_since(self) -> None:
+        session = self.session(kept=[{"agent": "a", "summary": "s", "findings": [], review_session.UNFINISHED: ["src/rules.py", "src/extra.py"]}])
+        session._in_review = ("src/rules.py", "src/extra.py")
+        session._run_reviewer = lambda run, tools, seconds: (
+            tools.reader.call("diff", {"paths": list(run.paths)}), {"agent": run.agent, "summary": "s", "findings": []})[1]
+        self.assertEqual(session.unfinished(), {"a": ["src/extra.py", "src/rules.py"]})
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": ["src/rules.py"]}]})
+        self.assertEqual(session.unfinished(), {"a": ["src/extra.py"]})
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i", "paths": ["src/extra.py"]}]})
+        self.assertEqual((session.unfinished(), session.failed_runs()), ({}, []))
 
     def test_a_repository_that_cannot_be_read_just_now_settles_nothing(self) -> None:
         session = self.session()

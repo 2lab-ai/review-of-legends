@@ -318,10 +318,10 @@ class BudgetTest(_Case):
 class GlobTest(unittest.TestCase):
     PATTERNS = ("*.py", "/app.py", "src/**", "src/**/*.py", "**/test_*", "a/*/c.py", "a/**/c.py", "**", "*", "s?c/*.{py,js}", "{src,a}/**",
                 "src/[a-c]*.py", "src/[!a]*.py", "[x", "{a,b", "a.b", "**/*.{test,spec}.js", "src**py", "/src/", "{**/,x}y.py", "a//c.py",
-                "SRC/App.PY", "src/[{}].py", "[{,}]*", "*.js", "*.\u212a")
+                "SRC/App.PY", "src/[{}].py", "[{,}]*", "*.js", "*.\u212a", "*i.py", "\u0130*", "stra\u00dfe")
     PATHS = ("app.py", "src/app.py", "src/b/app.py", "src/b/c/test_x", "test_x.py", "a/b/c.py", "a/c.py", "a/b/d/c.py", "src", "src/", "soc/x.js",
              "src/x.test.js", "axb", "a.b", "[x", "{a,b", "y.py", "k/y.py", "srcpy", "src/deep/py", "", "/", "src/x.py", "src/app/x.py", "a\nb.py", "src/{.py", "src/}.py", "{x", ",x",
-             "app.j\u017f", "x.k", "x.\u212a")
+             "app.j\u017f", "x.k", "x.\u212a", "d\u0131.py", "\u0130ndex.py", "index.py", "di.py", "STRASSE", "STRA\u1e9eE")
 
     def test_it_means_what_the_scopes_globs_mean(self) -> None:
         for pattern in self.PATTERNS:

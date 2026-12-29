@@ -29,7 +29,7 @@ MAX_FILES_NAMED = 100
 _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body", "failure_scenario", "assumes", "confidence")
 
 
-#: In a kept result: the files on which another run of that reviewer failed and was not made up for ([]: all under review).
+#: In a kept result: the files on which another run of that reviewer failed and was not made up for.
 UNFINISHED = "unfinished_files"
 #: Globs one assignment may hold: each is matched with every file under review.
 MAX_ASSIGNED_GLOBS = 20
@@ -45,6 +45,7 @@ class Run:
     paths: Tuple[str, ...] = ()
     batch: int = 0  #: which run_reviewers call it came with
     begun: bool = False
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
     opened: bool = False  #: it saw at least a part of the change
     result: Optional[Dict[str, Any]] = None
     raised: Tuple[orchestrator.Raised, ...] = ()
@@ -241,26 +242,28 @@ class ReviewSession:
         assignment. What counts is what the later ones opened, not what they
         were asked to. A call that named no files was about all of them.
         """
-        def repeated(run: Run) -> bool:
-            later = [
-                other for other in self.runs
-                if other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
-            ]
-            opened = {path for other in later for path in self.coverage.read_by(other.name)}
-            # A path that is no file under review (a glob, a file outside it) goes by the assignment.
-            opened |= {path for other in later for path in other.paths if path not in self._in_review}
-            return bool(later) and set(run.paths or self._in_review) <= opened
-
         with self._lock:
-            return [run for run in self.runs if (run.failed or run.unfinished) and not repeated(run)]
+            return [run for run in self.runs if (run.failed or run.unfinished) and self._open_files(run) is not None]
+
+    def _open_files(self, run: Run) -> Optional[List[str]]:
+        """The files a failed run leaves open; None when later runs made up for it."""
+        later = [
+            other for other in self.runs
+            if other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
+        ]
+        opened = {path for other in later for path in self.coverage.read_by(other.name)}
+        # A file outside the review has no diff to open in full: it goes by the assignment.
+        opened |= {path for other in later for path in other.paths if path not in self._in_review}
+        left = [path for path in run.paths or self._in_review if path not in opened]
+        return left if left or not later else None
 
     def unfinished(self) -> Dict[str, List[str]]:
-        """Agent id -> the files its failed runs leave open; [] when one of them was about every file."""
-        found: Dict[str, List[str]] = {}
-        for run in self.failed_runs():
-            before = found.get(run.agent)
-            found[run.agent] = [] if not run.paths or before == [] else sorted({*(before or []), *run.paths})
-        return found
+        """Agent id -> the files its failed runs leave open."""
+        with self._lock:
+            found: Dict[str, List[str]] = {}
+            for run in self.failed_runs():
+                found[run.agent] = sorted({*found.get(run.agent, []), *(self._open_files(run) or [])})
+            return found
 
     def _unread(self) -> List[str]:
         return review_tools.unread(self._in_review, self.coverage)
@@ -288,11 +291,16 @@ class ReviewSession:
         ) if "error" not in result else ()
         with self._lock:
             run.raised, run.result = raised, result
+        run.done.set()
 
     def _run_reviewers(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         asked = args.get("reviewers")
         if not isinstance(asked, list) or not asked:
             return "reviewers is a list with at least one entry", True
+        with self._lock:
+            left = self._calls_left()
+        if len(asked) > left:  # before anything is worked out for a call that cannot be made
+            return f"{left} calls are left in this review; you asked for {len(asked)}", True
         problems: List[str] = []
         assigned: List[List[str]] = []
         for item in asked:
@@ -303,23 +311,16 @@ class ReviewSession:
                 problems.append(f"{agent}: write its instructions")
             elif not isinstance(item.get("paths") or [], list):
                 problems.append(f"{agent}: paths is a list")
-            elif sum(1 for path in item.get("paths") or [] if review_tools.is_glob(str(path))) > MAX_ASSIGNED_GLOBS:
-                problems.append(f"{agent}: more than {MAX_ASSIGNED_GLOBS} globs; name files, or use fewer and wider ones")
             else:
-                files = self._files_of(item.get("paths") or [])
-                if len(files) > review_tools.MAX_DIFF_PATHS:
-                    # Cutting the list would lose files without anybody being told.
-                    problems.append(f"{agent}: that is {len(files)} files, one call takes {review_tools.MAX_DIFF_PATHS}: "
-                                    "split them between several calls")
-                assigned.append(files)
+                try:
+                    assigned.append(self._files_of(item.get("paths") or []))
+                except review_tools.ToolError as exc:
+                    problems.append(f"{agent}: {exc}")
         if problems:
             return "; ".join(problems), True
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
-            left = self._calls_left()
-            if len(asked) > left:
-                return f"{left} calls are left in this review; you asked for {len(asked)}", True
             seconds = self._deadline - time.monotonic() - REPORT_RESERVE_SECONDS
             if seconds < MIN_REVIEWER_SECONDS:
                 return "there is no time left to run reviewers: check what you have and submit the report", True
@@ -340,17 +341,33 @@ class ReviewSession:
         for future in concurrent.futures.as_completed(futures):
             future.result()
             self._tell([futures[future]])
+        for run in runs:
+            run.done.wait()  # also one a worker took although its submission failed: there is no future for it
         answer = orchestrator.raised_json(map(self._answer, runs))
         note = self._unread_note()
         return (f"{answer}\n\n{note}" if note else answer), False
 
     def _files_of(self, paths: Sequence[Any]) -> List[str]:
-        """The files an assignment names, a glob as the files under review it stands for: only a file can be found unopened."""
+        """The files an assignment names, a glob as the files under review it stands for: only a file can be found unopened.
+
+        ToolError for a glob that names none and for a list that is too long:
+        cut, it would lose files without anybody being told.
+        """
+        names = [review_tools.plain_path(str(path)) for path in paths]
+        globs = [name for name in names if name not in self._in_review and review_tools.is_glob(name)]
+        if len(globs) > MAX_ASSIGNED_GLOBS:
+            raise review_tools.ToolError(f"more than {MAX_ASSIGNED_GLOBS} globs; name files, or use fewer and wider ones")
         found: List[str] = []
-        for path in (review_tools.plain_path(str(path)) for path in paths):
-            matched = [] if path in self._in_review else review_tools.matching(path, self._in_review)
-            found += matched or [path]
-        return list(dict.fromkeys(found))
+        for name in names:
+            matched = review_tools.matching(name, self._in_review) if name in globs else [name]
+            if not matched:
+                raise review_tools.ToolError(f"{name[:200]} matches no file under review")
+            found += matched
+        found = list(dict.fromkeys(found))
+        if len(found) > review_tools.MAX_DIFF_PATHS:
+            raise review_tools.ToolError(
+                f"that is {len(found)} files, one call takes {review_tools.MAX_DIFF_PATHS}: split them between several calls")
+        return found
 
     def _tell(self, runs: Sequence[Run]) -> None:
         """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""

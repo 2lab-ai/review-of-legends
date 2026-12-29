@@ -354,7 +354,8 @@ although it is wrong.
   the first 60% of it, less ten minutes kept for checking their answers. A sixth of it is kept for a
   model that takes over.
 - `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
-  from an earlier attempt do not count. One call takes up to 200 files; more are refused, not cut.
+  from an earlier attempt do not count. One call takes up to 200 files; more are refused, not cut, and
+  so is a glob that matches no file under review.
 - `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
 - `runner` — a runner of its own, as for an agent.
 
@@ -774,8 +775,8 @@ A review **passes** when all of these hold:
 - **every changed file of the pull request was reviewed**: somebody opened each one in full. Any
   file on the review's "not read in full" list blocks approval, whatever the reason: opened by nobody,
   binary, or left out by the review scope (generated, documentation, vendored, `review_scope.exclude`,
-  secret paths). So does a file GitHub sent no whole patch for, and a base branch that moved while the
-  change was being read.
+  secret paths). So does a file GitHub sent no whole patch for, and a base branch that kept moving while
+  the files were listed (the list is fetched up to three times).
   A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.

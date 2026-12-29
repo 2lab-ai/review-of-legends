@@ -798,7 +798,8 @@ def _glob_tokens(text: str) -> List[Tuple[str, Any]]:
             out.append((_ONE, re.compile(f"[{body}]", re.IGNORECASE | re.DOTALL).fullmatch))
             at = close + 1
         else:
-            out.append((_ONE, lambda one, wanted=char.casefold(): one.casefold() == wanted))
+            # As glob_regex compares: str.lower and casefold know other pairs of letters.
+            out.append((_ONE, re.compile(re.escape(char), re.IGNORECASE).fullmatch))
             at += 1
     return out
 
@@ -824,10 +825,7 @@ def _glob_matches(tokens: Sequence[Tuple[str, Any]], path: str) -> bool:
             if kind == _ONE:
                 if test(char):
                     after.add((at + 1, False))
-            elif kind == _STAR:
-                if char != "/":
-                    after.add((at, False))
-            elif kind == _ALL:
+            elif kind == _ALL or (kind == _STAR and char != "/"):
                 after.add((at, False))
             elif kind == _DIRS:
                 after.add((at, True))
@@ -863,13 +861,11 @@ def is_glob(path: str) -> bool:
 
 
 def matching(glob: str, files: Iterable[str]) -> List[str]:
-    """The ``files`` a glob stands for; none for text that is no glob."""
-    if not is_glob(glob):
-        return []
+    """The ``files`` a glob stands for. ToolError for one that is none or stands for too much."""
     try:
         wanted = _glob(glob)
-    except (ToolError, re.error):
-        return []
+    except re.error:
+        raise ToolError("that is no glob") from None
     return [path for path in files if wanted.fullmatch(path)]
 
 

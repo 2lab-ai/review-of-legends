@@ -3792,17 +3792,36 @@ def same_repository_config(
     return not note and review_scope.settings_for(config, client.repo, block) == used
 
 
-def pull_request_base(client: Any, number: Any) -> str:
-    """The base commit GitHub names now, "" when it cannot be read.
+#: How often the files are listed when the base moves each time meanwhile.
+MAX_LISTINGS = 3
 
-    Read after the files were listed: a base that moved since the pull request
-    was read means the list may be of another diff than the clone's.
+
+def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[list[dict[str, Any]], str, bool]:
+    """``(the changed files, the base commit they are for, whether the base kept moving)``.
+
+    GitHub lists the files for the base it knows at that moment, and the clone
+    is diffed against the commit named here: they must be one, or the models
+    open another change than the one the review is posted on. So the base is
+    read again after the list, and the list is fetched again when it moved.
+    A base that cannot be read again is no news: an approval reads it once more.
     """
-    try:
-        return str((client.get_pr(number).get("base") or {}).get("sha") or "")
-    except Exception as exc:  # noqa: BLE001 - unknown is no news: the approval reads the base again before it approves
-        log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
-        return ""
+    named = pr.get("base") or {}
+    base = str(named.get("sha") or "")
+    listed: list[dict[str, Any]] = []
+    for _ in range(MAX_LISTINGS):
+        listed = client.list_files(number)
+        try:
+            now = client.get_pr(number).get("base") or {}
+        except Exception as exc:  # noqa: BLE001 - see above
+            log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
+            return listed, base, False
+        if not now.get("sha") or now["sha"] == base:
+            return listed, base, False
+        if now.get("ref") not in (None, named.get("ref")):
+            return listed, base, True  # retargeted: the next poll reviews it against its new base
+        log(f"{client.repo} pr #{number}: the base moved from {base[:12]} to {str(now['sha'])[:12]}; listing the files again")
+        base = str(now["sha"])
+    return listed, base, True
 
 
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
@@ -7808,8 +7827,7 @@ def review_pr(
             # ``files`` stays every file of the PR (lists, renames, thread
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
-            listed_files = client.list_files(number)
-            base_moved = pull_request_base(client, number) not in ("", base_sha)
+            listed_files, base_sha, base_moved = list_files_of_base(client, pr, number)
             # The repository's own scope keys, at the base commit (never the head),
             # read first: only files in the scope are worth filling.
             repo_config, repo_config_note = read_repository_config(client, base_sha)
@@ -8414,7 +8432,7 @@ def review_pr(
                 for group in comment_groups
             ]
             all_agents_succeeded = len(answered_by - unfinished) == len(called)
-            can_approve = approval_enabled(config) and not base_moved and can_approve_pr(client, config, pr)
+            can_approve = approval_enabled(config) and not base_moved and not differing and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
