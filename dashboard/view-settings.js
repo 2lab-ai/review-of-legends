@@ -79,11 +79,14 @@ export function modelOptions(catalog, selected, { allowEmpty = false, emptyLabel
 }
 
 export function effortSelect(id, catalog, model, value, onChange, { disabled = false } = {}) {
+  const offered = effortOptions(catalog, model);
+  // A saved effort the catalog does not list is still what is saved: without it the first one would look chosen.
+  const levels = offered.includes(value || '') ? offered : [...offered, value];
   return el('select', { class: 'control control--select', id, disabled, on: { change: (event) => onChange(event.target.value) } },
-    effortOptions(catalog, model).map((level) => el('option', {
+    levels.map((level) => el('option', {
       value: level,
       selected: level === (value || ''),
-      text: level === '' ? 'proxy default' : level,
+      text: level === '' ? 'proxy default' : `${level}${offered.includes(level) ? '' : ' (not listed for this model)'}`,
     })));
 }
 

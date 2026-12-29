@@ -1263,6 +1263,10 @@ def agent_model_ladder(ladder: dict[str, Any] | None, model: str | None) -> dict
     }
 
 
+#: Less leaves no time for one reviewer and the report after it.
+MIN_ORCHESTRATOR_SECONDS = 300
+
+
 def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     """Normalise ``{model, effort}``, the orchestrator's dashboard setting; ``ValueError`` names the first defect.
 
@@ -1273,8 +1277,10 @@ def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     unknown = sorted(str(key) for key in candidate if key not in ("model", "effort"))
     if unknown:
         raise ValueError("the orchestrator setting has unknown fields: " + ", ".join(unknown))
-    model = candidate.get("model") or ""
-    if model != "":
+    model = candidate.get("model")
+    if model is None:
+        model = ""
+    if model != "":  # False and 0 are no way to say "the policy's": they would clear a model by accident
         model = validate_model_id(model, "model")
     effort = candidate.get("effort", orchestrator.DEFAULT_EFFORT)
     if not isinstance(effort, str) or effort.strip().lower() not in MODEL_EFFORTS:
@@ -1302,6 +1308,9 @@ def validate_orchestrator_config(config: dict[str, Any]) -> None:
         value = block.get(key, orchestrator.DEFAULTS[key])
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"config.orchestrator.{key} must be a positive integer")
+    if block.get("timeout_seconds", MIN_ORCHESTRATOR_SECONDS) < MIN_ORCHESTRATOR_SECONDS:
+        raise ValueError(f"config.orchestrator.timeout_seconds must be at least {MIN_ORCHESTRATOR_SECONDS}: "
+                         "it covers the whole review, reviewers included")
     if not isinstance(block.get("prompt_path", ""), str):
         raise ValueError("config.orchestrator.prompt_path must be a path")
 
@@ -1746,6 +1755,8 @@ def llm_record(policy: dict[str, Any] | None, entries: Iterable[dict[str, Any]])
         }
         if policy.get("aliases"):
             record["policy"]["aliases"] = dict(policy["aliases"])
+        if isinstance(policy.get("orchestrator"), dict):
+            record["policy"]["orchestrator"] = {key: str(policy["orchestrator"].get(key) or "") for key in ("model", "effort")}
     record["totals"] = llm_totals(entries)
     return record
 
@@ -4694,6 +4705,9 @@ def run_model(
     if mcp_config:
         args += review_tool_args(command, str(tools_file))
         write_private_text(tools_file, mcp_config)
+    elif any("{mcp_config}" in str(arg) for arg in command):
+        # A command shared with the reviewers names the file: for a run without tools it holds no server.
+        write_private_text(tools_file, json.dumps({"mcpServers": {}}))
     if any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in command):
         args += list(options)
     try:
@@ -5444,6 +5458,7 @@ def build_review_body(
     report: orchestrator.Report | None = None,
     counts: str = "",
     called: str = "",
+    invoked: list[dict[str, Any]] | None = None,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5483,17 +5498,19 @@ def build_review_body(
     ]
     not_read = list(not_read or [])
     partial = review_scope.is_partial(not_read)
+    # Every run, not every reviewer: one that was called three times spent three times the tokens.
+    invoked = results if invoked is None else invoked
     # A result reused from a failed attempt (review_pr marks it) names its model
     # but spent its tokens there, and it is no runner invocation of this attempt.
     llm_rows = [
         {**result["llm"], "reused": True} if result.get("reused") is True else result["llm"]
-        for result in results
+        for result in invoked
         if isinstance(result.get("llm"), dict)
     ]
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
     extra_rows = [row for row in (summary_meta,) if row]
-    invocations = sum(1 for result in results if result.get("reused") is not True) + len(extra_rows)
+    invocations = sum(1 for result in invoked if result.get("reused") is not True) + len(extra_rows)
     totals = llm_totals(llm_rows + extra_rows)
     if policy:
         lines[-1] += "  "
@@ -8179,7 +8196,11 @@ def review_pr(
             min_successful = min(int(config.get("min_successful_agents", len(agents))), len(called))
             # Which files somebody opened to the end. A partial review says how many in the scope nobody did;
             # the reviewed status stays a success (it records review history) and says so too.
-            not_read = review_scope.files_not_read(scope, session.coverage.read())
+            differing = review_tools.differing(session.change, scope.reviewed)
+            if differing:
+                log(f"{repo} pr #{number}: WARNING {len(differing)} file(s) are not the same change in GitHub's list and in the "
+                    "clone (the base moved meanwhile?); they do not count as read")
+            not_read = review_scope.files_not_read(scope, session.coverage.read() - differing)
             unread = sum(1 for _, reason in not_read if reason in review_scope.PARTIAL_REASONS)
             scope_note = f"; partial: {unread} of {len(scope.reviewed)} files in scope not read" if unread else ""
             if not_read:
@@ -8197,7 +8218,9 @@ def review_pr(
                 # a result over the store's caps is not kept.
                 stamp = {REVIEWED_BASE_KEY: base_sha, REVIEWED_DIFF_KEY: diff_sha, REVIEWED_LANGUAGE_KEY: review_language}
                 kept = dashboard_execution.bounded_agent_results(
-                    [{**result, **stamp} for result in orchestrator.merge_runs(successful_agents)])
+                    [{**{key: value for key, value in result.items() if key != review_session.UNFINISHED}, **stamp,
+                      **({review_session.UNFINISHED: True} if result.get("agent") in unfinished else {})}
+                     for result in orchestrator.merge_runs(successful_agents)])
                 kept_ids = {item["agent"] for item in kept}
                 left_out = sorted(answered_by - kept_ids)
                 if left_out:
@@ -8382,7 +8405,8 @@ def review_pr(
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
             # enough to stop failing the merge check, not to approve without a person.
-            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(raised_agents)
+            # And as reported: one the orchestrator found itself may have no line to be a comment on.
+            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(raised_agents) or raw_results_have_p0_p1(results)
             # A failed required verdict never approves (only reachable with approval on).
             review_event = review_event_for_findings(
                 findings, all_agents_succeeded, can_approve, blocked_by_raw_p0_p1 or bool(verdict_failures)
@@ -8421,6 +8445,7 @@ def review_pr(
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
                 report=report, counts=report_note, called=reviewers_line(session.runs, by_id, session.failed_runs()),
+                invoked=[*session.results(), lead_result],
             )
 
             if dry_run:

@@ -169,6 +169,11 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(read([finding("tests#1")], [], raised("tests#1", 2, "tests"))[1], [])
         self.assertIn("no reviewer raised as one", read([finding(existing_code="", evidence=own_line)], [])[1][0])
 
+    def test_a_piece_of_the_diff_is_no_evidence_for_itself(self) -> None:
+        piece = "+    # address rules are sent on their own\n+    payload = country(rules)"
+        _, problems = read([finding(existing_code=piece, evidence=[{"path": "src/rules.py", "quote": piece}])], [])
+        self.assertIn("outside those lines", problems[0])
+
     def test_what_stood_there_before_the_change_refutes_nothing(self) -> None:
         gone = [{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}]
         out = {"id": "correctness#1", "why": "wrong", "observation": False, "reason": "There is a guard.", "evidence": gone}
@@ -249,6 +254,14 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual({agent: svc.settle_verdict(result)["overall_correctness"] for agent, result in after.items()},
                          {"correctness": "patch is incorrect", "red-team": "patch is incorrect", "orchestrator": "patch is correct"})
 
+    def test_a_blocker_no_reviewer_raised_as_one_is_the_orchestrators(self) -> None:
+        promoted = {"priority": 1, "severity": "high", "sources": ["tests#1"]}
+        items = {"tests#1": raised("tests#1", 2, "tests")}
+        after = orc.results_after(orc.Report(findings=[promoted]), [{"agent": "tests", "summary": "s", "findings": [1]}], items, ["correctness"])
+        self.assertEqual([(item["agent"], len(item["findings"])) for item in after], [("tests", 0), (orc.ID, 1)])
+        report, _ = read([finding("tests#1")], [], items["tests#1"])
+        self.assertIn("Raised by tests with a lower priority; a P1 after the orchestrator's check in the code.", report.findings[0]["body"])
+
     def test_two_runs_of_one_reviewer_are_one_result_and_a_failed_one_does_not_hide_the_other(self) -> None:
         self.assertEqual(self.results()["correctness"]["summary"], "two three")
         failed = {"agent": "a", "summary": "timed out", "findings": [], "error": "timeout"}
@@ -319,7 +332,8 @@ class SettingsTest(unittest.TestCase):
         self.assertIs(svc.orchestrator_ladder(asked, svc.resolve_orchestrator({"orchestrator": {"model": "astra"}})), asked)
 
     def test_a_malformed_block_fails_at_load(self) -> None:
-        for block in ([], {"modle": "x"}, {"effort": "huge"}, {"effort": None}, {"model": "claude-x"}, {"timeout_seconds": 0},
+        for block in ([], {"modle": "x"}, {"effort": "huge"}, {"effort": None}, {"model": "claude-x"}, {"model": False}, {"model": 0},
+                      {"timeout_seconds": 0}, {"timeout_seconds": 60},
                       {"max_reviewer_runs": True}, {"prompt_path": 3}):
             with self.subTest(block=block), self.assertRaises(ValueError):
                 svc.validate_orchestrator_config({"orchestrator": block})

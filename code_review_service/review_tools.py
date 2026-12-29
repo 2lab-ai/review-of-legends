@@ -53,6 +53,7 @@ MAX_PATTERN_CHARS = 300
 MAX_DIFF_PATHS = 200
 # A glob becomes a Python regex: many wildcards in one could backtrack for minutes.
 MAX_GLOB_WILDCARDS = 12
+MAX_GLOB_CHOICES = 64
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 MAX_GIT_BYTES = 16 * 1024 * 1024
 #: More than any conversation may open, and a bound on the lines one diff is held as.
@@ -296,15 +297,16 @@ class Change:
         return tuple(found)
 
     def secret(self, path: str) -> bool:
-        """Whether ``path`` may never be shown: by its name, or by the name this change gave it a new one for."""
+        """Whether ``path`` may never be shown: by its name, or by the other name of a rename in this change."""
         return review_scope.is_secret_path(path) or path in self._renamed_secrets()
 
     def _renamed_secrets(self) -> FrozenSet[str]:
         files = self.files()
         with self._lock:
             if self._secret_names is None:
-                self._secret_names = frozenset(
-                    item.path for item in files if item.old_path and review_scope.is_secret_path(item.old_path))
+                # Both ways: a file renamed to a secret name was the same secret under its old one.
+                self._secret_names = frozenset(name for item in files if item.old_path and _secret(item)
+                                               for name in (item.path, item.old_path))
             return self._secret_names
 
     def diff_lines(self, item: ChangedFile, context: int) -> List[str]:
@@ -735,12 +737,116 @@ def _side(args: Dict[str, Any]) -> str:
     return side
 
 
-def _glob(value: Any) -> "re.Pattern[str]":
+class Glob:
+    """A path glob with the meaning of ``review_scope.glob_regex``, for patterns a model sends.
+
+    That one is a regular expression, which tries every way to divide a path
+    between the wildcards and the choices. Here the model picks the pattern and
+    the pull request the paths, so a path is read once, with every place in the
+    pattern it can be at: the time is the path's length times the pattern's.
+    Choices are written out first, as a shell does.
+    """
+
+    def __init__(self, pattern: str) -> None:
+        text = pattern.strip()
+        rooted = text.startswith("/") or "/" in text.lstrip("/")
+        text = text.lstrip("/")
+        choices = [""]
+        while text:
+            head, brace, rest = text.partition("{")
+            inside, close, after = rest.partition("}")
+            if brace and not close:
+                head, inside, after = text, "", ""
+            choices = [choice + head + one for choice in choices for one in (inside.split(",") if close else [""])]
+            if len(choices) > MAX_GLOB_CHOICES:
+                raise ToolError(f"that glob stands for more than {MAX_GLOB_CHOICES} patterns; ask for fewer at a time")
+            text = after
+        self._patterns = [([] if rooted else [(_DIRS, None)]) + _glob_tokens(choice) for choice in dict.fromkeys(choices)]
+
+    def fullmatch(self, path: str) -> bool:
+        return any(_glob_matches(tokens, path) for tokens in self._patterns)
+
+
+_ONE, _STAR, _ALL, _DIRS, _TAIL = "one", "star", "all", "dirs", "tail"
+
+
+def _glob_tokens(text: str) -> List[Tuple[str, Any]]:
+    """``(kind, test for one character)`` for each part of a glob without choices."""
+    out: List[Tuple[str, Any]] = []
+    at = 0
+    while at < len(text):
+        char = text[at]
+        close = text.find("]", at + 1) if char == "[" else -1
+        if text.startswith("**/", at):
+            out.append((_DIRS, None))  # "" or "any/thing/"
+            at += 3
+        elif text.startswith("/**", at) and at + 3 == len(text):
+            out.append((_TAIL, None))  # "" or "/anything"
+            at += 3
+        elif text.startswith("**", at):
+            out.append((_ALL, None))
+            at += 2
+        elif char == "*":
+            out.append((_STAR, None))
+            at += 1
+        elif char == "?":
+            out.append((_ONE, lambda one: one != "/"))
+            at += 1
+        elif close > 0:
+            body = text[at + 1:close]
+            body = ("^" + body[1:] if body.startswith("!") else body).replace("\\", "\\\\")
+            out.append((_ONE, re.compile(f"[{body}]", re.IGNORECASE | re.DOTALL).fullmatch))
+            at = close + 1
+        else:
+            out.append((_ONE, char.lower().__eq__))
+            at += 1
+    return out
+
+
+def _glob_matches(tokens: Sequence[Tuple[str, Any]], path: str) -> bool:
+    end = len(tokens)
+
+    def reach(places: Iterable[Tuple[int, bool]]) -> set:
+        """``places`` and those behind parts that may stand for nothing. The flag: inside a part that spans directories."""
+        found = set()
+        for at, inside in places:
+            found.add((at, inside))
+            while at < end and tokens[at][0] != _ONE and not (inside and tokens[at][0] == _DIRS):
+                at, inside = at + 1, False
+                found.add((at, inside))
+        return found
+
+    places = reach([(0, False)])
+    for char in path:
+        after = set()
+        for at, inside in places:
+            kind, test = tokens[at] if at < end else ("", None)
+            if kind == _ONE:
+                if test(char.lower()) or test(char):
+                    after.add((at + 1, False))
+            elif kind == _STAR:
+                if char != "/":
+                    after.add((at, False))
+            elif kind == _ALL:
+                after.add((at, False))
+            elif kind == _DIRS:
+                after.add((at, True))
+                if char == "/":
+                    after.add((at + 1, False))
+            elif kind == _TAIL and (inside or char == "/"):
+                after.add((at, True))
+        places = reach(after)
+        if not places:
+            return False
+    return (end, False) in places
+
+
+def _glob(value: Any) -> Glob:
     if not isinstance(value, str) or not value.strip():
         raise ToolError("the glob must be text, e.g. src/**/*.cs")
     if len(value) > MAX_PATTERN_CHARS or sum(value.count(char) for char in "*?") > MAX_GLOB_WILDCARDS:
         raise ToolError("that glob is too long or has too many wildcards")
-    return review_scope.glob_regex(value)
+    return Glob(value)
 
 
 def _whole(value: Any, default: int) -> int:
@@ -761,6 +867,22 @@ def matching(glob: str, files: Iterable[str]) -> List[str]:
     except (ToolError, re.error):
         return []
     return [path for path in files if wanted.fullmatch(path)]
+
+
+def differing(change: Change, listed: Iterable[Mapping[str, Any]]) -> FrozenSet[str]:
+    """The files of GitHub's list that are not the same change in the clone, by name and counted lines.
+
+    The list is read after the pull request's base commit was: when the base
+    moved in between, it describes another diff than the one the models open,
+    and what they opened says nothing about it.
+    """
+    try:
+        here = {item.path: (item.added or 0, item.deleted or 0) for item in change.files()}
+    except ToolError:
+        here = {}
+    return frozenset(
+        str(item.get("filename")) for item in listed
+        if here.get(str(item.get("filename"))) != (item.get("additions") or 0, item.get("deletions") or 0))
 
 
 def unread(files: Iterable[str], coverage: Coverage) -> List[str]:

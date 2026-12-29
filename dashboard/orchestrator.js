@@ -60,14 +60,18 @@ export function orchestratorDraftError(draft, catalog = null) {
 }
 
 export function emptyOrchestratorModel() {
-  return { setting: null, draft: null, loading: false, saving: false, loaded: false, error: null, notice: null };
+  return { setting: null, draft: null, loading: false, saving: false, loaded: false, stale: false, error: null, notice: null };
 }
 
 /** The handlers of the section; `getModel` gives the current model (a sign-out replaces it). */
 export function createOrchestratorHandlers({ getModel, getCatalog, api, render, handleError }) {
   async function run(flag, request, apply) {
     const model = getModel();
-    if (model.loading || model.saving) return;
+    if (model.loading || model.saving) {
+      // The answer on its way may be older than the change this refresh is about: ask once more after it.
+      if (flag === 'loading') model.stale = true;
+      return;
+    }
     model[flag] = true;
     model.error = null;
     model.notice = null;
@@ -75,23 +79,37 @@ export function createOrchestratorHandlers({ getModel, getCatalog, api, render, 
     try {
       const setting = projectOrchestrator(await request());
       if (!setting) throw new Error('The service did not say which orchestrator setting is in effect.');
+      const before = model.setting;
       model.setting = setting;
       model.loaded = true;
-      apply(model);
+      apply(model, before);
     } catch (error) {
       handleError(error, (described) => { model.error = described; });
     } finally {
       model[flag] = false;
       render();
     }
+    if (model.stale && model === getModel()) {
+      model.stale = false;
+      await refresh();
+    }
   }
   const follow = (model) => { model.draft = { model: model.setting.model, effort: model.setting.effort }; };
+  // Another tab changed the setting: what is typed here stays, and what was not touched follows,
+  // or saving the one field would put the other back to what it was.
+  const refresh = () => run('loading', () => api.orchestrator(), (model, before) => {
+    if (!model.draft || !before) return follow(model);
+    const { draft, setting } = model;
+    model.draft = {
+      model: draft.model === before.model ? setting.model : draft.model,
+      effort: draft.effort === before.effort ? setting.effort : draft.effort,
+    };
+    return undefined;
+  });
 
   return {
-    /** `keepDraft`: another tab changed a setting; what is typed here stays. */
-    loadOrchestrator: ({ keepDraft = false } = {}) => run('loading', () => api.orchestrator(), (model) => {
-      if (!keepDraft || !model.draft) follow(model);
-    }),
+    /** `keepDraft`: a refresh of a form that may have been edited. */
+    loadOrchestrator: ({ keepDraft = false } = {}) => (keepDraft ? refresh() : run('loading', () => api.orchestrator(), follow)),
     editOrchestrator(change) {
       const model = getModel();
       if (!model.draft) return;

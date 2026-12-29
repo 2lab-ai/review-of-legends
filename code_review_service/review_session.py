@@ -29,6 +29,10 @@ MAX_FILES_NAMED = 100
 _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body", "failure_scenario", "assumes", "confidence")
 
 
+#: Marks a kept result whose reviewer had another run that failed and was not made up for.
+UNFINISHED = "unfinished_run"
+
+
 @dataclasses.dataclass
 class Run:
     """One call of one reviewer. ``name`` is the agent's id, with ``.2`` and so on from its second call (no id holds a dot)."""
@@ -46,6 +50,11 @@ class Run:
     @property
     def failed(self) -> bool:
         return self.result is not None and "error" in self.result
+
+    @property
+    def unfinished(self) -> bool:
+        """Kept from an attempt in which another run of this reviewer failed: nobody knows any more on which files."""
+        return self.reused and self.result is not None and self.result.get(UNFINISHED) is True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -208,7 +217,8 @@ class ReviewSession:
         missed = [path for path in run.paths if path in self._in_review and path not in self.coverage.read_by(run.name)]
         return {
             "reviewer": run.name,
-            "status": "answered in an earlier try on this commit" if run.reused else "answered",
+            "status": "answered" if not run.reused else "answered in an earlier try on this commit" + (
+                ", but another run of it failed there: call it again on the files it still has to read" if run.unfinished else ""),
             **({"did_not_open_in_full": missed} if missed else {}),
             "summary": str(run.result.get("summary") or "")[:1500],
             "findings": [
@@ -239,7 +249,7 @@ class ReviewSession:
             return bool(later) and set(run.paths or self._in_review) <= opened
 
         with self._lock:
-            return [run for run in self.runs if run.failed and not repeated(run)]
+            return [run for run in self.runs if (run.failed or run.unfinished) and not repeated(run)]
 
     def _unread(self) -> List[str]:
         return review_tools.unread(self._in_review, self.coverage)
@@ -409,10 +419,12 @@ class ReviewSession:
             ]
 
     def read_by(self) -> Dict[str, FrozenSet[str]]:
-        """Agent id -> the files its runs in this session opened in full; the orchestrator is one of them."""
+        """Agent id -> the files its runs in this session opened in full and answered for; the orchestrator is one of them."""
         found: Dict[str, FrozenSet[str]] = {orchestrator.ID: self.coverage.read_by(orchestrator.ID)}
         with self._lock:
             for run in self.runs:
+                if run.failed:
+                    continue  # what it saw it never spoke of: no thread is resolved on that
                 found[run.agent] = found.get(run.agent, frozenset()) | self.coverage.read_by(run.name)
         return found
 

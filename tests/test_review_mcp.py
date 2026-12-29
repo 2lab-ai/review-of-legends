@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -190,11 +192,46 @@ class RunnerTest(_Case):
         code, response, _, _ = self.run_runner(script, "--fallback-model", "m-2")
         self.assertEqual((code, response, self.resets), (0, "from m-2", 2))
 
-    def test_an_answer_without_a_result_is_an_error_and_never_an_accepted_report(self) -> None:
+    def test_a_proxy_from_the_environment_never_sees_the_tool_server(self) -> None:
+        # In a process of its own, as the runner is: urllib reads the environment when the opener is built.
+        program = ("import sys; from code_review_service import llm_runner\n"
+                   "tools = llm_runner.McpTools(sys.argv[1]); tools.start(); print(tools.call('echo', {'text': 'a'}, 5))")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "mcp.json"
-            path.write_text(json.dumps({"mcpServers": {"review": {"url": "http://127.0.0.1:1/mcp"}}}), encoding="utf-8")
-            tools = llm_runner.McpTools(str(path))
+            path.write_text(self.server.client_config(self.token), encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, "-c", program, str(path)], cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+                env={"PATH": os.environ.get("PATH", ""), "http_proxy": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"})
+        self.assertEqual(done.stdout.strip(), "('echo a', False)", done.stderr[-500:])
+
+    def client(self, config: str) -> llm_runner.McpTools:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            path.write_text(config, encoding="utf-8")
+            return llm_runner.McpTools(str(path))
+
+    def test_a_config_without_a_server_is_a_run_without_tools(self) -> None:
+        code, response, _, model = self.run_runner(lambda request: say("plain"), config='{"mcpServers": {}}')
+        self.assertEqual((code, response, "tools" in model.requests[0]), (0, "plain", False))
+
+    def test_the_models_turn_goes_back_whole_and_each_result_names_its_call(self) -> None:
+        turn = {**use(("echo", {"text": "a"}), ("echo", {"text": "b"})), "content": [
+            {"type": "thinking", "thinking": "first a, then b", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {"text": "a"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "echo", "input": {"text": "b"}}]}
+
+        def script(request):
+            if turns(request) == 0:
+                return turn
+            self.assertEqual(request["messages"][-2], {"role": "assistant", "content": turn["content"]})
+            self.assertEqual([(block["tool_use_id"], block["content"]) for block in results(request)], [("toolu_1", "echo a"), ("toolu_2", "echo b")])
+            return say("done")
+
+        code, response, _, model = self.run_runner(script)
+        self.assertEqual((code, response, model.errors), (0, "done", []))
+
+    def test_an_answer_without_a_result_is_an_error_and_never_an_accepted_report(self) -> None:
+        tools = self.client(json.dumps({"mcpServers": {"review": {"url": "http://127.0.0.1:1/mcp"}}}))
         tools.definitions = [{"name": "submit_report"}]
         for answer in ({}, {"result": None}, {"result": {}}, {"result": {"content": "ok"}}):
             with self.subTest(answer=answer), mock.patch.object(tools, "_post", return_value=answer):

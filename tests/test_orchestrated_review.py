@@ -422,6 +422,62 @@ class OrchestratedReviewTest(Review):
         (text,) = [text for name, state, text in self.client.statuses if name.endswith("required/main") and state == "success"]
         self.assertEqual(text, "no P0/P1 finding; the orchestrator did not call correctness")
 
+    def test_a_retry_remembers_that_a_run_of_a_reviewer_had_failed(self) -> None:
+        kept: list = []
+
+        def reuse(head, base):
+            # The commits of each review of this test are new ones; the kept results are for these.
+            return {"run_id": "r0", "head_sha": head, "results": {item["agent"]: {**item, svc.REVIEWED_BASE_KEY: base} for item in kept}}
+
+        self.reviewers.update(correctness=[], security=[LOST])
+        twice = (orc.RUN_REVIEWERS, {"reviewers": [{"agent": "correctness", "instructions": "a"}, {"agent": "correctness", "instructions": "THE OTHER"}]})
+        play = self.play
+        self.model.close()
+        self.model = FakeModel(lambda request: (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
+                               if "THE OTHER" in request["messages"][0]["content"] else play(request))
+        self.addCleanup(self.model.close)
+        self.lead = [[twice, call("security")]]  # then it hands in no report
+        self.assertFalse(self.review(min_successful_agents=1, model_policy={"model": "m-1", "effort": "low", "fallback_models": []},
+                                     orchestrator={"model": "", "effort": "high"}))
+        kept += self.run_row["agent_results"]
+        self.assertEqual({item["agent"]: item.get(review_session.UNFINISHED) for item in kept}, {"correctness": True, "security": None})
+        found = report([{**KEEP, "sources": ["security#1"]}])
+        self.lead = [[(orc.REVIEW_STATUS, {}), ("diff", {})], [found], [found]]
+        self.assertTrue(self.review(reuse=reuse, min_successful_agents=1))
+        self.assertIn("another run of it failed there", json.dumps(self.lead_requests[-1]["messages"]))
+        self.assertEqual(self.status(), "failure", "a required reviewer still has files to read")
+        self.lead = [[call("correctness")], [found]]
+        self.assertTrue(self.review(reuse=reuse, min_successful_agents=1))
+        self.assertEqual(self.status(), "success")
+
+    def test_every_run_counts_in_the_tokens(self) -> None:
+        self.lead = [[call("correctness"), call("correctness")], [report([{**KEEP, "sources": ["correctness#1", "correctness.2#1"]}])]]
+        self.assertTrue(self.review())
+        # Three turns of the orchestrator's two, and two turns each of the reviewer's two runs.
+        self.assertIn("in 60 / out 12 (3/3 runner invocations reported usage)", self.body)
+
+    def test_a_softened_or_unplaced_blocker_is_never_approved(self) -> None:
+        trusted = {"approval": {"enabled": True, "trusted_authors": ["x"]}, "review_scope": {"exclude_categories": []}}
+        self.reviewers["correctness"] = []
+        self.lead = [[call("correctness")], [report()]]
+        self.assertTrue(self.review(**trusted))
+        self.assertEqual(self.client.posted[-1][2], "APPROVE", "the control")
+        elsewhere = {**KEEP, "sources": [], "line": 900, "existing_code": "guard(rules) is gone"}
+        for raised, answer in (([], report([elsewhere])), ([LOST], report([], [DROP])),
+                               ([LOST], report([{**KEEP, "priority": 2, "lowered_because": "x", "evidence": DROP["evidence"]}]))):
+            with self.subTest(answer=answer):
+                self.reviewers["correctness"] = raised
+                self.lead = [[call("correctness")], [answer]]
+                self.assertTrue(self.review(required=(), **trusted))
+                self.assertEqual(self.client.posted[-1][2], "COMMENT")
+
+    def test_a_list_of_another_diff_than_the_clones_is_not_covered_by_reading_the_clone(self) -> None:
+        self.lead = [[("diff", {})], [report()]]
+        with mock.patch.dict(PATCHES[1], {"additions": 7}):
+            self.assertTrue(self.review())
+        self.assertIn("- `src/extra.py` — nobody opened its whole diff", self.body)
+        self.assertTrue(any("not the same change in GitHub's list" in line for line in self.logged))
+
     def test_a_retry_hands_over_what_an_earlier_attempt_found(self) -> None:
         def reuse(head, base):
             scoped = [item for item in PATCHES if item["filename"] != "README.md"]
@@ -579,6 +635,29 @@ class SessionTest(unittest.TestCase):
             self.assertIn("findings must be a list", text)
         self.assertIsNone(session.report)
         self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
+
+    def test_what_a_failed_run_saw_resolves_no_thread(self) -> None:
+        session = self.session()
+
+        def run(call_, tools, seconds):
+            tools.reader.call("diff", {"paths": list(call_.paths)})
+            return {"agent": call_.agent, "summary": "s", "findings": [], **({"error": "timeout"} if call_.instructions == "fail" else {})}
+
+        session._run_reviewer = run
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [
+            {"agent": "a", "instructions": "fail", "paths": ["src/rules.py"]}, {"agent": "a", "instructions": "ok", "paths": ["src/extra.py"]}]})
+        self.assertEqual(session.read_by()["a"], {"src/extra.py"})
+
+    def test_two_reviewers_read_what_does_not_fit_one(self) -> None:
+        session = self.session(max_diff_chars=330)
+        session._in_review = ("src/rules.py", "src/extra.py")
+        session._run_reviewer = lambda run, tools, seconds: (
+            tools.reader.call("diff", {"paths": list(run.paths)}), {"agent": run.agent, "summary": "s", "findings": []})[1]
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
+        self.assertNotEqual(review_tools.unread(session._in_review, session.coverage), [])
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [
+            {"agent": agent, "instructions": "i", "paths": [path]} for agent, path in (("a", "src/rules.py"), ("b", "src/extra.py"))]})
+        self.assertEqual(review_tools.unread(session._in_review, session.coverage), [])
 
     def test_results_of_an_earlier_attempt_use_up_no_call(self) -> None:
         session = self.session(max_runs=1, kept=[{"agent": "a", "summary": "kept", "findings": []}])

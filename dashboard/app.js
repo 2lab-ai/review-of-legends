@@ -417,7 +417,7 @@ const refreshers = {
   // Re-read the policy in effect (draft kept) once it is held at all.
   settings: createCoalescer(() => (state.settings.loaded ? loadSettings({ keepDraft: true }) : null)),
   agents: createCoalescer(() => (state.agents.loaded ? loadAgentSettings({ keepDrafts: true }) : null)),
-  orchestrator: createCoalescer(() => (state.orchestrator.loaded ? loadOrchestrator({ keepDraft: true }) : null)),
+  orchestrator: createCoalescer(() => (state.orchestrator.loaded || state.orchestrator.loading ? loadOrchestrator({ keepDraft: true }) : null)),
   limits: limitsRefresher,
   repositories: createCoalescer(() => (state.repositories.loaded ? loadRepositorySettings() : null)),
   // Also while the first load runs: the change it announces may postdate that read.

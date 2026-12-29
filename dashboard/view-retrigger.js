@@ -187,7 +187,7 @@ export function renderRetrigger({
     el('section', { class: `retry retry--${copy.tone}`, 'aria-labelledby': 'retrigger-panel-heading' }, [
       el('h2', { class: 'retry__heading', id: 'retrigger-panel-heading', text: copy.heading }),
       el('ul', { class: 'retry__scope' }, [
-        el('li', { text: 'A re-run reviews the current head again with every agent and posts a new review, a new executive summary and the commit statuses, even though the head may already carry a review.' }),
+        el('li', { text: 'A re-run reviews the current head from scratch: no earlier result is reused, and the orchestrator chooses again which reviewers to call. It posts a new review, a new executive summary and the commit statuses, even though the head may already carry a review.' }),
         el('li', { text: 'The visual outline is drafted again and the existing outline comment is updated in place.' }),
         el('li', { text: 'The server refuses the request when the pull request moved to a newer commit, is closed or a draft, when a review of it is already queued or running, or when the previous attempt\'s review outcome is unknown.' }),
       ]),

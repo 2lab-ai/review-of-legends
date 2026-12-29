@@ -492,10 +492,15 @@ def find_quote(text: str, quote: str) -> Optional[int]:
     return None
 
 
+def _bare(text: str) -> str:
+    """``text`` without the line numbers or the diff's marks that were copied along, spacing aside."""
+    return _squeeze(_DIFF_MARK.sub("", _LINE_NUMBER.sub("", text)))
+
+
 def _within(quote: str, code: Any) -> bool:
-    """Whether ``quote`` says nothing but what ``code`` already says, spacing aside."""
-    wanted = _squeeze(_DIFF_MARK.sub("", _LINE_NUMBER.sub("", quote)))
-    return isinstance(code, str) and bool(wanted) and wanted in _squeeze(code)
+    """Whether ``quote`` says nothing but what ``code`` already says; either may be a piece of the diff."""
+    wanted = _bare(quote)
+    return isinstance(code, str) and bool(wanted) and (wanted in _squeeze(code) or wanted in _bare(code))
 
 
 def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple[Place, ...]:
@@ -602,6 +607,9 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
             if not _text(own[0]) or not _evidence(item.get("evidence"), lookup, own):
                 problem = (f"{place} is a P{priority} no reviewer raised as one: it needs existing_code, and evidence that is in "
                            "the repository and outside those lines, as whole lines exactly as read_file or diff showed them")
+            elif covered:
+                note = (f"Raised by {', '.join(dict.fromkeys(source.agent for source in covered))} with a lower priority; "
+                        f"a P{priority} after the orchestrator's check in the code.")
         elif priority <= 1 and not _evidence(item.get("evidence"), lookup):
             problem = (f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
                        "exactly as read_file or diff showed them")
@@ -737,16 +745,20 @@ def results_after(
 
     Each finding goes to one of the agents that raised it: a required one if
     there is any (its P0/P1 must fail the merge check), else the first source's.
-    A finding no reviewer raised goes to the orchestrator's own result.
+    A finding no reviewer raised goes to the orchestrator's own result, and so
+    does a P0/P1 no reviewer raised as one: that is the orchestrator's word, and
+    counts in the merge check as such.
     """
     needed = frozenset(required)
     merged = {str(result.get("agent", "unknown")): {**result, "findings": []} for result in merge_runs(results)}
     own: Dict[str, Any] = {"agent": ID, "summary": report.summary, "findings": []}
     for finding in report.findings:
         agents = [raised[source].agent for source in finding.get("sources") or [] if source in raised]
+        blocks = finding.get("severity") == "high" or finding.get("priority") in (0, 1)
+        raised_as_one = any(raised[source].blocking for source in finding.get("sources") or [] if source in raised)
         lead = next((agent for agent in agents if agent in needed), agents[0] if agents else ID)
-        merged.get(lead, own)["findings"].append(finding)
-        if finding.get("severity") == "high" or finding.get("priority") in (0, 1):
+        merged.get(ID if blocks and not raised_as_one else lead, own)["findings"].append(finding)
+        if blocks:
             for agent in agents:
                 merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
     return [*merged.values(), own]

@@ -85,6 +85,8 @@ def everyone_reviews() -> None:
     _patches.append((
         mock.patch.object(svc, "open_change", lambda *args: NoChange()),
         mock.patch.object(svc, "run_orchestrator", call_everyone),
+        # There is no clone to compare GitHub's list with.
+        mock.patch.object(review_tools, "differing", lambda *args: frozenset()),
     ))
     for patch in _patches[-1]:
         patch.start()

@@ -139,6 +139,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+#: The tool server is on this host: a proxy from the environment would get the bearer token of a live review.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def check_base_url(base_url: str) -> None:
@@ -441,17 +443,21 @@ class McpTools:
 
     A small client of MCP's Streamable HTTP transport: JSON-RPC over POST with
     plain JSON answers, which is what the review's server speaks. The file is
-    a ``mcpServers`` one that names that one server.
+    a ``mcpServers`` one that names that one server, or none (``url`` is then
+    empty): a run without tools.
     """
 
     def __init__(self, path: str) -> None:
         try:
-            (server,) = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"].values()
-            self.url, self.headers = str(server["url"]), dict(server.get("headers") or {})
+            servers = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"]
+            self.url, self.headers = "", {}
+            if servers:
+                (server,) = servers.values()
+                self.url, self.headers = str(server["url"]), dict(server.get("headers") or {})
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RunnerError(f"--mcp-config is no mcpServers file with one server: {type(exc).__name__}") from exc
         parts = urllib.parse.urlsplit(self.url)
-        if parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS:
+        if self.url and (parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS):
             raise RunnerError("--mcp-config names a server that is not on this host")
         self.definitions: list = []
         self._ids = 0
@@ -463,7 +469,7 @@ class McpTools:
             "mcp-protocol-version": MCP_PROTOCOL_VERSION, **self.headers,
         })
         try:
-            with _OPENER.open(request, timeout=max(timeout, 1.0)) as response:
+            with _LOCAL_OPENER.open(request, timeout=max(timeout, 1.0)) as response:
                 raw = response.read()
             body = json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -664,6 +670,8 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     # nudge must be timed from the nudge, not from the reply before it.
     request_started = [0.0]
     tools = McpTools(args.mcp_config) if getattr(args, "mcp_config", "") else None
+    if tools is not None and not tools.url:
+        tools = None
     # The conversation of the attempt in flight (tools only), for its nudge.
     talk: list = []
 

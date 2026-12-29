@@ -2017,7 +2017,8 @@ def create_app(
         in_config = svc.resolve_orchestrator(config)
         payload = {
             "model": chosen["model"], "effort": chosen["effort"], "source": chosen["source"],
-            "config": {"model": in_config["model"], "effort": in_config["effort"]},
+            # A config that cannot be read may say anything: unknown, not the built-in value.
+            "config": None if config_error else {"model": in_config["model"], "effort": in_config["effort"]},
             **_attribution(stored if chosen["source"] == "dashboard" else None),
         }  # type: Dict[str, Any]
         if config_error:

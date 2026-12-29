@@ -84,6 +84,12 @@ describe('the rendered section', () => {
     assert.match(fromDashboard.textContent, /set on this dashboard by admin@company\.example/);
   });
 
+  it('shows the effort that Save would send, also one the catalog does not list for the model', () => {
+    const section = render({ ...DASHBOARD, model: 'grok-4.7', effort: 'xhigh' });
+    const chosen = findById(section, 'orchestrator-effort').childNodes.filter((option) => option.selected);
+    assert.deepEqual(chosen.map((option) => option.textContent), ['xhigh (not listed for this model)']);
+  });
+
   it('shows a viewer what is in effect and no control', () => {
     const section = render(DASHBOARD, { readOnly: true });
     assert.match(section.textContent, /astra \(now gpt-6\.3-astra\[1m\]\) · xhigh/);
@@ -140,12 +146,32 @@ describe('the requests', () => {
     assert.equal(model.saving, false);
   });
 
-  it('keeps what is typed when another tab changed a setting', async () => {
-    const { model, handlers } = harness(() => DASHBOARD);
+  it('keeps what is typed when another tab changed a setting, and follows it in what is not', async () => {
+    let inEffect = CONFIG;
+    const { model, handlers } = harness(() => inEffect);
     await handlers.loadOrchestrator();
     handlers.editOrchestrator({ effort: 'low' });
+    inEffect = DASHBOARD;
     await handlers.loadOrchestrator({ keepDraft: true });
-    assert.equal(model.draft.effort, 'low');
+    assert.deepEqual(model.draft, { model: 'astra', effort: 'low' }, 'saving must not put the old model back');
+  });
+
+  it('asks again when a refresh comes while an older answer is on its way', async () => {
+    const answers = [CONFIG, DASHBOARD];
+    let release;
+    const first = new Promise((resolve) => { release = resolve; });
+    const { model, calls, handlers } = harness(async () => {
+      const answer = answers.shift();
+      if (answer === CONFIG) await first;
+      return answer;
+    });
+    const loading = handlers.loadOrchestrator();
+    await handlers.loadOrchestrator({ keepDraft: true });
+    release();
+    await loading;
+    assert.equal(calls.length, 2);
+    assert.equal(model.setting.model, 'astra');
+    assert.deepEqual(model.draft, { model: 'astra', effort: 'xhigh' });
   });
 
   it('writes with the CSRF guard', async () => {
