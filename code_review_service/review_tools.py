@@ -752,6 +752,17 @@ def _whole(value: Any, default: int) -> int:
         return default
 
 
+def matching(glob: str, files: Iterable[str]) -> List[str]:
+    """The ``files`` a glob stands for; none for text that is no glob."""
+    if not any(char in glob for char in "*?[{"):
+        return []
+    try:
+        wanted = _glob(glob)
+    except (ToolError, re.error):
+        return []
+    return [path for path in files if wanted.fullmatch(path)]
+
+
 def unread(files: Iterable[str], coverage: Coverage) -> List[str]:
     """The ``files`` no reader opened in full, in order."""
     seen = coverage.read()

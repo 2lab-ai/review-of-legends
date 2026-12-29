@@ -532,6 +532,27 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(ask("open", "src/rules.py", "README.md"), ["a.6"], "it was asked about every file")
         self.assertEqual(ask("open"), [])
 
+    def test_a_glob_in_an_assignment_stands_for_its_files(self) -> None:
+        session = self.session()
+        session._in_review = ("src/rules.py", "src/extra.py", "README.md")
+        session._run_reviewer = lambda run, tools, seconds: (
+            tools.reader.call("diff", {"paths": ["src/rules.py"]}), {"agent": run.agent, "summary": "s", "findings": []})[1]
+        text, _ = session.call(orc.RUN_REVIEWERS, {"reviewers": [
+            {"agent": "a", "instructions": "i", "paths": ["src/*.py", "src/rules.py", "other/*.py"]}]})
+        self.assertEqual(session.runs[0].paths, ("src/rules.py", "src/extra.py", "other/*.py"))
+        self.assertIn('"did_not_open_in_full": [\n   "src/extra.py"\n  ]', text)
+
+    def test_a_reviewer_that_cannot_start_any_more_has_failed_and_is_not_waited_for(self) -> None:
+        session = self.session()
+        session._one(late := session._new_run("a"), time.monotonic() + review_session.MIN_REVIEWER_SECONDS - 5)
+        self.assertEqual((late.failed, self.ran), (True, []))
+        with mock.patch.object(session._pool, "submit", side_effect=RuntimeError("can't start new thread")):
+            text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "b", "instructions": "i"}]})
+        self.assertFalse(failed)
+        self.assertIn("could not be started", text)
+        session.call("diff", {})
+        self.assertNotIn("still at work", session.call(orc.SUBMIT_REPORT, report()[1])[0])
+
     def test_a_repository_that_cannot_be_read_just_now_settles_nothing(self) -> None:
         session = self.session()
         session.call("diff", {})

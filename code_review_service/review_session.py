@@ -296,17 +296,30 @@ class ReviewSession:
             runs = [
                 self._new_run(
                     item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS],
-                    [review_tools.plain_path(str(path)) for path in item.get("paths") or []][: review_tools.MAX_DIFF_PATHS],
+                    self._files_of(item.get("paths") or [])[: review_tools.MAX_DIFF_PATHS],
                 ) for item in asked
             ]
         self._tell(runs)
-        futures = {self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS): run for run in runs}
+        futures = {}
+        for run in runs:
+            try:
+                futures[self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS)] = run
+            except RuntimeError as exc:  # no thread to be had: without a result it would count as still at work
+                self._finish(run, _not_run(run, f"it could not be started: {exc}"))
         for future in concurrent.futures.as_completed(futures):
             future.result()
             self._tell([futures[future]])
         answer = orchestrator.raised_json(map(self._answer, runs))
         note = self._unread_note()
         return (f"{answer}\n\n{note}" if note else answer), False
+
+    def _files_of(self, paths: Sequence[Any]) -> List[str]:
+        """The files an assignment names, a glob as the files under review it stands for: only a file can be found unopened."""
+        found: List[str] = []
+        for path in (review_tools.plain_path(str(path)) for path in paths):
+            matched = [] if path in self._in_review else review_tools.matching(path, self._in_review)
+            found += matched or [path]
+        return list(dict.fromkeys(found))
 
     def _tell(self, runs: Sequence[Run]) -> None:
         """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""
@@ -319,6 +332,8 @@ class ReviewSession:
                 self._log(f"WARNING showing the reviewers' progress failed: {type(exc).__name__}: {exc}")
 
     def _one(self, run: Run, end: float) -> None:
+        if end - time.monotonic() < MIN_REVIEWER_SECONDS:  # it waited for the ones before it
+            return self._finish(run, _not_run(run, "no time was left when its turn came"))
         connection = None
         try:
             connection = self.connect_reader(run.name)
@@ -400,6 +415,10 @@ class ReviewSession:
             for run in self.runs:
                 found[run.agent] = found.get(run.agent, frozenset()) | self.coverage.read_by(run.name)
         return found
+
+
+def _not_run(run: Run, why: str) -> Dict[str, Any]:
+    return {"agent": run.agent, "summary": f"the reviewer did not run: {why}", "findings": [], "error": why}
 
 
 def _clip(value: Any) -> Any:

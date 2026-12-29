@@ -195,7 +195,7 @@ class RunnerTest(_Case):
             path = Path(tmp) / "mcp.json"
             path.write_text(json.dumps({"mcpServers": {"review": {"url": "http://127.0.0.1:1/mcp"}}}), encoding="utf-8")
             tools = llm_runner.McpTools(str(path))
-        tools._server_of = {"submit_report": tools.servers[0]}
+        tools.definitions = [{"name": "submit_report"}]
         for answer in ({}, {"result": None}, {"result": {}}, {"result": {"content": "ok"}}):
             with self.subTest(answer=answer), mock.patch.object(tools, "_post", return_value=answer):
                 self.assertTrue(tools.call("submit_report", {}, 1)[1])

@@ -437,33 +437,30 @@ def _add_usage(total: dict, usage: dict | None) -> dict:
 
 
 class McpTools:
-    """The tools of the MCP servers in ``--mcp-config``, as the model sees and calls them.
+    """The tools of the MCP server in ``--mcp-config``, as the model sees and calls them.
 
     A small client of MCP's Streamable HTTP transport: JSON-RPC over POST with
     plain JSON answers, which is what the review's server speaks. The file is
-    the standard ``mcpServers`` one, so it may name more than one server.
+    a ``mcpServers`` one that names that one server.
     """
 
     def __init__(self, path: str) -> None:
         try:
-            servers = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"]
-            self.servers = [(str(server["url"]), dict(server.get("headers") or {})) for server in servers.values()]
+            (server,) = json.loads(Path(path).read_text(encoding="utf-8"))["mcpServers"].values()
+            self.url, self.headers = str(server["url"]), dict(server.get("headers") or {})
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise RunnerError(f"--mcp-config is no mcpServers file: {type(exc).__name__}") from exc
-        for url, _ in self.servers:
-            parts = urllib.parse.urlsplit(url)
-            if parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS:
-                raise RunnerError("--mcp-config names a server that is not on this host")
+            raise RunnerError(f"--mcp-config is no mcpServers file with one server: {type(exc).__name__}") from exc
+        parts = urllib.parse.urlsplit(self.url)
+        if parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS:
+            raise RunnerError("--mcp-config names a server that is not on this host")
         self.definitions: list = []
-        self._server_of: dict = {}
         self._ids = 0
         self.calls = 0
 
-    def _post(self, server: tuple, message: dict, timeout: float) -> dict:
-        url, headers = server
-        request = urllib.request.Request(url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
+    def _post(self, message: dict, timeout: float) -> dict:
+        request = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
             "content-type": "application/json", "accept": "application/json, text/event-stream",
-            "mcp-protocol-version": MCP_PROTOCOL_VERSION, **headers,
+            "mcp-protocol-version": MCP_PROTOCOL_VERSION, **self.headers,
         })
         try:
             with _OPENER.open(request, timeout=max(timeout, 1.0)) as response:
@@ -475,38 +472,34 @@ class McpTools:
             raise RunnerError(f"the tool server could not be reached: {exc}") from exc
         return body if isinstance(body, dict) else {}
 
-    def _request(self, server: tuple, method: str, params: dict, timeout: float) -> dict:
+    def _request(self, method: str, params: dict, timeout: float) -> dict:
         self._ids += 1
-        return self._post(server, {"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}, timeout)
+        return self._post({"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}, timeout)
 
     def start(self) -> None:
         """A new conversation: the server gives it a reading budget of its own."""
-        self.definitions, self._server_of, self.calls = [], {}, 0
-        for server in self.servers:
-            opened = self._request(server, "initialize", {
-                "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
-                "clientInfo": {"name": "llm_runner", "version": str(META_SCHEMA)},
-            }, MCP_CONNECT_SECONDS)
-            if "result" not in opened:
-                raise RunnerError("the tool server refused the connection")
-            self._post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"}, MCP_CONNECT_SECONDS)
-            listed = self._request(server, "tools/list", {}, MCP_CONNECT_SECONDS).get("result") or {}
-            for tool in listed.get("tools") or []:
-                self._server_of[tool["name"]] = server
-                self.definitions.append({
-                    "name": tool["name"], "description": tool.get("description", ""),
-                    "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
-                })
+        self.calls = 0
+        opened = self._request("initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "llm_runner", "version": str(META_SCHEMA)},
+        }, MCP_CONNECT_SECONDS)
+        if "result" not in opened:
+            raise RunnerError("the tool server refused the connection")
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, MCP_CONNECT_SECONDS)
+        listed = self._request("tools/list", {}, MCP_CONNECT_SECONDS).get("result") or {}
+        self.definitions = [{
+            "name": tool["name"], "description": tool.get("description", ""),
+            "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
+        } for tool in listed.get("tools") or []]
         if not self.definitions:
             raise RunnerError("the tool server offers no tools")
 
     def call(self, name: object, arguments: object, timeout: float) -> tuple[str, bool]:
         """``(result text, is_error)``. RunnerError only when the server itself is gone."""
         self.calls += 1
-        server = self._server_of.get(name)
-        if server is None:
+        if not any(tool["name"] == name for tool in self.definitions):
             return f"there is no tool {str(name)[:60]!r}", True
-        answer = self._request(server, "tools/call", {"name": name, "arguments": arguments or {}}, timeout)
+        answer = self._request("tools/call", {"name": name, "arguments": arguments or {}}, timeout)
         if "error" in answer:
             return str((answer["error"] or {}).get("message") or "the tool failed"), True
         result = answer.get("result")
@@ -576,9 +569,10 @@ def converse(
             messages.append({"role": "assistant", "content": text})
             messages.append({"role": "user", "content": FINAL_TOOL_NUDGE.format(name=final)})
             continue
-        spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
         results = []
         for use in tool_uses({"stop_reason": "tool_use", "content": turn["content"]}):
+            # Asked again before each call: the ones before it may have taken long.
+            spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
             if spent and use.get("name") != final:
                 result, failed = (FINAL_TOOL_ONLY.format(name=final) if final else TOOLS_SPENT), True
             else:
