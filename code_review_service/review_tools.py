@@ -41,7 +41,7 @@ SIDES = (AFTER, BEFORE)
 MAX_READ_LINES = 600
 MAX_LINE_CHARS = 400
 #: A diff line is what is under review: far longer than a context line before it is cut.
-MAX_DIFF_LINE_CHARS = 2000
+MAX_DIFF_LINE_CHARS = 20000
 MAX_RESULT_CHARS = 30000
 MAX_DIFF_RESULT_CHARS = 60000
 MAX_CONTEXT_LINES = 60
@@ -55,6 +55,9 @@ MAX_DIFF_PATHS = 200
 MAX_GLOB_WILDCARDS = 12
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 MAX_GIT_BYTES = 16 * 1024 * 1024
+#: More than any conversation may open, and a bound on the lines one diff is held as.
+MAX_DIFF_BYTES = 4 * 1024 * 1024
+LINE_OVERHEAD = 60  # bytes a line takes in memory besides its text
 GIT_TIMEOUT_SECONDS = 30
 #: What one conversation may read besides diffs; the diffs have their own limit (max_diff_chars).
 MAX_READ_CHARS = 600000
@@ -182,6 +185,14 @@ def _clip(line: str, limit: int = MAX_LINE_CHARS) -> str:
     return line if len(line) <= limit else line[:limit] + " …[line cut]"
 
 
+def plain_path(path: str) -> str:
+    """The one spelling of a path that the tools go by: without spaces around it and without a leading ``./``."""
+    path = path.strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
 def _lines(text: str) -> List[str]:
     """Lines as git and GitHub count them: a form feed or U+2028 ends none (str.splitlines would)."""
     return [line.removesuffix("\r") for line in text.removesuffix("\n").split("\n")] if text else []
@@ -299,30 +310,48 @@ class Change:
             if key in self._diffs:
                 self._diffs.move_to_end(key)
                 return self._diffs[key]
-        names = [name for name in dict.fromkeys((item.path, item.old_path)) if name]
-        # A name also stands for everything below it: where a directory took a file's place, the diff of
-        # the file would bring along what is in there, a secret path included.
-        names = [f":(literal){name}" for name in names] + [f":(exclude,literal){name}/" for name in names]
         # .gitattributes of the pull request can call a text file binary, which would hide its change here.
         as_text = ["--text"] if item.added is None and self._is_text(item) else []
         code, data, cut = self.git([
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", *as_text, f"-U{context}",
-            self.commits[BEFORE], self.commits[AFTER], "--", *names,
-        ])
+            self.commits[BEFORE], self.commits[AFTER], "--", *self._only(item),
+        ], limit=MAX_DIFF_BYTES)
         if cut:
-            raise ToolError(f"the diff of {item.path} is larger than {MAX_GIT_BYTES} bytes; read parts of the file instead")
+            raise ToolError(f"the diff of {item.path} is larger than {MAX_DIFF_BYTES} bytes; read parts of the file instead")
         if code != 0:
             raise ToolError(f"git could not diff {item.path}")
         lines = _lines(data.decode("utf-8", errors="replace"))
-        size = sum(map(len, lines))
+        size = _held(lines)
         with self._lock:
             if key not in self._diffs:
                 self._diffs[key] = lines
                 self._diff_chars += size
             while self._diff_chars > MAX_DIFF_CACHE_CHARS and len(self._diffs) > 1:
                 _, old_lines = self._diffs.popitem(last=False)
-                self._diff_chars -= sum(map(len, old_lines))
+                self._diff_chars -= _held(old_lines)
         return lines
+
+    def _only(self, item: ChangedFile) -> List[str]:
+        """The pathspecs of this file alone.
+
+        A name also stands for everything below it: where a directory took a
+        file's place, the diff of the file would bring along what is in there,
+        a secret path included. A file moved into a directory of its own name
+        ("tool" to "tool/main.py") is below one of its names itself, so there
+        the others are named one by one.
+        """
+        names = [name for name in dict.fromkeys((item.path, item.old_path)) if name]
+        only = [f":(literal){name}" for name in names]
+        for name in names:
+            below = f"{name}/"
+            if not any(other.startswith(below) for other in names):
+                only.append(f":(exclude,literal){below}")
+                continue
+            others = {path for file in self.files() for path in (file.path, file.old_path) if path.startswith(below)} - set(names)
+            if len(others) > MAX_CHANGED_LISTED:
+                raise ToolError(f"too many files changed below {name}; read {item.path} with read_file instead")
+            only += [f":(exclude,literal){other}" for other in sorted(others)]
+        return only
 
     def _is_text(self, item: ChangedFile) -> bool:
         for side, path in ((BEFORE, item.old_path or item.path), (AFTER, item.path)):
@@ -334,9 +363,7 @@ class Change:
     # ----------------------------------------------------------- repository
     def file_text(self, path: str, side: str = AFTER) -> str:
         """The text of ``path`` on ``side``. ToolError when it is secret, missing, binary or too large."""
-        path = str(path).strip()
-        while path.startswith("./"):
-            path = path[2:]
+        path = plain_path(str(path))
         if "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
             # Git resolves "src/../x" and "src//x" itself: one file, one spelling, and the secret check reads that one.
             raise ToolError("give a plain path from the repository root")
@@ -436,11 +463,12 @@ class Reader:
 
     def reset(self) -> None:
         """A new conversation: another model, that has seen nothing of what the one before it opened."""
-        self.diff_left = self.max_diff_chars
-        self.read_left = self.max_read_chars
-        self.opened = 0  # calls that showed a changed file
-        self._shown: List[Tuple[Any, ...]] = []  # what the call at hand showed, for the coverage
-        self.coverage.forget(self.who)
+        with self._lock:  # a call of the one before may still be at work: what it shows must not count for this one
+            self.diff_left = self.max_diff_chars
+            self.read_left = self.max_read_chars
+            self.opened = 0  # calls that showed a changed file
+            self._shown: List[Tuple[Any, ...]] = []  # what the call at hand showed, for the coverage
+            self.coverage.forget(self.who)
 
     def call(self, name: Any, args: Any) -> Tuple[str, bool]:
         """``(result text, is_error)`` for one tool call; never raises for what the model sent."""
@@ -548,7 +576,8 @@ class Reader:
             if last >= first:
                 self._shown.append((item, context, first, last, len(lines)))
             if last < len(lines):
-                out.append(f"[lines {start}-{last} of the {len(lines)} of this diff; go on with paths [\"{item.path}\"] "
+                same = f", context_lines {context}" if context != DEFAULT_CONTEXT_LINES else ""  # the lines are counted with it
+                out.append(f"[lines {start}-{last} of the {len(lines)} of this diff; go on with paths [\"{item.path}\"]{same} "
                            f"and start_line {last + 1}]")
         if left:
             names = ", ".join(left[:50]) + (f" and {len(left) - 50} more" if len(left) > 50 else "")
@@ -571,9 +600,7 @@ class Reader:
             raise ToolError(f"paths is a list of at most {MAX_DIFF_PATHS} paths")
         found: Dict[str, ChangedFile] = {}
         for path in paths:
-            name = path.strip()
-            while name.startswith("./"):
-                name = name[2:]
+            name = plain_path(path)
             matched = [item for item in files if name in (item.path, item.old_path)]
             if not matched and any(char in name for char in "*?[{"):
                 wanted = _glob(name)
@@ -590,6 +617,7 @@ class Reader:
         path, side = args.get("path"), _side(args)
         if not isinstance(path, str):
             raise ToolError("read_file needs a path")
+        path = plain_path(path)
         lines = _lines(self.change.file_text(path, side))
         start = max(1, _whole(args.get("start_line"), 1))
         end = min(len(lines), _whole(args.get("end_line"), len(lines)), start + MAX_READ_LINES - 1)
@@ -618,7 +646,6 @@ class Reader:
 
     def _note_change_read(self, path: str, side: str, start: int, last: int, lines: List[str]) -> None:
         """Reading a changed file opens the change; an added (or removed) one read to the end is its whole diff."""
-        path = path.strip()
         item = next((item for item in self.change.files() if path in (item.path, item.old_path)), None)
         if item is None:
             return
@@ -686,6 +713,11 @@ class Reader:
         if len(found) > len(shown):
             shown = shown + [f"[{len(found)} files, {len(shown)} shown]"]
         return "\n".join(shown)
+
+
+def _held(lines: List[str]) -> int:
+    """About what these lines take in memory: a file of very short lines is mostly overhead."""
+    return sum(map(len, lines)) + LINE_OVERHEAD * len(lines)
 
 
 def _secret(item: ChangedFile) -> bool:

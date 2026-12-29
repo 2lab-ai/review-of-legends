@@ -191,17 +191,22 @@ class ReviewSession:
         return self._max_runs - sum(1 for run in self.runs if not run.reused)
 
     def failed_runs(self) -> List[Run]:
-        """The runs that failed and that no later call of the same reviewer made up for.
+        """The runs that failed and whose files no later call of the same reviewer answered for.
 
-        One that answered beside it had another assignment: it does not count.
+        One that answered beside it, or later on other files, had another assignment.
         """
-        with self._lock:
-            return [
-                run for run in self.runs
-                if run.failed and not any(
-                    other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
-                    for other in self.runs)
+        def repeated(run: Run) -> bool:
+            later = [
+                other for other in self.runs
+                if other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
             ]
+            # A call without paths is about the whole change.
+            asked = set(run.paths or self._in_review)
+            return any(not other.paths for other in later) or bool(later) and asked <= {
+                path for other in later for path in other.paths}
+
+        with self._lock:
+            return [run for run in self.runs if run.failed and not repeated(run)]
 
     def _unread(self) -> List[str]:
         return review_tools.unread(self._in_review, self.coverage)
@@ -217,7 +222,7 @@ class ReviewSession:
     def _new_run(self, agent: str, instructions: str = "", paths: Sequence[str] = ()) -> Run:
         with self._lock:
             number = 1 + sum(1 for run in self.runs if run.agent == agent)
-            run = Run(agent if number == 1 else f"{agent}.{number}", agent, instructions, tuple(paths))
+            run = Run(agent if number == 1 else f"{agent}.{number}", agent, instructions, tuple(paths), self._batches)
             self.runs.append(run)
             return run
 
@@ -254,15 +259,13 @@ class ReviewSession:
             seconds = self._deadline - time.monotonic() - REPORT_RESERVE_SECONDS
             if seconds < MIN_REVIEWER_SECONDS:
                 return "there is no time left to run reviewers: check what you have and submit the report", True
+            self._batches += 1
             runs = [
                 self._new_run(
                     item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS],
-                    [str(path) for path in item.get("paths") or []][: review_tools.MAX_DIFF_PATHS],
+                    [review_tools.plain_path(str(path)) for path in item.get("paths") or []][: review_tools.MAX_DIFF_PATHS],
                 ) for item in asked
             ]
-            self._batches += 1
-            for run in runs:
-                run.batch = self._batches
         self._tell(runs)
         futures = {self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS): run for run in runs}
         for future in concurrent.futures.as_completed(futures):
@@ -317,8 +320,10 @@ class ReviewSession:
                 self._told_failed = True
                 problems = problems + [
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
-                    "again or do it yourself, then submit again. The review will say which reviewer did not finish"]
-            if problems and self.repairs < orchestrator.MAX_REPAIRS:
+                    "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
+                    "not finish"]
+            # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
+            if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):
                 self.repairs += 1
                 return orchestrator.repair_message(problems), True
             if problems:

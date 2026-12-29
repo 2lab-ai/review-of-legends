@@ -71,8 +71,12 @@ WHY = {
 WHY_BLOCKING = (WRONG, BY_DESIGN)
 LOWERED = "lowered"
 UNPROVEN = "unproven"
+MERGED = "merged"
 #: What became of a finding that was not taken over as raised.
-SAID = {**WHY, LOWERED: "posted with a lower priority", UNPROVEN: "not proven"}
+SAID = {**WHY, LOWERED: "posted with a lower priority", UNPROVEN: "not proven", MERGED: "merged into a finding on another file"}
+
+#: Where a quote stands: path, line, side ("after" or "before" the change).
+Place = Tuple[str, int, str]
 
 _EVIDENCE = {
     "type": "array",
@@ -320,7 +324,9 @@ def render_reviewer_prompt(
     ]
     task = assignment.strip()
     if paths:
-        task += "\n\nOpen the whole diff of these files:\n" + "\n".join(f"- {path}" for path in paths)
+        # A git path may hold line breaks: written out, the rest of it would read as part of the assignment.
+        task += "\n\nOpen the whole diff of these files:\n" + "\n".join(
+            f"- {path if path.isprintable() else json.dumps(path)}" for path in paths)
     if task.strip():
         blocks.append(f"Your assignment from the orchestrator:\n{task.strip()}")
     blocks.append(rules_block(repository_rules))
@@ -417,7 +423,7 @@ class Left:
     raised: Raised
     why: str
     reason: str
-    evidence: Tuple[Tuple[str, int], ...] = ()
+    evidence: Tuple[Place, ...] = ()
 
 
 @dataclasses.dataclass
@@ -431,6 +437,10 @@ class Report:
     as_raised: List[str] = dataclasses.field(default_factory=list)
     #: The raised P0/P1 that the report posts with a lower priority.
     lowered: List[Left] = dataclasses.field(default_factory=list)
+    #: Raised findings posted as part of one on another file: often one cause, but the reader can check.
+    merged: List[Left] = dataclasses.field(default_factory=list)
+    #: Whether the answer was a report at all. One that never was says nothing about the change.
+    usable: bool = True
 
     def softened(self) -> bool:
         """Whether a raised P0/P1 was lowered or left out: such a head is not approved automatically."""
@@ -480,9 +490,9 @@ def _within(quote: str, code: Any) -> bool:
     return isinstance(code, str) and bool(wanted) and wanted in _squeeze(code)
 
 
-def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple[Tuple[str, int], ...]:
+def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple[Place, ...]:
     """The places of the quotes that are really there; a quote of ``not_from`` (the finding's own code) is none."""
-    found: List[Tuple[str, int]] = []
+    found: List[Place] = []
     for item in (given if isinstance(given, list) else [])[:MAX_EVIDENCE]:
         if not isinstance(item, dict):
             continue
@@ -491,8 +501,8 @@ def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple
             continue
         side = "before" if item.get("side") == "before" else "after"
         line = lookup(path, side, quote)
-        if line is not None and (path, line) not in found:
-            found.append((path, line))
+        if line is not None and (path, line, side) not in found:
+            found.append((path, line, side))
     return tuple(found)
 
 
@@ -531,7 +541,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
     listed = answer.get("findings")
     if not isinstance(listed, list):
         problems.append("findings must be a list")
-        listed = []
+        listed, report.usable = [], False
     for number, item in enumerate(listed, start=1):
         place = f"findings[{number}]"
         if not isinstance(item, dict):
@@ -552,6 +562,8 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                 continue  # its sources stay as raised
         sources = item.get("sources") if isinstance(item.get("sources"), list) else []
         covered = [found for found in (take(source, place) for source in dict.fromkeys(map(str, sources))) if found]
+        if not covered and any(source in settled for source in map(str, sources)):
+            continue  # it says again what an earlier one of the list already says
         assert priority is not None
         worst = min((source.priority if source.priority is not None else 1 for source in covered if source.blocking), default=None)
         note = problem = ""
@@ -580,13 +592,15 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
             continue  # its sources stay as raised
         for source in covered:
             settled[source.id] = place
+            if _path_of(source.raw) not in ("", path):
+                report.merged.append(Left(source, MERGED, title))
         report.findings.append(_posted(
             item, path, priority, title, body, scenario, note, covered,
         ))
     left = answer.get("not_posted")
     if not isinstance(left, list):
         problems.append("not_posted must be a list")
-        left = []
+        left, report.usable = [], False
     for number, item in enumerate(left, start=1):
         place = f"not_posted[{number}]"
         if not isinstance(item, dict):
@@ -627,6 +641,10 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
     return report, problems
 
 
+def _path_of(raw: Mapping[str, Any]) -> str:
+    return _text(raw.get("path"), 1000)
+
+
 def _posted(
     item: Dict[str, Any], path: str, priority: int, title: str, body: str, scenario: str, note: str,
     covered: Sequence[Raised],
@@ -644,10 +662,13 @@ def _posted(
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         known = [source.raw.get("confidence") for source in covered]
         confidence = max((value for value in known if isinstance(value, (int, float)) and not isinstance(value, bool)), default=0.0)
+    # Without a place of its own it takes that of a finding behind it on the same file.
+    at = next((raw for raw in (item, *(source.raw for source in covered if _path_of(source.raw) == path))
+               if raw.get("existing_code") or raw.get("line")), item)
     return {
         "path": path,
-        "line": item.get("line"),
-        "existing_code": item.get("existing_code"),
+        "line": at.get("line"),
+        "existing_code": at.get("existing_code"),
         "priority": priority,
         "severity": "high" if priority <= 1 else "medium" if priority == 2 else "low",
         "title": f"[P{priority}] {title}",
@@ -709,9 +730,11 @@ def plain(text: str) -> str:
     return html.escape(text, quote=False).replace("](", "] (")
 
 
-def places(evidence: Iterable[Tuple[str, int]]) -> str:
+def places(evidence: Iterable[Place]) -> str:
     # A git path may hold line breaks, which would end the code span and start text of its own.
-    return ", ".join("`" + " ".join(path.replace("`", "'").split()) + f":{line}`" for path, line in evidence)
+    return ", ".join(
+        "`" + " ".join(path.replace("`", "'").split()) + f":{line}`" + (" before the change" if side == "before" else "")
+        for path, line, side in evidence)
 
 
 def counts_line(report: Report, raised: int, own: int) -> str:

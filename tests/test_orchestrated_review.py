@@ -223,7 +223,7 @@ class OrchestratedReviewTest(Review):
         self.assertTrue(self.review())
         self.assertEqual((self.comments, self.status()), ([], "success"))
         self.assertIn("did not take over as raised: 1 P0/P1 lowered</summary>", self.body)
-        self.assertIn("(correctness): Rules are lost — _posted with a lower priority_: A retry sends them again. (`src/rules.py:3`)", self.body)
+        self.assertIn("(correctness): Rules are lost — _posted with a lower priority_: A retry sends them again. (`src/rules.py:3` before the change)", self.body)
 
     def test_a_long_list_of_what_was_left_out_never_makes_the_body_too_long(self) -> None:
         self.reviewers["correctness"] = [{**GUARD, "title": "[P2] " + "t" * 150} for _ in range(120)]
@@ -485,6 +485,35 @@ class SessionTest(unittest.TestCase):
         text, failed = session.call(orc.SUBMIT_REPORT, report()[1])
         self.assertTrue(failed)
         self.assertIn("nobody has opened in full (1): src/rules.py", text)
+        self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
+
+    def test_a_failed_assignment_is_made_up_for_on_its_own_files_only(self) -> None:
+        session = self.session()
+
+        def run(call_, tools, seconds):
+            return {"agent": call_.agent, "summary": "s", "findings": [], **({"error": "timeout"} if call_.instructions == "fail" else {})}
+
+        session._run_reviewer = run
+
+        def ask(instructions, *paths):
+            session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": instructions, "paths": list(paths)}]})
+            return [run.name for run in session.failed_runs()]
+
+        self.assertEqual(ask("fail", "x.py", "y.py"), ["a"])
+        self.assertEqual(ask("ok", "z.py"), ["a"], "another assignment")
+        self.assertEqual(ask("ok", "x.py"), ["a"], "half of it")
+        self.assertEqual(ask("ok", "./y.py"), [])
+        self.assertEqual(ask("fail"), ["a.5"])
+        self.assertEqual(ask("ok"), [], "the whole change")
+
+    def test_an_answer_that_is_no_report_is_never_accepted(self) -> None:
+        session = self.session()
+        session.call("diff", {})
+        for _ in range(orc.MAX_REPAIRS + 3):
+            text, failed = session.call(orc.SUBMIT_REPORT, {"summary": "fine"})
+            self.assertTrue(failed)
+            self.assertIn("findings must be a list", text)
+        self.assertIsNone(session.report)
         self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
 
     def test_results_of_an_earlier_attempt_use_up_no_call(self) -> None:

@@ -6971,16 +6971,19 @@ def plain_report_text(text: str) -> str:
 def left_out_section(report: orchestrator.Report, budget: list[int]) -> list[str]:
     """A collapsed body section, within ``budget[0]`` characters: what the report does not post as it was raised.
 
-    Every finding left out and every P0/P1 lowered, the worst first, each with
-    the reason and, for a P0/P1, the lines that decided it, so an author or a
-    reviewer can disagree. None when there is nothing to list.
+    Every finding left out, every P0/P1 lowered and every one merged into a
+    finding on another file, the worst first, each with the reason and, for a
+    P0/P1, the lines that decided it, so an author or a reviewer can disagree.
+    None when there is nothing to list.
     """
     items = sorted(
-        [*report.lowered, *report.left], key=lambda item: item.raised.priority if item.raised.priority is not None else 9)
+        [*report.lowered, *report.left, *report.merged],
+        key=lambda item: item.raised.priority if item.raised.priority is not None else 9)
     if not items:
         return []
     counts = [f"{len(report.left)} not posted"] if report.left else []
     counts += [f"{len(report.lowered)} P0/P1 lowered"] if report.lowered else []
+    counts += [f"{len(report.merged)} merged across files"] if report.merged else []
     closing = "</details>"
     tail = len(closing) + 2
     budget[0] -= tail

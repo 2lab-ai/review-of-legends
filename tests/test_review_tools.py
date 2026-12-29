@@ -163,6 +163,15 @@ class ChangeTest(_Case):
         self.assertIn("+x = 1", self.ok(reader, "diff"))
         self.assertNotIn("TOKEN", self.ok(reader, "diff"))
 
+    def test_a_file_moved_into_a_directory_of_its_own_name_keeps_both_sides(self) -> None:
+        text = "".join(f"line {n}\n" for n in range(30))
+        reader = self.reader({"tool": text}, {"tool": None, "tool/main.py": text + "added\n", "tool/.env": "TOKEN=1\n", "tool/b.py": "b = 1\n"})
+        shown = self.ok(reader, "diff", paths=["tool/main.py"])
+        self.assertIn("rename to tool/main.py", shown)
+        self.assertIn("+added", shown)
+        self.assertNotIn("TOKEN", shown)
+        self.assertNotIn("b = 1", shown)
+
     def test_a_line_feed_in_a_secret_path_does_not_get_it_past_the_search(self) -> None:
         reader = self.reader({"a": "a\n"}, {"a": "a\n", ".ssh/odd\nname.txt": "PRIVATE line\n", "plain.txt": "PRIVATE too\n"})
         self.assertEqual(self.ok(reader, "search", pattern="PRIVATE"), "plain.txt:1: PRIVATE too")
@@ -241,9 +250,23 @@ class CoverageTest(_Case):
         self.assertEqual(reader.coverage.read(), {"c.txt"})
 
     def test_a_line_that_was_cut_was_not_read(self) -> None:
-        reader = self.reader({"a.js": "x\n"}, {"a.js": "y" * 5000 + "\n"})
+        reader = self.reader({"a.js": "x\n"}, {"a.js": "y" * 50000 + "\n", "b.json": "z" * 5000 + "\n"})
         self.assertIn("[line cut]", self.ok(reader, "diff", paths=["a.js"]))
-        self.assertEqual(reader.coverage.read(), frozenset())
+        self.assertNotIn("[line cut]", self.ok(reader, "diff", paths=["b.json"]))
+        self.assertEqual(reader.coverage.read(), {"b.json"})
+
+    def test_going_on_keeps_the_context_the_lines_were_counted_with(self) -> None:
+        before = "".join(f"{n:05d} " + "x" * 100 + "\n" for n in range(3000))
+        reader = self.reader({"a.txt": before}, {"a.txt": before.replace("5 x", "5 y")}, max_diff_chars=10 ** 6)
+        self.assertRegex(self.ok(reader, "diff", paths=["a.txt"], context_lines=0),
+                         r'go on with paths \["a.txt"\], context_lines 0 and start_line \d+\]$')
+
+    def test_a_diff_that_is_too_large_is_refused_and_a_leading_dot_changes_nothing(self) -> None:
+        reader = self.reader({"a": "a\n"}, {"big.txt": "ab\n" * 2000, "new.py": "x = 1\n"})
+        with mock.patch.object(rt, "MAX_DIFF_BYTES", 1000):
+            self.assertIn("larger than 1000 bytes", self.refused(reader, "diff", paths=["big.txt"]))
+        self.ok(reader, "read_file", path="./new.py")
+        self.assertEqual((reader.opened, reader.coverage.read()), (1, {"new.py"}))
 
     def test_files_that_do_not_fit_are_named_and_come_with_the_next_call(self) -> None:
         after = {f"f{n}.txt": f"{n}\n" + "z" * 79 * 400 for n in range(4)}

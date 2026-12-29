@@ -292,9 +292,11 @@ findings placed by quoted code, moved to another file, placed by line, and left 
 **In short:** one model leads each review. It opens the change, decides which reviewers to call,
 checks what they say in the code, and writes the one report that is posted.
 
-Before v1.7.0 every configured agent ran on every review, each read the same pasted diff, and what
-they said was posted as they said it. On one production release 44 of 55 P1 findings were closed as
-wrong; for about two thirds of them the answer was in code outside the diff.
+Before v1.8.0 every configured agent ran on every review, each read the same pasted diff, and what
+they said was posted as they said it (v1.7.0 looked at each P0/P1 once more). On one production release
+44 of 55 P1 findings were closed as wrong; for about two thirds of them the answer was in code outside
+the diff. The check of v1.7.0 is part of the orchestrator's work now: a `finding_check` block in the
+config has no effect any more.
 
 A review now goes like this:
 
@@ -307,8 +309,8 @@ A review now goes like this:
 4. **It hands in the report**, which the service checks before it is posted.
 
 The review body opens with its summary, whom it called and why, and how many findings were raised,
-posted and left out. A collapsed list names every finding it left out and every P0/P1 it lowered, with
-the reason.
+posted and left out. A collapsed list names every finding it left out, every P0/P1 it lowered and every
+finding it merged into one on another file, with the reason.
 
 **What the service checks.** The report is a model's answer, so these rules are code
 (`code_review_service/orchestrator.py`):
@@ -324,10 +326,11 @@ the reason.
 - What is missing or not backed by the code goes back to the orchestrator to repair, up to four times.
   After that the service settles it: a finding the report did not settle is posted as it was raised, and
   a P0/P1 that only the orchestrator reports and shows no line for is listed as *not proven*, not posted.
+  An answer that is no report at all is never accepted: the review is not posted then.
 - A report on a change nobody opened is refused. Files under review that nobody opened in full are
   pointed out once; if they stay unopened the review is partial and names them.
-- A reviewer that failed is pointed out once too, also when another run of it answered. If nobody calls it
-  again, the review says it did not finish and is not approved automatically.
+- A reviewer that failed is pointed out once too, also when another run of it answered. If it is not called
+  again on the same files, the review says it did not finish and is not approved automatically.
 
 A pull request on which it lowered or left out a P0/P1 is not approved automatically
 (*Auto-approve*): a person decides. An earlier thread is not resolved because the orchestrator left
