@@ -5,8 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -190,12 +193,69 @@ class RunnerTest(_Case):
         code, response, _, _ = self.run_runner(script, "--fallback-model", "m-2")
         self.assertEqual((code, response, self.resets), (0, "from m-2", 2))
 
+    def test_a_proxy_from_the_environment_never_sees_the_tool_server(self) -> None:
+        # In a process of its own, as the runner is: urllib reads the environment when the opener is built.
+        program = ("import sys; from code_review_service import llm_runner\n"
+                   "tools = llm_runner.McpTools(sys.argv[1]); tools.start(); print(tools.call('echo', {'text': 'a'}, 5))")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            path.write_text(self.server.client_config(self.token), encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, "-c", program, str(path)], cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+                env={"PATH": os.environ.get("PATH", ""), "http_proxy": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"})
+        self.assertEqual(done.stdout.strip(), "('echo a', False)", done.stderr[-500:])
+
+    def test_a_config_without_a_server_is_a_run_without_tools(self) -> None:
+        code, response, _, model = self.run_runner(lambda request: say("plain"), config='{"mcpServers": {}}')
+        self.assertEqual((code, response, "tools" in model.requests[0]), (0, "plain", False))
+        local = {"url": "http://127.0.0.1:1/mcp"}
+        for servers in (None, [], "", 0, {"a": {}}, {"a": {"url": ""}}, {"a": {"url": "https://127.0.0.1/mcp"}}, {"a": local, "b": local}):
+            with self.subTest(servers=servers), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "mcp.json"
+                path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                with self.assertRaises(llm_runner.RunnerError):
+                    llm_runner.McpTools(str(path))
+
+    def test_the_cut_off_holds_between_the_calls_of_one_turn(self) -> None:
+        clock = [0.0]
+        real = llm_runner.McpTools.call
+
+        def slow(tools, name, arguments, timeout):
+            clock[0] += 0.8 * 600  # past the share of the attempt in which tools may be called, not past its end
+            return real(tools, name, arguments, timeout)
+
+        def script(request):
+            if turns(request) == 0:
+                return use(("echo", {"text": "a"}), ("echo", {"text": "b"}))
+            self.assertEqual([block.get("is_error") for block in results(request)], [None, True])
+            return say("done")
+
+        started = time.monotonic
+        with mock.patch.object(llm_runner.McpTools, "call", slow), \
+             mock.patch.object(llm_runner.time, "monotonic", lambda: started() + clock[0]):
+            code, response, _, model = self.run_runner(script, "--timeout", "600", "--total-budget", "3000")
+        self.assertEqual((code, response, model.errors), (0, "done", []))
+
+    def test_the_models_turn_goes_back_whole_and_each_result_names_its_call(self) -> None:
+        turn = use(("echo", {"text": "a"}), ("echo", {"text": "b"}))
+        turn["content"].insert(0, {"type": "thinking", "thinking": "first a, then b", "signature": "sig"})
+
+        def script(request):
+            if turns(request) == 0:
+                return turn
+            self.assertEqual(request["messages"][-2], {"role": "assistant", "content": turn["content"]})
+            self.assertEqual([(block["tool_use_id"], block["content"]) for block in results(request)], [("call-0", "echo a"), ("call-1", "echo b")])
+            return say("done")
+
+        code, response, _, model = self.run_runner(script)
+        self.assertEqual((code, response, model.errors), (0, "done", []))
+
     def test_an_answer_without_a_result_is_an_error_and_never_an_accepted_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "mcp.json"
             path.write_text(json.dumps({"mcpServers": {"review": {"url": "http://127.0.0.1:1/mcp"}}}), encoding="utf-8")
             tools = llm_runner.McpTools(str(path))
-        tools._server_of = {"submit_report": tools.servers[0]}
+        tools.definitions = [{"name": "submit_report"}]
         for answer in ({}, {"result": None}, {"result": {}}, {"result": {"content": "ok"}}):
             with self.subTest(answer=answer), mock.patch.object(tools, "_post", return_value=answer):
                 self.assertTrue(tools.call("submit_report", {}, 1)[1])

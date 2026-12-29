@@ -41,6 +41,9 @@ class NoChange:
     def files(self) -> tuple:
         return ()
 
+    def hide(self, paths: Any) -> None:
+        pass
+
     def paths(self, side: str = review_tools.AFTER) -> list:
         return []
 
@@ -85,6 +88,12 @@ def everyone_reviews() -> None:
     _patches.append((
         mock.patch.object(svc, "open_change", lambda *args: NoChange()),
         mock.patch.object(svc, "run_orchestrator", call_everyone),
+        # There is no clone to compare GitHub's list with.
+        mock.patch.object(review_tools, "differing", lambda *args: frozenset()),
+        # Their pull request never changes, and most of these clients cannot read it a second time.
+        mock.patch.object(svc, "list_files_of_base", lambda client, pr, number: (
+            client.list_files(number), str((pr.get("base") or {}).get("sha") or ""), True)),
+        mock.patch.object(svc, "still_this_diff", lambda *args: True),
     ))
     for patch in _patches[-1]:
         patch.start()

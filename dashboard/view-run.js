@@ -33,6 +33,7 @@ import {
 import { isRetryable, retryChoices, retryScopeLabel } from './runs.js';
 import { serializeHash } from './router.js';
 import { catalogUsable, describePolicy, formatTokens, projectRequestPolicy } from './models.js';
+import { describeOrchestrator } from './orchestrator.js';
 import { effortSelect, modelOptions } from './view-settings.js';
 
 const PHASE_COPY = {
@@ -128,6 +129,9 @@ function header(run, { route, parentRun, childRun, onBack }) {
       field('Elapsed', durationBetween(run.created_at, run.updated_at)),
       run.llm && run.llm.policy
         ? field('Model policy', `${describePolicy(run.llm.policy)}${run.llm.policy.source ? ` (source: ${run.llm.policy.source})` : ''}`, { mono: true })
+        : null,
+      run.llm && run.llm.policy && run.llm.policy.orchestrator
+        ? field('Orchestrator', describeOrchestrator(run.llm.policy.orchestrator), { mono: true })
         : null,
       run.llm && run.llm.totals && formatTokens(run.llm.totals)
         ? field('Tokens', `${formatTokens(run.llm.totals)}${typeof run.llm.totals.agents_with_usage === 'number' ? ` · ${run.llm.totals.agents_with_usage} agent(s) reported` : ''}`, { mono: true })

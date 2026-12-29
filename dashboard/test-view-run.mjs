@@ -68,3 +68,13 @@ describe('the attempt detail, rendered through view-run.js', () => {
     }
   });
 });
+
+describe('the models of an attempt', () => {
+  const policy = { model: 'sol', effort: 'xhigh', fallback_models: [], source: 'config' };
+
+  it('names the orchestrator beside the reviewers\' policy, and only when the record has it', () => {
+    const led = render(run({ llm: { policy: { ...policy, orchestrator: { model: 'astra', effort: 'high' } } } }));
+    assert.ok(hasText(led, 'astra · high'));
+    assert.ok(!hasText(render(run({ llm: { policy } })), 'Orchestrator'));
+  });
+});

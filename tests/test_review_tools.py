@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from code_review_service import review_scope
 from code_review_service import review_tools as rt
 
 
@@ -176,6 +178,31 @@ class ChangeTest(_Case):
         reader = self.reader({"a": "a\n"}, {"a": "a\n", ".ssh/odd\nname.txt": "PRIVATE line\n", "plain.txt": "PRIVATE too\n"})
         self.assertEqual(self.ok(reader, "search", pattern="PRIVATE"), "plain.txt:1: PRIVATE too")
 
+    def test_a_file_that_became_a_secret_was_one_under_its_old_name_too(self) -> None:
+        key = "KEY one\nKEY two\nKEY three\nKEY four\n"
+        reader = self.reader({"notes.txt": key, "a": "a\n"}, {"notes.txt": None, ".env": key})
+        self.assertIn("secret path", self.refused(reader, "read_file", path="notes.txt", side="before"))
+        self.assertIn("secret path", self.refused(reader, "diff", paths=["notes.txt"]))
+        self.assertEqual(self.ok(reader, "search", pattern="KEY", side="before"), rt.NO_MATCHES)
+        self.assertEqual(self.ok(reader, "list_files", glob="notes*", side="before"), "no files match")
+
+    def test_what_github_calls_the_rename_of_a_secret_is_hidden_too(self) -> None:
+        reader = self.reader({"notes.txt": "KEY\n", "a": "a\n"}, {"notes.txt": None, "b": "b\n"})
+        self.assertIn("KEY", self.ok(reader, "diff", paths=["notes.txt"]))
+        reader.change.hide(["notes.txt"])
+        self.assertIn("secret path", self.refused(reader, "diff", paths=["notes.txt"]))
+        self.assertIn("secret path", self.refused(reader, "read_file", path="notes.txt", side="before"))
+        self.assertNotIn("KEY", self.ok(reader, "diff"))
+        self.assertNotIn("notes.txt", self.ok(reader, "changed_files"))
+        self.assertEqual(self.ok(reader, "search", pattern="KEY", side="before"), rt.NO_MATCHES)
+
+    def test_what_github_lists_is_compared_with_the_clone(self) -> None:
+        change = self.reader().change
+        listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0} for item in change.files()]
+        self.assertEqual(rt.differing(change, listed), frozenset())
+        listed[0] = {**listed[0], "additions": 99}
+        self.assertEqual(rt.differing(change, [*listed, {"filename": "elsewhere.py"}]), {listed[0]["filename"], "elsewhere.py"})
+
     def test_a_base_without_a_common_commit_or_a_short_id_is_refused(self) -> None:
         base, head = make_change(self.repo, BEFORE, AFTER)
         with self.assertRaises(ValueError):
@@ -296,6 +323,43 @@ class BudgetTest(_Case):
         self.assertIn("[cut: the reading budget", self.ok(reader, "read_file", path="src/caller.py"))
         self.assertIn("used up", self.refused(reader, "read_file", path="src/app.py"))
         self.ok(reader, "diff", paths=["src/app.py"])
+
+
+class GlobTest(unittest.TestCase):
+    PATTERNS = ("*.py", "/app.py", "src/**", "src/**/*.py", "**/test_*", "a/*/c.py", "a/**/c.py", "**", "*", "s?c/*.{py,js}", "{src,a}/**",
+                "src/[a-c]*.py", "src/[!a]*.py", "[x", "{a,b", "a.b", "**/*.{test,spec}.js", "src**py", "/src/", "{**/,x}y.py", "a//c.py",
+                "SRC/App.PY", "src/[{}].py", "[{,}]*", "*.js", "*.\u212a", "*i.py", "\u0130*", "stra\u00dfe")
+    PATHS = ("app.py", "src/app.py", "src/b/app.py", "src/b/c/test_x", "test_x.py", "a/b/c.py", "a/c.py", "a/b/d/c.py", "src", "src/", "soc/x.js",
+             "src/x.test.js", "axb", "a.b", "[x", "{a,b", "y.py", "k/y.py", "srcpy", "src/deep/py", "", "/", "src/x.py", "src/app/x.py", "a\nb.py", "src/{.py", "src/}.py", "{x", ",x",
+             "app.j\u017f", "x.k", "x.\u212a", "d\u0131.py", "\u0130ndex.py", "index.py", "di.py", "STRASSE", "STRA\u1e9eE")
+
+    def test_it_means_what_the_scopes_globs_mean(self) -> None:
+        for pattern in self.PATTERNS:
+            regex = review_scope.glob_regex(pattern)
+            for path in self.PATHS:
+                with self.subTest(pattern=pattern, path=path):
+                    self.assertEqual(rt.Glob(pattern).fullmatch(path), regex.fullmatch(path) is not None)
+
+    def test_a_choice_is_written_out_first_as_a_shell_does(self) -> None:
+        self.assertTrue(rt.Glob("src/{app,**}/x.py").fullmatch("src/x.py"))
+
+    def test_a_pattern_made_to_backtrack_takes_no_time(self) -> None:
+        path = "a" * 3000 + "b"
+        started = time.monotonic()
+        for pattern in ("*a" * 11 + "c", "{a,a}{a,a}{a,a}{a,a}{a,a}*c", "**a" * 6 + "c"):
+            self.assertFalse(rt.Glob(pattern).fullmatch(path))
+        self.assertLess(time.monotonic() - started, 5)
+        with self.assertRaisesRegex(rt.ToolError, "more than 64 patterns"):
+            rt.Glob("{a,b}" * 7)
+
+    def test_the_tools_match_with_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, head = make_change(Path(tmp) / "repo", {"a": "a\n"}, {"a" * 200: "x\n"})
+            reader = rt.Reader(rt.Change(Path(tmp) / "repo", base, head))
+            for tool, args in (("list_files", {}), ("changed_files", {}), ("search", {"pattern": "x"})):
+                started = time.monotonic()
+                self.assertNotIn("aaa", reader.call(tool, {**args, "glob": "*a" * 11 + "c"})[0])
+                self.assertLess(time.monotonic() - started, 5)
 
 
 class RepositoryTest(_Case):

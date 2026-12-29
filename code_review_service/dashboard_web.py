@@ -542,6 +542,9 @@ def project_model_policy(candidate: Any) -> Optional[Dict[str, Any]]:
         }
         if kept:
             projected["aliases"] = kept
+    lead = candidate.get("orchestrator")
+    if isinstance(lead, dict) and isinstance(lead.get("model"), str) and lead["model"].strip():
+        projected["orchestrator"] = {"model": sanitize_text(lead["model"], 80), "effort": sanitize_text(lead.get("effort") or "", 16)}
     return projected
 
 
@@ -2017,7 +2020,8 @@ def create_app(
         in_config = svc.resolve_orchestrator(config)
         payload = {
             "model": chosen["model"], "effort": chosen["effort"], "source": chosen["source"],
-            "config": {"model": in_config["model"], "effort": in_config["effort"]},
+            # A config that cannot be read may say anything: unknown, not the built-in value.
+            "config": None if config_error else {"model": in_config["model"], "effort": in_config["effort"]},
             **_attribution(stored if chosen["source"] == "dashboard" else None),
         }  # type: Dict[str, Any]
         if config_error:

@@ -53,6 +53,7 @@ MAX_PATTERN_CHARS = 300
 MAX_DIFF_PATHS = 200
 # A glob becomes a Python regex: many wildcards in one could backtrack for minutes.
 MAX_GLOB_WILDCARDS = 12
+MAX_GLOB_CHOICES = 64
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 MAX_GIT_BYTES = 16 * 1024 * 1024
 #: More than any conversation may open, and a bound on the lines one diff is held as.
@@ -214,6 +215,7 @@ class Change:
         self._lock = threading.Lock()
         self._files: Optional[Tuple[ChangedFile, ...]] = None
         self._secret_names: Optional[FrozenSet[str]] = None
+        self._hidden: FrozenSet[str] = frozenset()
         self._paths: Dict[str, List[str]] = {}
         self._diffs: "collections.OrderedDict[Tuple[str, int], List[str]]" = collections.OrderedDict()
         self._diff_chars = 0
@@ -296,15 +298,23 @@ class Change:
         return tuple(found)
 
     def secret(self, path: str) -> bool:
-        """Whether ``path`` may never be shown: by its name, or by the name this change gave it a new one for."""
-        return review_scope.is_secret_path(path) or path in self._renamed_secrets()
+        """Whether ``path`` may never be shown: by its name, or by the other name of a rename in this change."""
+        return review_scope.is_secret_path(path) or path in self._hidden or path in self._renamed_secrets()
+
+    def secret_file(self, item: ChangedFile) -> bool:
+        return self.secret(item.path) or bool(item.old_path) and self.secret(item.old_path)
+
+    def hide(self, paths: Iterable[Any]) -> None:
+        """Never show ``paths`` either: called before anybody reads."""
+        self._hidden = frozenset(map(str, paths))
 
     def _renamed_secrets(self) -> FrozenSet[str]:
         files = self.files()
         with self._lock:
             if self._secret_names is None:
-                self._secret_names = frozenset(
-                    item.path for item in files if item.old_path and review_scope.is_secret_path(item.old_path))
+                # Both ways: a file renamed to a secret name was the same secret under its old one.
+                self._secret_names = frozenset(name for item in files if item.old_path and _secret(item)
+                                               for name in (item.path, item.old_path))
             return self._secret_names
 
     def diff_lines(self, item: ChangedFile, context: int) -> List[str]:
@@ -515,7 +525,7 @@ class Reader:
         for item in self.change.files():
             if wanted is not None and not wanted.fullmatch(item.path):
                 continue
-            if _secret(item):
+            if self.change.secret_file(item):
                 secret += 1
                 continue
             total += 1
@@ -539,13 +549,13 @@ class Reader:
 
     def diff(self, args: Dict[str, Any]) -> str:
         context = min(max(_whole(args.get("context_lines"), DEFAULT_CONTEXT_LINES), 0), MAX_CONTEXT_LINES)
+        if self.diff_left <= 0:
+            raise ToolError(f"you have opened {self.max_diff_chars} characters of diff, the most one conversation may; "
+                            "go on with what you have read")
         chosen = self._chosen(args.get("paths"))
         start = max(1, _whole(args.get("start_line"), 1))
         if start > 1 and len(chosen) != 1:
             raise ToolError("start_line goes with exactly one path")
-        if self.diff_left <= 0:
-            raise ToolError(f"you have opened {self.max_diff_chars} characters of diff, the most one conversation may; "
-                            "go on with what you have read")
         room = min(MAX_DIFF_RESULT_CHARS, self.diff_left)
         out: List[str] = []
         left: List[str] = []
@@ -594,7 +604,7 @@ class Reader:
     def _chosen(self, paths: Any) -> List[ChangedFile]:
         files = self.change.files()
         if paths is None or paths == []:
-            chosen = [item for item in files if item.path not in self.outside and not _secret(item)]
+            chosen = [item for item in files if item.path not in self.outside and not self.change.secret_file(item)]
             if not chosen:
                 raise ToolError("no changed file is in this review")
             return chosen
@@ -606,12 +616,12 @@ class Reader:
         for path in paths:
             name = plain_path(path)
             matched = [item for item in files if name in (item.path, item.old_path)]
-            if not matched and any(char in name for char in "*?[{"):
+            if not matched and is_glob(name):
                 wanted = _glob(name)
-                matched = [item for item in files if wanted.fullmatch(item.path) and not _secret(item)]
+                matched = [item for item in files if wanted.fullmatch(item.path) and not self.change.secret_file(item)]
             if not matched:
                 raise ToolError(f"{name[:200]} is not a changed file; changed_files lists them")
-            if any(_secret(item) for item in matched):
+            if any(self.change.secret_file(item) for item in matched):
                 raise ToolError(f"{name[:200]} is a secret path and is never shown")
             found.update((item.path, item) for item in matched)
         return list(found.values())
@@ -685,6 +695,7 @@ class Reader:
         if code not in (0, 1):
             raise ToolError("git could not search for that pattern (POSIX extended regex, balanced parentheses)")
         out: List[str] = []
+        shown: Dict[str, bool] = {}
         total = used = 0
         for raw in data.decode("utf-8", errors="replace").split("\n"):
             # With -z and -n git ends the path AND the line number with a NUL: "<commit>:<path>\0<line>\0<text>".
@@ -692,7 +703,9 @@ class Reader:
             commit, _, path = parts[0].partition(":")
             if len(parts) != 3 or commit != self.change.commits[side]:
                 continue  # a path that holds a line feed: its end alone would pass for a path of its own
-            if self.change.secret(path) or (wanted is not None and not wanted.fullmatch(path)):
+            if path not in shown:  # once for each file, not for each of its lines
+                shown[path] = not self.change.secret(path) and (wanted is None or wanted.fullmatch(path))
+            if not shown[path]:
                 continue
             total += 1
             line = f"{path}:{parts[1]}: {_clip(parts[2].strip())}"
@@ -735,12 +748,114 @@ def _side(args: Dict[str, Any]) -> str:
     return side
 
 
-def _glob(value: Any) -> "re.Pattern[str]":
+class Glob:
+    """A path glob with the meaning of ``review_scope.glob_regex``, for patterns a model sends.
+
+    That one is a regular expression, which tries every way to divide a path
+    between the wildcards and the choices. Here the model picks the pattern and
+    the pull request the paths, so a path is read once, with every place in the
+    pattern it can be at: the time is the path's length times the pattern's.
+    Choices are written out first, as a shell does.
+    """
+
+    def __init__(self, pattern: str) -> None:
+        text = pattern.strip()
+        rooted = text.startswith("/") or "/" in text.lstrip("/")
+        text = text.lstrip("/")
+        choices, at = [""], 0
+        while at < len(text):
+            # A character class is copied whole: a brace in it is one of its characters.
+            close = text.find({"[": "]", "{": "}"}.get(text[at], "\0"), at + 1)
+            end = close if close > 0 else at
+            parts = text[at + 1:close].split(",") if close > 0 and text[at] == "{" else [text[at:end + 1]]
+            choices = [choice + part for choice in choices for part in parts]
+            if len(choices) > MAX_GLOB_CHOICES:
+                raise ToolError(f"that glob stands for more than {MAX_GLOB_CHOICES} patterns; ask for fewer at a time")
+            at = end + 1
+        self._patterns = [([] if rooted else [(_DIRS, None)]) + _glob_tokens(choice) for choice in dict.fromkeys(choices)]
+
+    def fullmatch(self, path: str) -> bool:
+        return any(_glob_matches(tokens, path) for tokens in self._patterns)
+
+
+_ONE, _STAR, _ALL, _DIRS, _TAIL = "one", "star", "all", "dirs", "tail"
+
+
+def _glob_tokens(text: str) -> List[Tuple[str, Any]]:
+    """``(kind, test for one character)`` for each part of a glob without choices."""
+    out: List[Tuple[str, Any]] = []
+    at = 0
+    while at < len(text):
+        char = text[at]
+        close = text.find("]", at + 1) if char == "[" else -1
+        if text.startswith("**/", at):
+            out.append((_DIRS, None))  # "" or "any/thing/"
+            at += 3
+        elif text.startswith("/**", at) and at + 3 == len(text):
+            out.append((_TAIL, None))  # "" or "/anything"
+            at += 3
+        elif text.startswith("**", at):
+            out.append((_ALL, None))
+            at += 2
+        elif char == "*":
+            out.append((_STAR, None))
+            at += 1
+        elif char == "?":
+            out.append((_ONE, lambda one: one != "/"))
+            at += 1
+        elif close > 0:
+            body = text[at + 1:close]
+            body = ("^" + body[1:] if body.startswith("!") else body).replace("\\", "\\\\")
+            out.append((_ONE, re.compile(f"[{body}]", re.IGNORECASE | re.DOTALL).fullmatch))
+            at = close + 1
+        else:
+            # As glob_regex compares: str.lower and casefold know other pairs of letters.
+            out.append((_ONE, re.compile(re.escape(char), re.IGNORECASE).fullmatch))
+            at += 1
+    return out
+
+
+def _glob_matches(tokens: Sequence[Tuple[str, Any]], path: str) -> bool:
+    end = len(tokens)
+
+    def reach(places: Iterable[Tuple[int, bool]]) -> set:
+        """``places`` and those behind parts that may stand for nothing. The flag: inside a part that spans directories."""
+        found = set()
+        for at, inside in places:
+            found.add((at, inside))
+            while at < end and tokens[at][0] != _ONE and not (inside and tokens[at][0] == _DIRS):
+                at, inside = at + 1, False
+                found.add((at, inside))
+        return found
+
+    places = reach([(0, False)])
+    for char in path:
+        after = set()
+        for at, inside in places:
+            kind, test = tokens[at] if at < end else ("", None)
+            if kind == _ONE:
+                if test(char):
+                    after.add((at + 1, False))
+            elif kind == _ALL or (kind == _STAR and char != "/"):
+                after.add((at, False))
+            elif kind == _DIRS:
+                after.add((at, True))
+                if char == "/":
+                    after.add((at + 1, False))
+            elif kind == _TAIL and (inside or char == "/"):
+                after.add((at, True))
+        places = reach(after)
+        if not places:
+            return False
+    return (end, False) in places
+
+
+def _glob(value: Any) -> Glob:
     if not isinstance(value, str) or not value.strip():
         raise ToolError("the glob must be text, e.g. src/**/*.cs")
     if len(value) > MAX_PATTERN_CHARS or sum(value.count(char) for char in "*?") > MAX_GLOB_WILDCARDS:
         raise ToolError("that glob is too long or has too many wildcards")
-    return review_scope.glob_regex(value)
+    return Glob(value)
 
 
 def _whole(value: Any, default: int) -> int:
@@ -750,6 +865,35 @@ def _whole(value: Any, default: int) -> int:
         return int(value)
     except (ValueError, OverflowError):
         return default
+
+
+def is_glob(path: str) -> bool:
+    return any(char in path for char in "*?[{")
+
+
+def matching(glob: str, files: Iterable[str]) -> List[str]:
+    """The ``files`` a glob stands for. ToolError for one that is none or stands for too much."""
+    try:
+        wanted = _glob(glob)
+    except re.error:
+        raise ToolError("that is no glob") from None
+    return [path for path in files if wanted.fullmatch(path)]
+
+
+def differing(change: Change, listed: Iterable[Mapping[str, Any]]) -> FrozenSet[str]:
+    """The files of GitHub's list that are not the same change in the clone, by name and counted lines.
+
+    The list is read after the pull request's base commit was: when the base
+    moved in between, it describes another diff than the one the models open,
+    and what they opened says nothing about it.
+    """
+    try:
+        here = {item.path: (item.added or 0, item.deleted or 0) for item in change.files()}
+    except ToolError:
+        here = {}
+    return frozenset(
+        str(item.get("filename")) for item in listed
+        if here.get(str(item.get("filename"))) != (item.get("additions") or 0, item.get("deletions") or 0))
 
 
 def unread(files: Iterable[str], coverage: Coverage) -> List[str]:

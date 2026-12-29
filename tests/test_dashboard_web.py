@@ -3429,6 +3429,13 @@ class OrchestratorSettingTest(AppTestCase):
     def put(self, client, identity, body):
         return client.put(self.URL, content=json.dumps(body), headers=self.auth_headers(identity))
 
+    def test_a_runs_policy_names_the_one_that_led_it(self) -> None:
+        from code_review_service import dashboard_web
+
+        policy = {"model": "sol", "effort": "xhigh", "orchestrator": {"model": "astra", "effort": "high", "x": 1}}
+        self.assertEqual(dashboard_web.project_model_policy(policy)["orchestrator"], {"model": "astra", "effort": "high"})
+        self.assertNotIn("orchestrator", dashboard_web.project_model_policy({**policy, "orchestrator": {"effort": "high"}}))
+
     def test_the_default_then_the_dashboard_then_back(self) -> None:
         client = self.make_client()
         identity = self.login(client)

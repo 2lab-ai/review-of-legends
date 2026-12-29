@@ -7,12 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from code_review_service import approver, orchestrator as orc
+from code_review_service import review_session
 from code_review_service import service as svc
 from tests.shipped_config import load_shipped_config
 
@@ -169,6 +171,18 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(read([finding("tests#1")], [], raised("tests#1", 2, "tests"))[1], [])
         self.assertIn("no reviewer raised as one", read([finding(existing_code="", evidence=own_line)], [])[1][0])
 
+    def test_a_piece_of_the_diff_is_no_evidence_for_itself(self) -> None:
+        piece = "+    # address rules are sent on their own\n+    payload = country(rules)"
+        _, problems = read([finding(existing_code=piece, evidence=[{"path": "src/rules.py", "quote": piece}])], [])
+        self.assertIn("outside those lines", problems[0])
+
+    def test_a_copy_of_the_same_lines_in_another_file_is_no_evidence(self) -> None:
+        guard = "    allowed(user) or fail()\n    log(user)"
+        with mock.patch.dict(FILES, {("write.py", "after"): f"def write():\n{guard}\n"}):
+            out = {"id": "security#1", "why": "wrong", "observation": False, "reason": "write() has the guard.",
+                   "evidence": [{"path": "write.py", "quote": guard}]}
+            self.assertTrue(read([], [out], raised("security#1", 1, "security", path="preview.py", existing_code=guard))[1])
+
     def test_what_stood_there_before_the_change_refutes_nothing(self) -> None:
         gone = [{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}]
         out = {"id": "correctness#1", "why": "wrong", "observation": False, "reason": "There is a guard.", "evidence": gone}
@@ -249,6 +263,22 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual({agent: svc.settle_verdict(result)["overall_correctness"] for agent, result in after.items()},
                          {"correctness": "patch is incorrect", "red-team": "patch is incorrect", "orchestrator": "patch is correct"})
 
+    def test_a_blocker_no_reviewer_raised_as_one_is_the_orchestrators(self) -> None:
+        promoted = {"priority": 1, "severity": "high", "sources": ["tests#1"]}
+        items = {"tests#1": raised("tests#1", 2, "tests")}
+        after = orc.results_after(orc.Report(findings=[promoted]), [{"agent": "tests", "summary": "s", "findings": [1]}], items, ["correctness"])
+        self.assertEqual([(item["agent"], len(item["findings"])) for item in after], [("tests", 0), (orc.ID, 1)])
+        self.assertEqual([svc.settle_verdict(item)["overall_correctness"] for item in after], ["patch is correct", "patch is incorrect"])
+        report, _ = read([finding("tests#1")], [], items["tests#1"])
+        self.assertIn("Raised by tests with a lower priority; a P1 after the orchestrator's check in the code.", report.findings[0]["body"])
+
+    def test_a_required_reviewer_answers_only_for_a_blocker_it_raised_as_one(self) -> None:
+        items = {item.id: item for item in (raised("a#1", 2, "a"), raised("b#1", 2, "b"), raised("c#1", 1, "c"))}
+        for order in (["a#1", "b#1", "c#1"], ["b#1", "c#1", "a#1"]):
+            finding_ = {"priority": 1, "severity": "high", "sources": order}
+            after = orc.results_after(orc.Report(findings=[finding_]), [{"agent": name, "findings": []} for name in "abc"], items, ["a", "b"])
+            self.assertEqual([item["agent"] for item in after if item["findings"]], ["c"], order)
+
     def test_two_runs_of_one_reviewer_are_one_result_and_a_failed_one_does_not_hide_the_other(self) -> None:
         self.assertEqual(self.results()["correctness"]["summary"], "two three")
         failed = {"agent": "a", "summary": "timed out", "findings": [], "error": "timeout"}
@@ -305,11 +335,11 @@ class SettingsTest(unittest.TestCase):
                          {"model": "sol", "effort": "high", "fallback_models": ["grok"], "source": "config"})
 
     def test_config_then_dashboard_decide_model_and_effort(self) -> None:
-        config = {"orchestrator": {"model": "astra", "effort": "max", "timeout_seconds": 900}}
+        config = {"orchestrator": {"model": "astra", "effort": "max", "timeout_seconds": 1900}}
         self.assertEqual({key: svc.resolve_orchestrator(config)[key] for key in ("model", "effort", "timeout_seconds", "source")},
-                         {"model": "astra", "effort": "max", "timeout_seconds": 900, "source": "config"})
+                         {"model": "astra", "effort": "max", "timeout_seconds": 1900, "source": "config"})
         stored = svc.resolve_orchestrator(config, {"model": "", "effort": "low"})
-        self.assertEqual((stored["model"], stored["effort"], stored["timeout_seconds"], stored["source"]), ("", "low", 900, "dashboard"))
+        self.assertEqual((stored["model"], stored["effort"], stored["timeout_seconds"], stored["source"]), ("", "low", 1900, "dashboard"))
         self.assertEqual(svc.resolve_orchestrator(config, {"model": "claude-opus-5-6", "effort": "low"})["source"], "config")
         ladder = {"model": "sol", "effort": "xhigh", "fallback_models": ["grok"], "source": "config"}
         self.assertEqual(svc.orchestrator_ladder(ladder, svc.resolve_orchestrator(config))["fallback_models"], ["sol", "grok"])
@@ -319,7 +349,8 @@ class SettingsTest(unittest.TestCase):
         self.assertIs(svc.orchestrator_ladder(asked, svc.resolve_orchestrator({"orchestrator": {"model": "astra"}})), asked)
 
     def test_a_malformed_block_fails_at_load(self) -> None:
-        for block in ([], {"modle": "x"}, {"effort": "huge"}, {"effort": None}, {"model": "claude-x"}, {"timeout_seconds": 0},
+        for block in ([], {"modle": "x"}, {"effort": "huge"}, {"effort": None}, {"model": "claude-x"}, {"model": False}, {"model": 0},
+                      {"timeout_seconds": 0}, {"timeout_seconds": 1799},
                       {"max_reviewer_runs": True}, {"prompt_path": 3}):
             with self.subTest(block=block), self.assertRaises(ValueError):
                 svc.validate_orchestrator_config({"orchestrator": block})
@@ -343,6 +374,12 @@ class SettingsTest(unittest.TestCase):
         base = {"all_agents_succeeded": True, "required_failed": False, "not_read": []}
         self.assertEqual(approver.blockers(**base, blocking_findings=False), [])
         self.assertEqual(len(approver.blockers(**base, blocking_findings=False, softened_findings=True)), 1)
+        (reason,) = approver.blockers(**base, blocking_findings=False, base_confirmed=False)
+        self.assertIn("base commit could not be confirmed", reason)
+
+    def test_the_shortest_time_allowed_leaves_some_for_a_reviewer(self) -> None:
+        left = svc.MIN_ORCHESTRATOR_SECONDS * svc.REVIEWER_TIME_SHARE - review_session.REPORT_RESERVE_SECONDS
+        self.assertGreater(left, 2 * review_session.MIN_REVIEWER_SECONDS)
 
 
 if __name__ == "__main__":

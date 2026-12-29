@@ -350,11 +350,12 @@ although it is wrong.
   are needed; `high` calls one for every subject the change touches and looks a second time at files
   without a finding; `xhigh` and `max` add a second round of reviewers and look at every changed file
   again. The reviewers themselves run at the model policy's effort.
-- `timeout_seconds` (default `5400`) — for the whole review, reviewers included. Reviewers may run in
+- `timeout_seconds` (default `5400`, at least `1800`) — for the whole review, reviewers included. Reviewers may run in
   the first 60% of it, less ten minutes kept for checking their answers. A sixth of it is kept for a
   model that takes over.
 - `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
-  from an earlier attempt do not count.
+  from an earlier attempt do not count. One call takes up to 200 files; more are refused, not cut, and
+  so is a glob that matches no file under review.
 - `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
 - `runner` — a runner of its own, as for an agent.
 
@@ -774,7 +775,8 @@ A review **passes** when all of these hold:
 - **every changed file of the pull request was reviewed**: somebody opened each one in full. Any
   file on the review's "not read in full" list blocks approval, whatever the reason: opened by nobody,
   binary, or left out by the review scope (generated, documentation, vendored, `review_scope.exclude`,
-  secret paths). So does a file GitHub sent no whole patch for.
+  secret paths). So does a file GitHub sent no whole patch for, and a base commit that could not be read
+  again after the files were listed. When it moved, they are listed again; after three times the attempt fails.
   A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.
@@ -1715,8 +1717,8 @@ head and the latest attempt of that head the page showed, `null` when it showed 
 `observed_at`, when the server read that snapshot — an ISO 8601 time with an offset, a later one counting as
 now); everyone else reads the same card with "Only dashboard admins can re-run a review."
 
-- A re-run is a fresh review of the current head with **every** agent (nothing is reused): it posts
-  a new review, a new executive summary and the commit statuses again, even though the head may
+- A re-run is a fresh review of the current head: nothing is reused, and the orchestrator chooses again
+  which reviewers to call. It posts a new review, a new executive summary and the commit statuses again, even though the head may
   already carry a review — a second review on the same head is intended. The attempt's trigger is
   `retrigger`. The visual outline is drafted again and the bot's existing outline comment is edited
   in place (a PR with no outline gets one).

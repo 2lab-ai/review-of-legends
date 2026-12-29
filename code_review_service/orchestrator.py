@@ -492,20 +492,28 @@ def find_quote(text: str, quote: str) -> Optional[int]:
     return None
 
 
+def _bare(text: str) -> str:
+    """``text`` without the line numbers or the diff's marks that were copied along, spacing aside."""
+    return _squeeze(_DIFF_MARK.sub("", _LINE_NUMBER.sub("", text)))
+
+
 def _within(quote: str, code: Any) -> bool:
-    """Whether ``quote`` says nothing but what ``code`` already says, spacing aside."""
-    wanted = _squeeze(_DIFF_MARK.sub("", _LINE_NUMBER.sub("", quote)))
-    return isinstance(code, str) and bool(wanted) and wanted in _squeeze(code)
+    """Whether ``quote`` says nothing but what ``code`` already says; either may be a piece of the diff."""
+    wanted = _bare(quote)
+    return isinstance(code, str) and bool(wanted) and (wanted in _squeeze(code) or wanted in _bare(code))
 
 
-def _evidence(given: Any, lookup: Lookup, not_from: Sequence[Any] = ()) -> Tuple[Place, ...]:
-    """The places of the quotes that are really there; a quote of ``not_from`` (the finding's own code) is none."""
+def _evidence(given: Any, lookup: Lookup, own: Sequence[Mapping[str, Any]] = ()) -> Tuple[Place, ...]:
+    """The places of the quotes that are really there; a quote of the code that a finding of ``own`` is about is none.
+
+    Not in another file either: that a copy exists does not say the code in question uses it.
+    """
     found: List[Place] = []
     for item in (given if isinstance(given, list) else [])[:MAX_EVIDENCE]:
         if not isinstance(item, dict):
             continue
         path, quote = item.get("path"), item.get("quote")
-        if not isinstance(path, str) or not isinstance(quote, str) or any(_within(quote, code) for code in not_from):
+        if not isinstance(path, str) or not isinstance(quote, str) or any(_within(quote, raw.get("existing_code")) for raw in own):
             continue
         side = "before" if item.get("side") == "before" else "after"
         line = lookup(path, side, quote)
@@ -587,7 +595,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         note = problem = ""
         if worst is not None and priority > 1:
             reason = _squeeze(_text(item.get("lowered_because"), MAX_REASON_CHARS))
-            proof = _evidence(item.get("evidence"), lookup, [source.raw.get("existing_code") for source in covered])
+            proof = _evidence(item.get("evidence"), lookup, [source.raw for source in covered])
             if reason and _holds_now(proof):
                 note = f"Raised as a P{worst}, lowered after a check in the code: {plain(reason)} ({places(proof)})"
                 report.lowered.extend(Left(source, LOWERED, reason, proof) for source in covered if source.blocking)
@@ -598,10 +606,13 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                     else "evidence that is in the repository after the change and outside the lines it quotes")
         elif priority <= 1 and worst is None:
             # No reviewer called it a P0/P1, so nobody else is behind that: that its own lines exist shows nothing.
-            own = [item.get("existing_code"), *(source.raw.get("existing_code") for source in covered)]
-            if not _text(own[0]) or not _evidence(item.get("evidence"), lookup, own):
+            if not _text(item.get("existing_code")) or not _evidence(
+                    item.get("evidence"), lookup, [item, *(source.raw for source in covered)]):
                 problem = (f"{place} is a P{priority} no reviewer raised as one: it needs existing_code, and evidence that is in "
                            "the repository and outside those lines, as whole lines exactly as read_file or diff showed them")
+            elif covered:
+                note = (f"Raised by {', '.join(dict.fromkeys(source.agent for source in covered))} with a lower priority; "
+                        f"a P{priority} after the orchestrator's check in the code.")
         elif priority <= 1 and not _evidence(item.get("evidence"), lookup):
             problem = (f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
                        "exactly as read_file or diff showed them")
@@ -635,7 +646,7 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         if found is None:
             continue
         why, reason = str(item.get("why") or "").strip().lower(), _squeeze(_text(item.get("reason"), MAX_REASON_CHARS))
-        evidence = _evidence(item.get("evidence"), lookup, [found.raw.get("existing_code")])
+        evidence = _evidence(item.get("evidence"), lookup, [found.raw])
         problem = ""
         if why not in WHY or not reason:
             problem = f"{place} ({found.id}) needs why ({', '.join(WHY)}) and a reason"
@@ -735,20 +746,25 @@ def results_after(
 ) -> List[Dict[str, Any]]:
     """The reviewers' results with the report's findings in place of what they raised, one result per agent.
 
-    Each finding goes to one of the agents that raised it: a required one if
-    there is any (its P0/P1 must fail the merge check), else the first source's.
-    A finding no reviewer raised goes to the orchestrator's own result.
+    Each finding goes to one of the agents that raised it, a P0/P1 to one that
+    raised it as one: a required one if there is any (its P0/P1 must fail the
+    merge check), else the first source's.
+    A finding no reviewer raised goes to the orchestrator's own result, and so
+    does a P0/P1 no reviewer raised as one: that is the orchestrator's word, and
+    counts in the merge check as such.
     """
     needed = frozenset(required)
     merged = {str(result.get("agent", "unknown")): {**result, "findings": []} for result in merge_runs(results)}
     own: Dict[str, Any] = {"agent": ID, "summary": report.summary, "findings": []}
     for finding in report.findings:
         agents = [raised[source].agent for source in finding.get("sources") or [] if source in raised]
-        lead = next((agent for agent in agents if agent in needed), agents[0] if agents else ID)
+        blocks = finding.get("severity") == "high" or finding.get("priority") in (0, 1)
+        said_so = [raised[source].agent for source in finding.get("sources") or [] if source in raised and raised[source].blocking]
+        behind = said_so if blocks else agents  # who raised a P0/P1 as a P2 does not answer for it
+        lead = next((agent for agent in behind if agent in needed), behind[0] if behind else ID)
         merged.get(lead, own)["findings"].append(finding)
-        if finding.get("severity") == "high" or finding.get("priority") in (0, 1):
-            for agent in agents:
-                merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
+        for agent in said_so if blocks else ():
+            merged[agent]["shares_blocker"] = True  # its verdict is "incorrect" too, wherever the finding is posted
     return [*merged.values(), own]
 
 

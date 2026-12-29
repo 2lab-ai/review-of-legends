@@ -1263,6 +1263,11 @@ def agent_model_ladder(ladder: dict[str, Any] | None, model: str | None) -> dict
     }
 
 
+#: Less leaves no time for a reviewer: what REVIEWER_TIME_SHARE gives them has to hold
+#: review_session.REPORT_RESERVE_SECONDS and MIN_REVIEWER_SECONDS, and some minutes to work in.
+MIN_ORCHESTRATOR_SECONDS = 1800
+
+
 def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     """Normalise ``{model, effort}``, the orchestrator's dashboard setting; ``ValueError`` names the first defect.
 
@@ -1273,8 +1278,10 @@ def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     unknown = sorted(str(key) for key in candidate if key not in ("model", "effort"))
     if unknown:
         raise ValueError("the orchestrator setting has unknown fields: " + ", ".join(unknown))
-    model = candidate.get("model") or ""
-    if model != "":
+    model = candidate.get("model")
+    if model is None:
+        model = ""
+    if model != "":  # False and 0 are no way to say "the policy's": they would clear a model by accident
         model = validate_model_id(model, "model")
     effort = candidate.get("effort", orchestrator.DEFAULT_EFFORT)
     if not isinstance(effort, str) or effort.strip().lower() not in MODEL_EFFORTS:
@@ -1302,6 +1309,9 @@ def validate_orchestrator_config(config: dict[str, Any]) -> None:
         value = block.get(key, orchestrator.DEFAULTS[key])
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"config.orchestrator.{key} must be a positive integer")
+    if block.get("timeout_seconds", MIN_ORCHESTRATOR_SECONDS) < MIN_ORCHESTRATOR_SECONDS:
+        raise ValueError(f"config.orchestrator.timeout_seconds must be at least {MIN_ORCHESTRATOR_SECONDS}: "
+                         "it covers the whole review, reviewers included")
     if not isinstance(block.get("prompt_path", ""), str):
         raise ValueError("config.orchestrator.prompt_path must be a path")
 
@@ -1746,6 +1756,8 @@ def llm_record(policy: dict[str, Any] | None, entries: Iterable[dict[str, Any]])
         }
         if policy.get("aliases"):
             record["policy"]["aliases"] = dict(policy["aliases"])
+        if isinstance(policy.get("orchestrator"), dict):
+            record["policy"]["orchestrator"] = {key: str(policy["orchestrator"].get(key) or "") for key in ("model", "effort")}
     record["totals"] = llm_totals(entries)
     return record
 
@@ -3781,6 +3793,58 @@ def same_repository_config(
     return not note and review_scope.settings_for(config, client.repo, block) == used
 
 
+#: How often the files are listed when the base moves each time meanwhile.
+MAX_LISTINGS = 3
+
+
+def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[list[dict[str, Any]], str, bool]:
+    """``(the changed files, the base commit they are for, whether that was confirmed)``.
+
+    GitHub lists the files for the base it knows at that moment, and the clone
+    is diffed against the commit named here: they must be one, or the models
+    open another change than the one the review is posted on. So the base is
+    read again after the list, and the list is fetched again when it moved.
+    One that keeps moving, another branch or a new commit on the pull request
+    fails the attempt: the poll loop starts it again. A base that cannot be read
+    again is not confirmed: the review goes on, and nothing is approved on it.
+    """
+    named, head = pr.get("base") or {}, (pr.get("head") or {}).get("sha")
+    base = str(named.get("sha") or "")
+    for _ in range(MAX_LISTINGS):
+        listed = client.list_files(number)
+        try:
+            current = client.get_pr(number)
+            now = current.get("base") or {}
+        except Exception as exc:  # noqa: BLE001 - see above
+            log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
+            return listed, base, False
+        if now.get("ref") not in (None, named.get("ref")):
+            raise ServiceError(f"the pull request was retargeted to {now.get('ref')} while its files were listed")
+        if (current.get("head") or {}).get("sha") not in (None, head):
+            raise ServiceError("the pull request got a new commit while its files were listed")
+        if not now.get("sha"):
+            return listed, base, False
+        if now["sha"] == base:
+            return listed, base, True
+        log(f"{client.repo} pr #{number}: the base moved from {base[:12]} to {str(now['sha'])[:12]}; listing the files again")
+        base = str(now["sha"])
+    raise ServiceError(f"the base branch moved {MAX_LISTINGS} times while the changed files were listed")
+
+
+def still_this_diff(
+    client: Any, number: Any, head: str, base: str, base_ref: str, listed: list[dict[str, Any]],
+) -> bool:
+    """Whether the pull request is still the diff that was reviewed. Anything that cannot be read is a no."""
+    try:
+        same = approver.diff_identity(client.list_files(number)) == approver.diff_identity(listed)
+        now = client.get_pr(number)  # after the list: a base that moves while it is fetched shows here
+        target = now.get("base") or {}
+        return same and ((now.get("head") or {}).get("sha"), target.get("sha"), target.get("ref")) == (head, base, base_ref)
+    except Exception as exc:  # noqa: BLE001 - see above
+        log(f"{client.repo} pr #{number}: not approved, the pull request could not be read again: {exc}")
+        return False
+
+
 def patches_start_at_base(client: Any, base_sha: str, head_sha: str, number: Any) -> bool:
     """Whether a generator's notice in GitHub's patches can be trusted to leave an existing file out.
 
@@ -4335,6 +4399,10 @@ def run_executive_summary_agent(
         "pr_number": str(pr.get("number")),
         "head_sha": str(pr.get("head", {}).get("sha", "")),
     }
+    if any("{mcp_config}" in str(arg) for arg in command):
+        # It reads no repository: a command shared with the reviewers finds a file without a server.
+        values["mcp_config"] = str(artifact_dir / "executive-summary.mcp.json")
+        write_private_text(Path(values["mcp_config"]), json.dumps({"mcpServers": {}}))
     args = render_runner_command(command, values, policy)
     env = build_agent_environ(runner, artifact_dir, config_dir)
     try:
@@ -4693,7 +4761,9 @@ def run_model(
     args = render_runner_command(command, values, policy)
     if mcp_config:
         args += review_tool_args(command, str(tools_file))
-        write_private_text(tools_file, mcp_config)
+    if mcp_config or any("{mcp_config}" in str(arg) for arg in command):
+        # A command shared with the reviewers names the file: for a run without tools it holds no server.
+        write_private_text(tools_file, mcp_config or json.dumps({"mcpServers": {}}))
     if any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in command):
         args += list(options)
     try:
@@ -5444,6 +5514,8 @@ def build_review_body(
     report: orchestrator.Report | None = None,
     counts: str = "",
     called: str = "",
+    invoked: list[dict[str, Any]] | None = None,
+    summary_ran: bool = False,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5483,17 +5555,20 @@ def build_review_body(
     ]
     not_read = list(not_read or [])
     partial = review_scope.is_partial(not_read)
+    # Every run, not every reviewer: one that was called three times spent three times the tokens.
+    invoked = results if invoked is None else invoked
     # A result reused from a failed attempt (review_pr marks it) names its model
     # but spent its tokens there, and it is no runner invocation of this attempt.
     llm_rows = [
         {**result["llm"], "reused": True} if result.get("reused") is True else result["llm"]
-        for result in results
+        for result in invoked
         if isinstance(result.get("llm"), dict)
     ]
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
     extra_rows = [row for row in (summary_meta,) if row]
-    invocations = sum(1 for result in results if result.get("reused") is not True) + len(extra_rows)
+    invocations = sum(1 for result in invoked if result.get("reused") is not True and not result.get("not_run"))
+    invocations += 1 if summary_ran or extra_rows else 0
     totals = llm_totals(llm_rows + extra_rows)
     if policy:
         lines[-1] += "  "
@@ -7779,7 +7854,7 @@ def review_pr(
             # ``files`` stays every file of the PR (lists, renames, thread
             # evidence); the agents read the patches of ``scope.reviewed`` only.
             # GitHub's listing as it came: the approval's diff identity is taken from it.
-            listed_files = client.list_files(number)
+            listed_files, base_sha, base_confirmed = list_files_of_base(client, pr, number)
             # The repository's own scope keys, at the base commit (never the head),
             # read first: only files in the scope are worth filling.
             repo_config, repo_config_note = read_repository_config(client, base_sha)
@@ -8007,8 +8082,13 @@ def review_pr(
                 recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
                 progress("Reviewer agents running")
 
+            change = open_change(source_dir, base_sha, str(head_sha))
+            # GitHub may see a rename where this clone's git sees two files.
+            change.hide(name for item in files for name in (item.get("filename"), item.get("previous_filename")) if name
+                        and item.get("previous_filename") and any(
+                            review_scope.is_secret_path(str(item.get(key))) for key in ("filename", "previous_filename")))
             session = review_session.ReviewSession(
-                open_change(source_dir, base_sha, str(head_sha)),
+                change,
                 [{"id": agent_id, "about": reviewer_subject(agent, prompt_texts.get(agent_id))} for agent_id, agent in by_id.items()],
                 call_reviewer,
                 in_review=in_review,
@@ -8175,11 +8255,15 @@ def review_pr(
             called = [agent_id for agent_id in by_id if any(result.get("agent") == agent_id for result in results)]
             answered_by = {str(result.get("agent")) for result in successful_agents}
             # Some of its runs answered, another one failed and was not called again: its part of the change is open.
-            unfinished = {run.agent for run in session.failed_runs()}
+            unfinished = set(session.unfinished())
             min_successful = min(int(config.get("min_successful_agents", len(agents))), len(called))
             # Which files somebody opened to the end. A partial review says how many in the scope nobody did;
             # the reviewed status stays a success (it records review history) and says so too.
-            not_read = review_scope.files_not_read(scope, session.coverage.read())
+            differing = review_tools.differing(session.change, scope.reviewed)
+            if differing:
+                log(f"{repo} pr #{number}: WARNING {len(differing)} file(s) are not the same change in GitHub's list and in the "
+                    "clone (the base moved meanwhile?); they do not count as read")
+            not_read = review_scope.files_not_read(scope, session.coverage.read() - differing)
             unread = sum(1 for _, reason in not_read if reason in review_scope.PARTIAL_REASONS)
             scope_note = f"; partial: {unread} of {len(scope.reviewed)} files in scope not read" if unread else ""
             if not_read:
@@ -8197,7 +8281,10 @@ def review_pr(
                 # a result over the store's caps is not kept.
                 stamp = {REVIEWED_BASE_KEY: base_sha, REVIEWED_DIFF_KEY: diff_sha, REVIEWED_LANGUAGE_KEY: review_language}
                 kept = dashboard_execution.bounded_agent_results(
-                    [{**result, **stamp} for result in orchestrator.merge_runs(successful_agents)])
+                    [{**{key: value for key, value in result.items() if key != review_session.UNFINISHED}, **stamp,
+                      **({review_session.UNFINISHED: session.unfinished()[str(result.get("agent"))]}
+                         if result.get("agent") in unfinished else {})}
+                     for result in orchestrator.merge_runs(successful_agents)])
                 kept_ids = {item["agent"] for item in kept}
                 left_out = sorted(answered_by - kept_ids)
                 if left_out:
@@ -8377,12 +8464,13 @@ def review_pr(
                 for group in comment_groups
             ]
             all_agents_succeeded = len(answered_by - unfinished) == len(called)
-            can_approve = approval_enabled(config) and can_approve_pr(client, config, pr)
+            can_approve = approval_enabled(config) and base_confirmed and not differing and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
             # enough to stop failing the merge check, not to approve without a person.
-            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(raised_agents)
+            # And as reported: one the orchestrator found itself may have no line to be a comment on.
+            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(raised_agents) or raw_results_have_p0_p1(results)
             # A failed required verdict never approves (only reachable with approval on).
             review_event = review_event_for_findings(
                 findings, all_agents_succeeded, can_approve, blocked_by_raw_p0_p1 or bool(verdict_failures)
@@ -8421,6 +8509,8 @@ def review_pr(
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
                 report=report, counts=report_note, called=reviewers_line(session.runs, by_id, session.failed_runs()),
+                invoked=[*session.results(), lead_result],
+                summary_ran=bool(config.get("executive_summary", {}).get("enabled", False)),
             )
 
             if dry_run:
@@ -8452,6 +8542,12 @@ def review_pr(
                 threads_note,
             ])))
             log(f"{repo} pr #{number}: posting {review_event} review with {len(comments)} line comments (version {version})")
+            # Last, after the summary's model run and everything else that takes time, and before the
+            # attempt counts as posting: an interruption in here is not an unknown outcome.
+            if review_event == "APPROVE" and not still_this_diff(
+                    client, number, str(head_sha), base_sha, str((pr.get("base") or {}).get("ref") or ""), listed_files):
+                log(f"{repo} pr #{number}: posting COMMENT instead of APPROVE: the pull request is not the reviewed diff any more")
+                review_event = "COMMENT"
             # ``posting`` is the stage where the irreversible POST happens: an attempt
             # interrupted here has an unknown outcome and must never be auto-retried.
             # For an operator retry this write is load-bearing (``required``): without
@@ -8593,6 +8689,7 @@ def review_pr(
                     patch_gaps=len(patch_gaps),
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
+                    base_confirmed=base_confirmed,
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under
