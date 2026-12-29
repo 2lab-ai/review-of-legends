@@ -213,9 +213,28 @@ class OrchestratedReviewTest(Review):
         self.lead = [[call("correctness")], [report([], [DROP])]]
         self.assertTrue(self.review())
         self.assertEqual((self.comments, self.status()), ([], "success"))
-        self.assertIn("<summary>1 finding raised by a reviewer and not posted</summary>", self.body)
+        self.assertIn("<summary>What the orchestrator did not take over as raised: 1 not posted</summary>", self.body)
         self.assertIn("**P1** `src/rules.py:3` (correctness): Rules are lost — _not true of the code_: Address rules never enter "
                       "this list. (`src/rules.py:2`)", self.body)
+
+    def test_a_lowered_p1_is_listed_with_its_reason_even_without_a_line_to_post_it_on(self) -> None:
+        lowered = {**KEEP, "priority": 2, "lowered_because": "A retry sends them again.", "line": 900, "existing_code": "not in the diff"}
+        self.lead = [[call("correctness")], [report([lowered])]]
+        self.assertTrue(self.review())
+        self.assertEqual((self.comments, self.status()), ([], "success"))
+        self.assertIn("did not take over as raised: 1 P0/P1 lowered</summary>", self.body)
+        self.assertIn("(correctness): Rules are lost — _posted with a lower priority_: A retry sends them again. (`src/rules.py:3`)", self.body)
+
+    def test_a_long_list_of_what_was_left_out_never_makes_the_body_too_long(self) -> None:
+        self.reviewers["correctness"] = [{**GUARD, "title": "[P2] " + "t" * 150} for _ in range(120)]
+        left = [{"id": f"correctness#{n}", "why": "minor", "reason": "r" * orc.MAX_REASON_CHARS} for n in range(1, 121)]
+        self.lead = [[call("correctness")], [report([], left)]]
+        self.assertTrue(self.review())
+        self.assertLessEqual(len(self.body), svc.MAX_REVIEW_BODY_CHARS)
+        self.assertIn(f"- …and {120 - svc.MAX_LEFT_OUT_SHOWN} more", self.body)
+        tight = orc.Report(left=[orc.Left(orc.Raised("a#1", "a", GUARD, 2, False), orc.MINOR, "r")])
+        budget = [40]
+        self.assertEqual((svc.left_out_section(tight, budget), budget), ([], [40]))
 
     def test_a_report_that_is_wrong_comes_back_with_what_to_repair(self) -> None:
         def repaired(request):
@@ -242,6 +261,49 @@ class OrchestratedReviewTest(Review):
         self.assertTrue(self.review())
         self.assertEqual((len(self.comments), self.status()), (1, "failure"))
         self.assertIn("Findings: none raised by a reviewer, 1 found by the orchestrator, 1 in the report.", self.body)
+
+    def test_a_p1_only_the_orchestrator_says_and_nothing_shows_is_listed_and_blocks_nothing(self) -> None:
+        self.reviewers["correctness"] = []
+        unproven = report([{**KEEP, "sources": [], "evidence": [{"path": "src/rules.py", "quote": "    never_in_the_file(rules)"}]}])
+        self.lead = [[call("correctness")]] + [[unproven]] * (orc.MAX_REPAIRS + 1)
+        self.assertTrue(self.review())
+        self.assertEqual((self.comments, self.status()), ([], "success"))
+        self.assertIn("- **P1** `src/rules.py:3` (orchestrator): Address rules are lost on save — _not proven_:", self.body)
+
+    def test_a_run_that_failed_beside_one_that_answered_stays_open_until_it_is_repeated(self) -> None:
+        twice = (orc.RUN_REVIEWERS, {"reviewers": [{"agent": "correctness", "instructions": "a"}, {"agent": "correctness", "instructions": "THE OTHER"}]})
+        play = self.play
+        broken = True
+
+        def other_part_fails(request):
+            if broken and "THE OTHER" in request["messages"][0]["content"]:
+                return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}
+            return play(request)
+
+        self.model.close()
+        self.model = FakeModel(other_part_fails)
+        self.addCleanup(self.model.close)
+        self.reviewers.update(correctness=[], security=[LOST])
+
+        def told(request):
+            self.assertRegex(results(request)[0]["content"], r"correctness(\.2)? failed: what they were asked")
+            return [report([{**KEEP, "sources": ["security#1"]}])]
+
+        found = report([{**KEEP, "sources": ["security#1"]}])
+        self.lead = [[twice, call("security")], [found], told]
+        self.assertTrue(self.review())
+        self.assertIn("Reviewers: correctness (2 times, 1 did not finish), security; not called: tests.", self.body)
+        self.assertEqual(self.status(), "failure", "a P1 anybody raised fails the check of a required reviewer that did not finish")
+
+        def again(request):
+            nonlocal broken
+            broken = False
+            return [call("correctness")]
+
+        self.lead = [[twice, call("security")], again, [found]]
+        self.assertTrue(self.review())
+        self.assertIn("Reviewers: correctness (3 times), security; not called: tests.", self.body)
+        self.assertEqual(self.status(), "success")
 
     def test_only_a_required_reviewers_blocker_fails_the_check_unless_it_was_not_called(self) -> None:
         self.reviewers.update(correctness=[], security=[LOST])
@@ -318,10 +380,10 @@ class OrchestratedReviewTest(Review):
             self.reviewers["correctness"] = [LOST]
             return [call("correctness")]
 
-        self.lead = [[call("correctness")], again, [report([{**KEEP, "sources": ["correctness-2#1"]}])]]
+        self.lead = [[call("correctness")], again, [report([{**KEEP, "sources": ["correctness.2#1"]}])]]
         self.assertTrue(self.review())
         self.assertEqual({row["id"]: row["status"] for row in self.run_row["agents"]},
-                         {"orchestrator": "done", "correctness": "failed", "correctness-2": "done"})
+                         {"orchestrator": "done", "correctness": "failed", "correctness.2": "done"})
         self.assertIn("Reviewers: correctness (2 times); not called: security, tests.", self.body)
 
     def test_without_a_report_nothing_is_posted_and_what_the_reviewers_found_is_kept(self) -> None:
@@ -401,7 +463,7 @@ class SessionTest(unittest.TestCase):
         session._deadline = time.monotonic() + review_session.REPORT_RESERVE_SECONDS + 300
         text, failed = session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}] * 2 + [{"agent": "b", "instructions": "i"}]})
         self.assertFalse(failed)
-        self.assertEqual({item["id"] for run in json.loads(text.split("\n\n")[0]) for item in run["findings"]}, {"a#1", "a-2#1", "b#1"})
+        self.assertEqual({item["id"] for run in json.loads(text.split("\n\n")[0]) for item in run["findings"]}, {"a#1", "a.2#1", "b#1"})
         self.assertTrue(all(200 < seconds <= 300 for _, seconds in self.ran), self.ran)
         self.assertIn("nobody has opened in full (1): src/rules.py", text)
         session._deadline = time.monotonic() + review_session.REPORT_RESERVE_SECONDS + 10
@@ -410,6 +472,26 @@ class SessionTest(unittest.TestCase):
     def test_without_reviewers_the_tool_is_not_offered(self) -> None:
         self.assertNotIn(orc.RUN_REVIEWERS, [tool["name"] for tool in orc.tool_definitions([])])
         self.assertIn(orc.RUN_REVIEWERS, [tool["name"] for tool in orc.tool_definitions(["a"])])
+
+    def test_what_a_reviewer_opened_in_part_was_opened(self) -> None:
+        session = self.session()
+
+        def run(call_, tools, seconds):
+            tools.reader.call("read_file", {"path": "src/rules.py"})  # a changed file, but not its diff
+            return {"agent": call_.agent, "summary": "ok", "findings": []}
+
+        session._run_reviewer = run
+        session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})
+        text, failed = session.call(orc.SUBMIT_REPORT, report()[1])
+        self.assertTrue(failed)
+        self.assertIn("nobody has opened in full (1): src/rules.py", text)
+        self.assertEqual(session.call(orc.SUBMIT_REPORT, report()[1]), ("accepted", False))
+
+    def test_results_of_an_earlier_attempt_use_up_no_call(self) -> None:
+        session = self.session(max_runs=1, kept=[{"agent": "a", "summary": "kept", "findings": []}])
+        self.assertIn("Calls left: 1", session.status())
+        self.assertFalse(session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})[1])
+        self.assertIn("0 calls are left", session.call(orc.RUN_REVIEWERS, {"reviewers": [{"agent": "a", "instructions": "i"}]})[0])
 
     def test_after_the_report_the_review_is_over(self) -> None:
         session = self.session()

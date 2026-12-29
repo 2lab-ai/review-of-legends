@@ -210,9 +210,8 @@ MAX_UNPOSTED_BLOCKERS_SHOWN = 10
 # P2/P3 findings with no place on the diff, listed in a collapsed section of the body.
 MAX_UNPLACED_SHOWN = 20
 UNPOSTED_BLOCKER_BODY_CHARS = 600
-# Findings the orchestrator did not post, listed in the body with the reason.
+# Findings the orchestrator left out or lowered, listed in the body with the reason.
 MAX_LEFT_OUT_SHOWN = 40
-MAX_LEFT_OUT_CHARS = 15000
 MAX_FINDING_PATH_CHARS = 300
 MAX_FINDING_LINE = 10**7
 # A merged comment carries at most this many findings, so its header, entry and
@@ -4217,7 +4216,9 @@ def render_summary_prompt(
     if left_out:
         # The agents' own summaries above still speak of these: without this the summary would too.
         checked_payload = [
-            {"title": str(item.raised.raw.get("title") or ""), "why_not": item.reason} for item in left_out[:100]
+            {"agent": item.raised.agent, "path": extract_finding_path(item.raised.raw), "line": left_out_line(item.raised.raw),
+             "title": str(item.raised.raw.get("title") or ""), "why_not": item.reason}
+            for item in left_out[:100]
         ]
         checked_block = f"""
 Findings that are not posted, JSON (raised by a reviewer, then left out by the orchestrator after it
@@ -4759,8 +4760,13 @@ def run_agent(
     options: list[str] = []
     if seconds is not None and seconds < timeout:
         timeout = max(int(seconds), 1)
-        budget = str(max(timeout - RUNNER_GRACE_SECONDS, 1))
-        options = ["--timeout", budget, "--total-budget", budget]
+        budget = max(timeout - RUNNER_GRACE_SECONDS, 1)
+        # The configured reserve and shortest attempt are meant for the full time: kept as they are,
+        # a short window would belong to the fallback alone and the first model would be skipped.
+        options = [
+            "--timeout", str(budget), "--total-budget", str(budget),
+            "--fallback-reserve", str(min(300, budget // 4)), "--min-attempt-seconds", str(min(60, budget // 8)),
+        ]
     run = run_model(
         call.name if call else agent_id, prompt, agent.get("runner") or config.get("agent_runner") or {}, config_dir, run_dir,
         repo, pr, contract="json", timeout=timeout, policy=policy, artifact_root=artifact_root,
@@ -4826,9 +4832,12 @@ def orchestrator_instructions(settings: dict[str, Any], config_dir: Path) -> str
     return path.read_text(encoding="utf-8")
 
 
-#: The share of the orchestrator's time in which reviewers may run. The runner stops tool calls at three
-#: quarters of an attempt (llm_runner.TOOL_TIME_SHARE), and the answers must be checked before that.
-REVIEWER_TIME_SHARE = 0.7
+#: The share of the orchestrator's time kept for the model that takes over when the first one fails: it
+#: finds the reviewers' answers there, but has to check them and write the report itself.
+LEAD_FALLBACK_SHARE = 1 / 6
+#: The share in which reviewers may run. The runner stops tool calls at three quarters of an attempt
+#: (llm_runner.TOOL_TIME_SHARE), five eighths of the whole here, and the answers must be checked before that.
+REVIEWER_TIME_SHARE = 0.6
 ORCHESTRATOR_TOOL_TURNS = 200
 
 
@@ -4859,6 +4868,7 @@ def run_orchestrator(
             options=[
                 "--final-tool", orchestrator.SUBMIT_REPORT, "--max-tool-turns", str(ORCHESTRATOR_TOOL_TURNS),
                 "--timeout", budget, "--total-budget", budget,
+                "--fallback-reserve", str(int(timeout * LEAD_FALLBACK_SHARE)),
             ],
         )
     finally:
@@ -4885,10 +4895,20 @@ def reviewer_subject(agent: dict[str, Any], prompt: str | None) -> str:
     return f"{agent_focus(agent)}. {first[:400]}".strip()
 
 
-def reviewers_line(runs: Iterable[review_session.Run], available: Iterable[str]) -> str:
-    """Who was called and who was not, for the review body."""
+def reviewers_line(
+    runs: Iterable[review_session.Run], available: Iterable[str], failed: Iterable[review_session.Run] = (),
+) -> str:
+    """Who was called, who of them did not finish (``failed``) and who was not called, for the review body."""
     called = collections.Counter(run.agent for run in runs)
-    names = ", ".join(agent if count == 1 else f"{agent} ({count} times)" for agent, count in called.items())
+    lost = collections.Counter(run.agent for run in failed)
+
+    def name(agent: str, count: int) -> str:
+        notes = [f"{count} times"] if count > 1 else []
+        if lost[agent]:
+            notes.append(f"{lost[agent]} did not finish" if count > 1 else "did not finish")
+        return agent + (f" ({', '.join(notes)})" if notes else "")
+
+    names = ", ".join(name(agent, count) for agent, count in called.items())
     rest = [agent for agent in available if agent not in called]
     return f"{names or 'none, the orchestrator reviewed the change itself'}" + (f"; not called: {', '.join(rest)}" if rest else "")
 
@@ -5507,7 +5527,6 @@ def build_review_body(
         if report.reviewer_choice:
             lines[-1] += f" {plain_report_text(report.reviewer_choice)}"
         lines.extend(["", counts])
-        lines.extend(left_out_section(report.left))
     lines.extend(["", "### Agent summaries"])
     if report is not None and len(results) > 1:
         lines.append("_As each reviewer wrote it, before the orchestrator checked and merged the findings._")
@@ -5572,6 +5591,8 @@ def build_review_body(
             budget,
             limit=MAX_NOT_READ_ITEMS,
         ))
+    if report is not None:
+        lines.extend(left_out_section(report, budget))
     lines.extend(unplaced_findings_section(list(unplaced or []), budget))
     if still_open:
         lines.extend(bounded_section(
@@ -6947,38 +6968,52 @@ def plain_report_text(text: str) -> str:
     return orchestrator.plain(" ".join(str(text or "").split()))
 
 
-def left_out_section(left: list[orchestrator.Left]) -> list[str]:
-    """Every finding a reviewer raised that the report does not post, collapsed, with the reason; none when empty.
+def left_out_section(report: orchestrator.Report, budget: list[int]) -> list[str]:
+    """A collapsed body section, within ``budget[0]`` characters: what the report does not post as it was raised.
 
-    A P0/P1 also names the lines that decided it, so an author or a reviewer can disagree.
+    Every finding left out and every P0/P1 lowered, the worst first, each with
+    the reason and, for a P0/P1, the lines that decided it, so an author or a
+    reviewer can disagree. None when there is nothing to list.
     """
-    if not left:
+    items = sorted(
+        [*report.lowered, *report.left], key=lambda item: item.raised.priority if item.raised.priority is not None else 9)
+    if not items:
         return []
-    ranked = sorted(left, key=lambda item: item.raised.priority if item.raised.priority is not None else 9)
-    noun = "finding" if len(left) == 1 else "findings"
-    lines = ["", "<details>", f"<summary>{len(left)} {noun} raised by a reviewer and not posted</summary>", ""]
-    shown = used = 0
-    for item in ranked[:MAX_LEFT_OUT_SHOWN]:
-        raw = item.raised.raw
-        try:
-            line = int(extract_finding_line(raw))
-        except (TypeError, ValueError, OverflowError):
-            line = 0
-        finding = Finding(item.raised.agent, extract_finding_path(raw), line, "low", finding_title(raw), "", 0.0, item.raised.priority)
-        entry = (
-            f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
-            f"{html.escape(display_title(finding.title), quote=False)} — _{orchestrator.WHY[item.why]}_: "
-            f"{orchestrator.plain(item.reason)}"
-            + (f" ({orchestrator.places(item.evidence)})" if item.evidence else "")
-        )
-        if used + len(entry) > MAX_LEFT_OUT_CHARS:
-            break
-        lines.append(entry)
-        used += len(entry)
-        shown += 1
-    if len(left) > shown:
-        lines.append(f"- … and {len(left) - shown} more in this run's artifacts")
-    return [*lines, "", "</details>"]
+    counts = [f"{len(report.left)} not posted"] if report.left else []
+    counts += [f"{len(report.lowered)} P0/P1 lowered"] if report.lowered else []
+    closing = "</details>"
+    tail = len(closing) + 2
+    budget[0] -= tail
+    section = bounded_section(
+        ["<details>", f"<summary>What the orchestrator did not take over as raised: {', '.join(counts)}</summary>", ""],
+        [left_out_entry(item) for item in items],
+        budget,
+        limit=MAX_LEFT_OUT_SHOWN,
+    )
+    if not section:
+        budget[0] += tail
+        return []
+    return section + [closing, ""]
+
+
+def left_out_entry(item: orchestrator.Left) -> str:
+    raw = item.raised.raw
+    finding = Finding(
+        item.raised.agent, extract_finding_path(raw), left_out_line(raw), "low", finding_title(raw), "", 0.0, item.raised.priority)
+    return (
+        f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
+        f"{html.escape(display_title(finding.title), quote=False)} — _{orchestrator.SAID[item.why]}_: "
+        f"{orchestrator.plain(item.reason)}"
+        + (f" ({orchestrator.places(item.evidence)})" if item.evidence else "")
+    )
+
+
+def left_out_line(raw: dict[str, Any]) -> int:
+    """The line a raised finding names, 0 when it names none."""
+    try:
+        return int(extract_finding_line(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def quoted_finding_body(text: str) -> list[str]:
@@ -8130,6 +8165,8 @@ def review_pr(
             # Only who was called counts: which reviewers run is the orchestrator's decision.
             called = [agent_id for agent_id in by_id if any(result.get("agent") == agent_id for result in results)]
             answered_by = {str(result.get("agent")) for result in successful_agents}
+            # Some of its runs answered, another one failed and was not called again: its part of the change is open.
+            unfinished = {run.agent for run in session.failed_runs()}
             min_successful = min(int(config.get("min_successful_agents", len(agents))), len(called))
             # Which files somebody opened to the end. A partial review says how many in the scope nobody did;
             # the reviewed status stays a success (it records review history) and says so too.
@@ -8235,10 +8272,10 @@ def review_pr(
             raised_agents = successful_agents
             raised = session.raised()
             # A P0/P1 of the report fails the merge check when a required agent raised it, or
-            # the orchestrator itself. When it did not call every required one, every P0/P1
-            # does: the lens the repository asked for is then somewhere else in the report.
+            # the orchestrator itself. When a required one was not called or did not finish,
+            # every P0/P1 does: the lens the repository asked for is then somewhere else in the report.
             gate_ids = set(required_ids) | {orchestrator.ID}
-            if not set(required_ids) <= answered_by:
+            if not set(required_ids) <= answered_by - unfinished:
                 gate_ids |= set(by_id)
             own = sum(1 for item in report.findings if not item.get("sources"))
             report_note = orchestrator.counts_line(report, len(raised), own)
@@ -8330,7 +8367,7 @@ def review_pr(
                 )
                 for group in comment_groups
             ]
-            all_agents_succeeded = len(answered_by) == len(called)
+            all_agents_succeeded = len(answered_by - unfinished) == len(called)
             can_approve = approval_enabled(config) and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
@@ -8374,7 +8411,7 @@ def review_pr(
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
-                report=report, counts=report_note, called=reviewers_line(session.runs, by_id),
+                report=report, counts=report_note, called=reviewers_line(session.runs, by_id, session.failed_runs()),
             )
 
             if dry_run:
@@ -8505,8 +8542,10 @@ def review_pr(
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
                 skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
+                open_ = [agent_id for agent_id in required_ids if agent_id in unfinished]
                 required_status("success", (
                     f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
+                    else f"no P0/P1 finding; a run of {', '.join(open_)} did not finish" if open_
                     else f"required reviewers passed: {', '.join(required_ids)}"))
             reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
             # G3 runs only here, after a confirmed POST: the review body that names these

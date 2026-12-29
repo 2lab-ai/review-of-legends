@@ -14,7 +14,8 @@ The report is a model's answer, so this module does not take its word for it:
 - a P0/P1 that is lowered or left out needs lines quoted from the repository,
   which are looked up in the commit; without them it stays as raised;
 - a P0/P1 the report keeps needs such a quote as well: a check that opened
-  nothing is no check;
+  nothing is no check. Without one the raised findings behind it stay as they
+  were raised, and one of the orchestrator's own is not posted;
 - what is wrong goes back to the model, which repairs it; after
   ``MAX_REPAIRS`` rounds the report is settled by these rules instead.
 
@@ -51,6 +52,8 @@ MAX_EVIDENCE = 5
 MAX_INSTRUCTIONS_CHARS = 6000
 #: Without spaces. A shorter quote ("}", "return x") is in every file and shows nothing.
 MIN_QUOTE_CHARS = 8
+#: A longer quote shows no more, and is looked for at every line of the file.
+MAX_QUOTE_LINES = 12
 LOWERED_PRIORITY = 2
 
 WRONG = "wrong"
@@ -66,6 +69,10 @@ WHY = {
 }
 #: The only reasons that can leave out a P0/P1.
 WHY_BLOCKING = (WRONG, BY_DESIGN)
+LOWERED = "lowered"
+UNPROVEN = "unproven"
+#: What became of a finding that was not taken over as raised.
+SAID = {**WHY, LOWERED: "posted with a lower priority", UNPROVEN: "not proven"}
 
 _EVIDENCE = {
     "type": "array",
@@ -405,7 +412,7 @@ class Raised:
 
 @dataclasses.dataclass(frozen=True)
 class Left:
-    """A raised finding the report does not post, and why."""
+    """A raised finding the report does not take over as it was raised, and why."""
 
     raised: Raised
     why: str
@@ -422,8 +429,8 @@ class Report:
     left: List[Left] = dataclasses.field(default_factory=list)
     #: Ids posted as raised because the report did not settle them.
     as_raised: List[str] = dataclasses.field(default_factory=list)
-    #: Ids of raised P0/P1 that the report lowered.
-    lowered: List[str] = dataclasses.field(default_factory=list)
+    #: The raised P0/P1 that the report posts with a lower priority.
+    lowered: List[Left] = dataclasses.field(default_factory=list)
 
     def softened(self) -> bool:
         """Whether a raised P0/P1 was lowered or left out: such a head is not approved automatically."""
@@ -450,16 +457,16 @@ def _text(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
 def find_quote(text: str, quote: str) -> Optional[int]:
     """The 1-based line where ``quote`` starts in ``text``, None when it is not there.
 
-    Whole lines, one after the other, spacing and blank lines aside: part of a
-    line can say the opposite ("limit = 10" of "limit = 100", "return cached"
-    of "return cached if fresh else load()"). A line number or a diff's mark
-    copied along is forgiven.
+    Whole lines, one after the other, indentation and blank lines aside: part
+    of a line can say the opposite ("limit = 10" of "limit = 100", "return
+    cached" of "return cached if fresh else load()"). A line number or a
+    diff's mark copied along is forgiven.
     """
-    lines = [(number, _squeeze(line)) for number, line in enumerate(text.split("\n"), start=1) if line.strip()]
+    lines = [(number, line.strip()) for number, line in enumerate(text.split("\n"), start=1) if line.strip()]
     quote = _LINE_NUMBER.sub("", quote)
     for candidate in dict.fromkeys((quote, _DIFF_MARK.sub("", quote))):
-        wanted = [_squeeze(line) for line in candidate.splitlines() if line.strip()]
-        if len("".join(wanted).replace(" ", "")) < MIN_QUOTE_CHARS:
+        wanted = [line.strip() for line in candidate.split("\n") if line.strip()]
+        if len(wanted) > MAX_QUOTE_LINES or len("".join("".join(wanted).split())) < MIN_QUOTE_CHARS:
             continue
         for at in range(len(lines) - len(wanted) + 1):
             if all(lines[at + offset][1] == line for offset, line in enumerate(wanted)):
@@ -545,24 +552,32 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
                 continue  # its sources stay as raised
         sources = item.get("sources") if isinstance(item.get("sources"), list) else []
         covered = [found for found in (take(source, place) for source in dict.fromkeys(map(str, sources))) if found]
-        evidence = _evidence(item.get("evidence"), lookup)
         assert priority is not None
         worst = min((source.priority if source.priority is not None else 1 for source in covered if source.blocking), default=None)
-        note = ""
+        note = problem = ""
         if worst is not None and priority > 1:
             reason = _squeeze(_text(item.get("lowered_because"), MAX_REASON_CHARS))
             proof = _evidence(item.get("evidence"), lookup, [source.raw.get("existing_code") for source in covered])
             if reason and proof:
                 note = f"Raised as a P{worst}, lowered after a check in the code: {plain(reason)} ({places(proof)})"
-                report.lowered.extend(source.id for source in covered if source.blocking)
+                report.lowered.extend(Left(source, LOWERED, reason, proof) for source in covered if source.blocking)
             else:
                 names = ", ".join(source.id for source in covered if source.blocking)
-                problems.append(f"{place} lowers {names} (P{worst}) without " + (
-                    "lowered_because" if not reason else "evidence that is in the repository and outside the lines it quotes"))
-                priority = worst
-        elif priority <= 1 and not evidence:
-            problems.append(f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
-                            "exactly as read_file or diff showed them")
+                problem = f"{place} lowers {names} (P{worst}) without " + (
+                    "lowered_because" if not reason else "evidence that is in the repository and outside the lines it quotes")
+        elif priority <= 1 and not _evidence(item.get("evidence"), lookup):
+            problem = (f"{place} is a P{priority} without evidence that is in the repository: quote whole lines, "
+                       "exactly as read_file or diff showed them")
+        if problem:
+            problems.append(problem)
+            named.update(source.id for source in covered)
+            if not covered:
+                # Nobody else says it and nothing shows it: said in the review, but no reason to fail the merge check.
+                raw = {"path": path, "line": item.get("line"), "title": title}
+                report.left.append(Left(
+                    Raised(f"{ID}#{number}", ID, raw, priority, True), UNPROVEN,
+                    "The orchestrator raised it and quoted no line of the repository that shows it."))
+            continue  # its sources stay as raised
         for source in covered:
             settled[source.id] = place
         report.findings.append(_posted(

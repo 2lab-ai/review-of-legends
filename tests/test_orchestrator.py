@@ -110,22 +110,29 @@ class ReportTest(unittest.TestCase):
     def test_lowering_a_p1_takes_a_reason_and_evidence(self) -> None:
         lowered = finding("correctness#1", priority=2, lowered_because="A retry sends them again.")
         report, problems = read([lowered], [], raised("correctness#1"))
-        self.assertEqual((problems, report.lowered), ([], ["correctness#1"]))
+        self.assertEqual((problems, [(item.raised.id, item.why, item.reason) for item in report.lowered]),
+                         ([], [("correctness#1", orc.LOWERED, "A retry sends them again.")]))
         self.assertIn("_Raised as a P1, lowered after a check in the code: A retry sends them again. (`src/rules.py:2`)_", report.findings[0]["body"])
         self.assertTrue(report.softened())
         for change in ({"lowered_because": ""}, {"evidence": []}):
             with self.subTest(change):
                 report, problems = read([{**lowered, **change}], [], raised("correctness#1"))
+                self.assertEqual(len(problems), 1, problems)
                 self.assertIn("lowers correctness#1 (P1) without", problems[0])
-                self.assertEqual(report.findings[0]["priority"], 1)
+                self.assertEqual((report.as_raised, report.findings[0]["title"]), (["correctness#1"], "[P1] rules are lost"))
                 self.assertFalse(report.softened())
 
     def test_a_p1_of_the_report_needs_a_quote_from_the_repository(self) -> None:
         for sources in (["correctness#1"], []):
             with self.subTest(sources):
                 items = [raised("correctness#1")] if sources else []
-                _, problems = read([finding(*sources, evidence=[{"path": "src/rules.py", "quote": "not in the file at all"}])], [], *items)
+                report, problems = read([finding(*sources, evidence=[{"path": "src/rules.py", "quote": "not in the file at all"}])], [], *items)
+                self.assertEqual(len(problems), 1, problems)
                 self.assertIn("is a P1 without evidence", problems[0])
+                # What a reviewer raised stays as it was; what only this report says is named and not posted.
+                self.assertEqual([item["title"] for item in report.findings], ["[P1] rules are lost"] if sources else [])
+                self.assertEqual([(item.raised.agent, item.why) for item in report.left], [] if sources else [(orc.ID, orc.UNPROVEN)])
+                self.assertEqual(report.softened(), not sources)
         _, problems = read([finding(evidence=[{"path": "src/rules.py", "side": "before", "quote": "    guard(rules)"}])], [])
         self.assertEqual(problems, [], "a removed line is evidence too")
 
@@ -156,15 +163,21 @@ class ReportTest(unittest.TestCase):
 class QuoteTest(unittest.TestCase):
     TEXT = "limit = 100\nreturn cached if fresh else load()\n\nif a:\n    go(a)\n"
 
-    def test_whole_lines_with_spacing_and_copied_marks_forgiven(self) -> None:
-        self.assertEqual(orc.find_quote(self.TEXT, "return  cached if fresh else load()"), 2)
+    def test_whole_lines_with_indentation_and_copied_marks_forgiven(self) -> None:
+        self.assertEqual(orc.find_quote(self.TEXT, "    return cached if fresh else load()  "), 2)
         self.assertEqual(orc.find_quote(self.TEXT, "2\treturn cached if fresh else load()"), 2)
         self.assertEqual(orc.find_quote(self.TEXT, "+limit = 100\n return cached if fresh else load()"), 1)
 
     def test_part_of_a_line_says_something_else(self) -> None:
         self.assertIsNone(orc.find_quote(self.TEXT, "limit = 10"))
         self.assertIsNone(orc.find_quote(self.TEXT, "return cached"))
+        self.assertIsNone(orc.find_quote(self.TEXT, "return  cached if fresh else load()"), "inside a string a space counts")
         self.assertIsNone(orc.find_quote(self.TEXT, "if a:"), "too short to show anything")
+
+    def test_a_quote_has_a_length(self) -> None:
+        text = "".join(f"line number {n}\n" for n in range(40))
+        self.assertEqual(orc.find_quote(text, "\n".join(f"line number {n}" for n in range(3, 3 + orc.MAX_QUOTE_LINES))), 4)
+        self.assertIsNone(orc.find_quote(text, "\n".join(f"line number {n}" for n in range(4 + orc.MAX_QUOTE_LINES))))
 
 
 class ResultsTest(unittest.TestCase):
@@ -172,11 +185,11 @@ class ResultsTest(unittest.TestCase):
                {"agent": "correctness", "summary": "three", "findings": [3]}]
 
     def results(self, *findings, required=()):
-        items = {item.id: item for item in (raised("red-team#1", 1, "red-team"), raised("correctness#1"), raised("correctness-2#1"))}
+        items = {item.id: item for item in (raised("red-team#1", 1, "red-team"), raised("correctness#1"), raised("correctness.2#1"))}
         return {item["agent"]: item for item in orc.results_after(orc.Report(summary="S", findings=list(findings)), self.RESULTS, items, required)}
 
     def test_each_finding_goes_to_one_agent_the_required_one_first(self) -> None:
-        shared = {"priority": 1, "severity": "high", "sources": ["red-team#1", "correctness-2#1"]}
+        shared = {"priority": 1, "severity": "high", "sources": ["red-team#1", "correctness.2#1"]}
         after = self.results(shared, {"priority": 3, "sources": []}, required=["correctness"])
         self.assertEqual((after["correctness"]["findings"], after["red-team"]["findings"]), ([shared], []))
         self.assertEqual(after["orchestrator"]["findings"], [{"priority": 3, "sources": []}])

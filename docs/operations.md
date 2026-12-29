@@ -307,7 +307,8 @@ A review now goes like this:
 4. **It hands in the report**, which the service checks before it is posted.
 
 The review body opens with its summary, whom it called and why, and how many findings were raised,
-posted and left out. Everything it left out is listed below that with the reason.
+posted and left out. A collapsed list names every finding it left out and every P0/P1 it lowered, with
+the reason.
 
 **What the service checks.** The report is a model's answer, so these rules are code
 (`code_review_service/orchestrator.py`):
@@ -321,9 +322,12 @@ posted and left out. Everything it left out is listed below that with the reason
   that says what bounds it.
 - A P0/P1 the report keeps needs such a quote too, and every finding down to P2 a failure scenario.
 - What is missing or not backed by the code goes back to the orchestrator to repair, up to four times.
-  After that the service settles it: a finding the report did not settle is posted as it was raised.
+  After that the service settles it: a finding the report did not settle is posted as it was raised, and
+  a P0/P1 that only the orchestrator reports and shows no line for is listed as *not proven*, not posted.
 - A report on a change nobody opened is refused. Files under review that nobody opened in full are
   pointed out once; if they stay unopened the review is partial and names them.
+- A reviewer that failed is pointed out once too, also when another run of it answered. If nobody calls it
+  again, the review says it did not finish and is not approved automatically.
 
 A pull request on which it lowered or left out a P0/P1 is not approved automatically
 (*Auto-approve*): a person decides. An earlier thread is not resolved because the orchestrator left
@@ -344,8 +348,10 @@ although it is wrong.
   without a finding; `xhigh` and `max` add a second round of reviewers and look at every changed file
   again. The reviewers themselves run at the model policy's effort.
 - `timeout_seconds` (default `5400`) — for the whole review, reviewers included. Reviewers may run in
-  the first 70% of it, less ten minutes kept for the report.
-- `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review.
+  the first 60% of it, less ten minutes kept for checking their answers. A sixth of it is kept for a
+  model that takes over.
+- `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
+  from an earlier attempt do not count.
 - `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
 - `runner` — a runner of its own, as for an agent.
 
@@ -917,8 +923,8 @@ Edit `config/reviewer.json`:
     attempt is recorded failed with stage `required`, and the PR progress comment names the agent and why.
   - **Verdict**: the report keeps a P0/P1 (or a priority-less high severity) that the agent raised,
     alone or with others, or that the orchestrator found itself. When the orchestrator did not call
-    every required agent, any P0/P1 of the report counts: not calling the reviewer a repository
-    relies on cannot let a blocker through. The
+    every required agent, or a run of one failed and was not repeated, any P0/P1 of the report counts:
+    not calling the reviewer a repository relies on cannot let a blocker through. The
     service derives every agent's verdict from its findings: "patch is incorrect" exactly when it
     has a P0/P1, "patch is correct" otherwise, whatever the agent wrote in `overall_correctness`.
     A "patch is incorrect" without a P0/P1 is rewritten to "patch is correct" (and a P0/P1 under

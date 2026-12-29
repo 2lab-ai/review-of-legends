@@ -139,7 +139,6 @@ def _error(request_id: Any, code: int, message: str) -> Dict[str, Any]:
 
 
 class _Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
     review: ReviewServer
 
     def handle_error(self, request: Any, client_address: Any) -> None:

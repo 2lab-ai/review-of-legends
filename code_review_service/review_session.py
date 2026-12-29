@@ -30,12 +30,14 @@ _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body",
 
 @dataclasses.dataclass
 class Run:
-    """One call of one reviewer. ``name`` is the agent's id, with a number from its second call on."""
+    """One call of one reviewer. ``name`` is the agent's id, with ``.2`` and so on from its second call (no id holds a dot)."""
 
     name: str
     agent: str
     instructions: str = ""
     paths: Tuple[str, ...] = ()
+    batch: int = 0  #: which run_reviewers call it came with
+    opened: bool = False  #: it saw at least a part of the change
     result: Optional[Dict[str, Any]] = None
     raised: Tuple[orchestrator.Raised, ...] = ()
     reused: bool = False
@@ -102,7 +104,9 @@ class ReviewSession:
         self._lock = threading.RLock()
         self._telling = threading.Lock()
         self._deadline = float("inf")
+        self._batches = 0
         self._told_unread = False
+        self._told_failed = False
         self._closed = False
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel), thread_name_prefix="reviewer")
         self._server = review_mcp.ReviewServer(version=version, log=log)
@@ -174,13 +178,30 @@ class ReviewSession:
                 lines.append(f"- {agent}: {about}" + (f" [called {calls}x]" if calls else ""))
             if not self.agents:
                 lines.append("- none: review the change yourself")
-            lines.append(f"Calls left: {self._max_runs - len(self.runs)}")
+            lines.append(f"Calls left: {self._calls_left()}")
             lines.append(f"Each of them, and you, may open {self._max_diff_chars} characters of diff, about "
                          f"{self._max_diff_chars // review_tools.CHARS_PER_LINE} lines: split a larger change between them.")
             if self.runs:
                 lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(_answer, self.runs))]
             lines += ["", self._unread_note() or "Every file in this review has been opened in full by somebody."]
         return "\n".join(lines)
+
+    def _calls_left(self) -> int:
+        """What an earlier attempt called takes nothing from this one, which may have to open the files again."""
+        return self._max_runs - sum(1 for run in self.runs if not run.reused)
+
+    def failed_runs(self) -> List[Run]:
+        """The runs that failed and that no later call of the same reviewer made up for.
+
+        One that answered beside it had another assignment: it does not count.
+        """
+        with self._lock:
+            return [
+                run for run in self.runs
+                if run.failed and not any(
+                    other.agent == run.agent and other.batch > run.batch and other.result is not None and not other.failed
+                    for other in self.runs)
+            ]
 
     def _unread(self) -> List[str]:
         return review_tools.unread(self._in_review, self.coverage)
@@ -196,7 +217,7 @@ class ReviewSession:
     def _new_run(self, agent: str, instructions: str = "", paths: Sequence[str] = ()) -> Run:
         with self._lock:
             number = 1 + sum(1 for run in self.runs if run.agent == agent)
-            run = Run(agent if number == 1 else f"{agent}-{number}", agent, instructions, tuple(paths))
+            run = Run(agent if number == 1 else f"{agent}.{number}", agent, instructions, tuple(paths))
             self.runs.append(run)
             return run
 
@@ -227,7 +248,7 @@ class ReviewSession:
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
-            left = self._max_runs - len(self.runs)
+            left = self._calls_left()
             if len(asked) > left:
                 return f"{left} calls are left in this review; you asked for {len(asked)}", True
             seconds = self._deadline - time.monotonic() - REPORT_RESERVE_SECONDS
@@ -239,6 +260,9 @@ class ReviewSession:
                     [str(path) for path in item.get("paths") or []][: review_tools.MAX_DIFF_PATHS],
                 ) for item in asked
             ]
+            self._batches += 1
+            for run in runs:
+                run.batch = self._batches
         self._tell(runs)
         futures = {self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS): run for run in runs}
         for future in concurrent.futures.as_completed(futures):
@@ -269,6 +293,7 @@ class ReviewSession:
         finally:
             if connection is not None:
                 self.disconnect(connection)
+                run.opened = connection.reader.opened > 0
         self._finish(run, result)
 
     def _submit(self, args: Dict[str, Any]) -> Tuple[str, bool]:
@@ -287,6 +312,12 @@ class ReviewSession:
                 problems = problems + [
                     f"{self._unread_note()}. Open them or send a reviewer. If that is not possible, submit again: the "
                     "review will say that nobody read them"]
+            failed = [run.name for run in self.failed_runs()]
+            if failed and not self._told_failed:
+                self._told_failed = True
+                problems = problems + [
+                    f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
+                    "again or do it yourself, then submit again. The review will say which reviewer did not finish"]
             if problems and self.repairs < orchestrator.MAX_REPAIRS:
                 self.repairs += 1
                 return orchestrator.repair_message(problems), True
@@ -296,7 +327,7 @@ class ReviewSession:
         return "accepted", False
 
     def _opened(self) -> bool:
-        return self._own_reader.opened > 0 or any(self.coverage.read_by(run.name) for run in self.runs)
+        return self._own_reader.opened > 0 or any(run.opened for run in self.runs)
 
     def _look_up(self, path: str, side: str, quote: str) -> Optional[int]:
         try:

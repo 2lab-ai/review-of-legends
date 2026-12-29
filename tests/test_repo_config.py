@@ -398,7 +398,8 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         globbed = _Client([added, named, _file("src/B.cs")], rol_config=rol, merge_base="a" * 40)
         seen = self.run_review(globbed)
         globbed.merge_base.assert_not_called()
-        self.assertEqual(seen[0]["not_read"], {"src/New.g.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
+        self.assertEqual(seen[0]["in_review"], ["src/B.cs"])
+        self.assertEqual(set(seen[0]["outside"]), {"src/New.g.cs", "ApiClient/Generated/Client.cs"})
 
     def test_the_approval_reads_the_scope_at_the_pull_request_s_new_base(self) -> None:
         new_base = "e" * 40

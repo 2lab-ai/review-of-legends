@@ -184,10 +184,7 @@ def _clip(line: str, limit: int = MAX_LINE_CHARS) -> str:
 
 def _lines(text: str) -> List[str]:
     """Lines as git and GitHub count them: a form feed or U+2028 ends none (str.splitlines would)."""
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return [line[:-1] if line.endswith("\r") else line for line in lines]
+    return [line.removesuffix("\r") for line in text.removesuffix("\n").split("\n")] if text else []
 
 
 class Change:
@@ -302,7 +299,10 @@ class Change:
             if key in self._diffs:
                 self._diffs.move_to_end(key)
                 return self._diffs[key]
-        names = [f":(literal){name}" for name in dict.fromkeys((item.path, item.old_path)) if name]
+        names = [name for name in dict.fromkeys((item.path, item.old_path)) if name]
+        # A name also stands for everything below it: where a directory took a file's place, the diff of
+        # the file would bring along what is in there, a secret path included.
+        names = [f":(literal){name}" for name in names] + [f":(exclude,literal){name}/" for name in names]
         # .gitattributes of the pull request can call a text file binary, which would hide its change here.
         as_text = ["--text"] if item.added is None and self._is_text(item) else []
         code, data, cut = self.git([
@@ -337,8 +337,9 @@ class Change:
         path = str(path).strip()
         while path.startswith("./"):
             path = path[2:]
-        if not path or "\0" in path:
-            raise ToolError("give a path from the repository root")
+        if "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
+            # Git resolves "src/../x" and "src//x" itself: one file, one spelling, and the secret check reads that one.
+            raise ToolError("give a plain path from the repository root")
         if self.secret(path):
             raise ToolError(f"{path} is a secret path and is never read")
         spec = f"{self.commits[side]}:{path}"
@@ -438,6 +439,7 @@ class Reader:
         self.diff_left = self.max_diff_chars
         self.read_left = self.max_read_chars
         self.opened = 0  # calls that showed a changed file
+        self._shown: List[Tuple[Any, ...]] = []  # what the call at hand showed, for the coverage
         self.coverage.forget(self.who)
 
     def call(self, name: Any, args: Any) -> Tuple[str, bool]:
@@ -448,9 +450,12 @@ class Reader:
             return f"there is no tool {str(name)[:60]!r}", True
         args = args if isinstance(args, dict) else {}
         with self._lock:
+            self._shown = []
             try:
                 if name == "diff":
-                    return self.diff(args), False
+                    text = self.diff(args)
+                    self._count_shown()
+                    return text, False
                 if self.read_left <= 0:
                     return "the reading budget of this conversation is used up: answer with what you have read", True
                 text = tools[name](args)
@@ -460,8 +465,15 @@ class Reader:
                 return f"the call failed: {type(exc).__name__}", True
             if len(text) > self.read_left:
                 text = text[: self.read_left] + "\n[cut: the reading budget of this conversation is used up]"
+            else:
+                self._count_shown()
             self.read_left -= len(text)
             return text, False
+
+    def _count_shown(self) -> None:
+        """Only now: a call that failed half way, or an answer that was cut, showed nobody what it had put together."""
+        for shown in self._shown:
+            self.coverage.add(self.who, *shown)
 
     # ---------------------------------------------------------- the change
     def changed_files(self, args: Dict[str, Any]) -> str:
@@ -505,19 +517,16 @@ class Reader:
         room = min(MAX_DIFF_RESULT_CHARS, self.diff_left)
         out: List[str] = []
         left: List[str] = []
-        for item in chosen:
-            if left:
-                left.append(item.path)
-                continue
+        for index, item in enumerate(chosen):
             lines = self.change.diff_lines(item, context)
             shown = [_clip(line, MAX_DIFF_LINE_CHARS) for line in lines]
             size = sum(len(line) + 1 for line in shown)
             if out and size > room:
-                left.append(item.path)
-                continue
+                left = [entry.path for entry in chosen[index:]]
+                break
             if not lines:
                 out.append(f"{item.path}: {item.status}, no change in its content")
-                self.coverage.add(self.who, item, context, 1, 0, 0)
+                self._shown.append((item, context, 1, 0, 0))
                 continue
             if start > len(lines):
                 raise ToolError(f"the diff of {item.path} has {len(lines)} lines")
@@ -534,10 +543,10 @@ class Reader:
             for number in range(start, last + 1):
                 if len(lines[number - 1]) > MAX_DIFF_LINE_CHARS:
                     if number > first:
-                        self.coverage.add(self.who, item, context, first, number - 1, len(lines))
+                        self._shown.append((item, context, first, number - 1, len(lines)))
                     first = number + 1
             if last >= first:
-                self.coverage.add(self.who, item, context, first, last, len(lines))
+                self._shown.append((item, context, first, last, len(lines)))
             if last < len(lines):
                 out.append(f"[lines {start}-{last} of the {len(lines)} of this diff; go on with paths [\"{item.path}\"] "
                            f"and start_line {last + 1}]")
@@ -588,12 +597,16 @@ class Reader:
             raise ToolError(f"{path} is empty")
         if start > len(lines):
             raise ToolError(f"{path} has {len(lines)} lines")
+
+        def head(last: int) -> str:
+            return f"{path} ({side} the change), lines {start}-{last} of {len(lines)}"
+
         out: List[str] = []
-        used = 0
+        used = len(head(end)) + 1
         last = start - 1
         for number in range(start, end + 1):
             line = f"{number}\t{_clip(lines[number - 1])}"
-            if used + len(line) > MAX_RESULT_CHARS and out:
+            if used + len(line) > min(MAX_RESULT_CHARS, self.read_left) and out:
                 break
             out.append(line)
             used += len(line) + 1
@@ -601,7 +614,7 @@ class Reader:
         if not out:
             raise ToolError(f"lines {start}-{end} of {path} are no range")
         self._note_change_read(path, side, start, last, lines)
-        return "\n".join([f"{path} ({side} the change), lines {start}-{last} of {len(lines)}", *out])
+        return "\n".join([head(last), *out])
 
     def _note_change_read(self, path: str, side: str, start: int, last: int, lines: List[str]) -> None:
         """Reading a changed file opens the change; an added (or removed) one read to the end is its whole diff."""
@@ -612,7 +625,7 @@ class Reader:
         self.opened += 1
         whole = {"added": AFTER, "removed": BEFORE}.get(item.status) == side
         if whole and not any(len(line) > MAX_LINE_CHARS for line in lines[start - 1:last]):
-            self.coverage.add(self.who, item, -1, start, last, len(lines))
+            self._shown.append((item, -1, start, last, len(lines)))
 
     def search(self, args: Dict[str, Any]) -> str:
         pattern, side = args.get("pattern"), _side(args)
@@ -645,9 +658,9 @@ class Reader:
         for raw in data.decode("utf-8", errors="replace").split("\n"):
             # With -z and -n git ends the path AND the line number with a NUL: "<commit>:<path>\0<line>\0<text>".
             parts = raw.split("\0", 2)
-            if len(parts) != 3:
-                continue
-            path = parts[0].split(":", 1)[-1]
+            commit, _, path = parts[0].partition(":")
+            if len(parts) != 3 or commit != self.change.commits[side]:
+                continue  # a path that holds a line feed: its end alone would pass for a path of its own
             if self.change.secret(path) or (wanted is not None and not wanted.fullmatch(path)):
                 continue
             total += 1

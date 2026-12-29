@@ -154,6 +154,19 @@ class ChangeTest(_Case):
         self.assertEqual(self.ok(reader, "search", pattern="TOKEN", side="before"), rt.NO_MATCHES)
         self.assertEqual(self.ok(reader, "list_files", glob="keys/**"), "no files match")
 
+    def test_the_diff_of_a_file_a_directory_took_the_place_of_holds_only_the_file(self) -> None:
+        reader = self.reader({"settings": "one\ntwo\n"}, {"settings": None, "settings/.env": "TOKEN=1\n", "settings/app.py": "x = 1\n"})
+        text = self.ok(reader, "diff", paths=["settings"])
+        self.assertIn("-two", text)
+        for part in ("TOKEN", ".env", "x = 1"):
+            self.assertNotIn(part, text)
+        self.assertIn("+x = 1", self.ok(reader, "diff"))
+        self.assertNotIn("TOKEN", self.ok(reader, "diff"))
+
+    def test_a_line_feed_in_a_secret_path_does_not_get_it_past_the_search(self) -> None:
+        reader = self.reader({"a": "a\n"}, {"a": "a\n", ".ssh/odd\nname.txt": "PRIVATE line\n", "plain.txt": "PRIVATE too\n"})
+        self.assertEqual(self.ok(reader, "search", pattern="PRIVATE"), "plain.txt:1: PRIVATE too")
+
     def test_a_base_without_a_common_commit_or_a_short_id_is_refused(self) -> None:
         base, head = make_change(self.repo, BEFORE, AFTER)
         with self.assertRaises(ValueError):
@@ -199,6 +212,33 @@ class CoverageTest(_Case):
         self.ok(reader, "read_file", path="added.py")
         self.ok(reader, "read_file", path="gone.py", side="before")
         self.assertEqual(reader.coverage.read(), {"added.py", "gone.py"})
+
+    def test_what_the_reading_budget_kept_back_was_not_read(self) -> None:
+        added = "".join(f"line {n}\n" for n in range(40))
+        for budget, shown in ((200, False), (20, False), (2000, True)):
+            with self.subTest(budget=budget):
+                self.repo = self.repo.with_name(f"repo{budget}")
+                reader = self.reader({"a": "a\n"}, {"new.txt": added}, max_read_chars=budget)
+                text = self.ok(reader, "read_file", path="new.txt")
+                self.assertEqual("line 39" in text, shown)
+                self.assertEqual("new.txt" in reader.coverage.read(), shown)
+                if budget == 200:
+                    self.assertRegex(text, r"lines 1-\d+ of 40\n(?s:.*)\d+\tline \d+$")  # whole lines, and it says which
+
+    def test_a_diff_call_that_fails_half_way_showed_nothing(self) -> None:
+        reader = self.reader({"a": "a\n"}, {"b.txt": "b\n", "c.txt": "c\n"})
+        real = reader.change.diff_lines
+
+        def slow(item, context):
+            if item.path == "c.txt":
+                raise rt.ToolError("that took longer than 60s")
+            return real(item, context)
+
+        with mock.patch.object(reader.change, "diff_lines", slow):
+            self.refused(reader, "diff", paths=["b.txt", "c.txt"])
+        self.assertEqual((reader.opened, reader.coverage.read()), (0, frozenset()))
+        self.ok(reader, "diff", paths=["c.txt"])
+        self.assertEqual(reader.coverage.read(), {"c.txt"})
 
     def test_a_line_that_was_cut_was_not_read(self) -> None:
         reader = self.reader({"a.js": "x\n"}, {"a.js": "y" * 5000 + "\n"})
@@ -259,7 +299,7 @@ class RepositoryTest(_Case):
         (self.repo / "src/app.py").write_text("changed in the working tree\n", encoding="utf-8")
         (self.repo / "link").symlink_to("/etc/hosts")
         self.assertNotIn("working tree", self.ok(reader, "read_file", path="src/app.py"))
-        for path in ("../secret", "/etc/hosts", "link", ".git/config", "src"):
+        for path in ("../secret", "/etc/hosts", "link", ".git/config", "src", "src/../src/app.py", "src//app.py", "src/./app.py", "src/app.py/"):
             with self.subTest(path=path):
                 self.refused(reader, "read_file", path=path)
 
