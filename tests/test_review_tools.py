@@ -198,8 +198,11 @@ class ChangeTest(_Case):
 
     def test_what_github_lists_is_compared_with_the_clone(self) -> None:
         change = self.reader().change
-        listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0} for item in change.files()]
+        listed = [{"filename": item.path, "additions": item.added or 0, "deletions": item.deleted or 0,
+                   **({"previous_filename": item.old_path} if item.old_path else {})} for item in change.files()]
         self.assertEqual(rt.differing(change, listed), frozenset())
+        other_source = [{**item, "previous_filename": "gone.py"} if item["filename"] == "new_name.py" else item for item in listed]
+        self.assertEqual(rt.differing(change, other_source), {"new_name.py"})
         listed[0] = {**listed[0], "additions": 99}
         self.assertEqual(rt.differing(change, [*listed, {"filename": "elsewhere.py"}]), {listed[0]["filename"], "elsewhere.py"})
 

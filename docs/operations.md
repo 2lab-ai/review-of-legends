@@ -214,7 +214,8 @@ add to the threads already on the PR. Four switches in `config/reviewer.json` un
   earlier attempt by a dashboard retry, or unless every agent it names opened its file's whole diff in
   this review: a file it did not open to the end, or one not in the PR's file list under
   its current name (GitHub's reported renames are followed; a reverted or further-moved file is
-  not re-checked) keeps its threads open. Paths compare exactly (`a.py` and `src/a.py` are two
+  not re-checked) keeps its threads open. So does a file the review leaves out, and one whose change in the
+  clone is not the one GitHub lists (its old name or its counted lines differ). Paths compare exactly (`a.py` and `src/a.py` are two
   files) once `.`, `..` and doubled slashes are folded; an absolute path inside the review's clone becomes the repository path, and any other
   longer path counts as raised for every PR file it ends in (a wrong pick could resolve a thread the
   finding keeps open). The review body names
