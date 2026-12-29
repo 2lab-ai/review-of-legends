@@ -278,6 +278,8 @@ class ResultsTest(unittest.TestCase):
             finding_ = {"priority": 1, "severity": "high", "sources": order}
             after = orc.results_after(orc.Report(findings=[finding_]), [{"agent": name, "findings": []} for name in "abc"], items, ["a", "b"])
             self.assertEqual([item["agent"] for item in after if item["findings"]], ["c"], order)
+            self.assertEqual({item["agent"]: svc.settle_verdict(item)["overall_correctness"] for item in after if item["agent"] != orc.ID},
+                             {"a": "patch is correct", "b": "patch is correct", "c": "patch is incorrect"})
 
     def test_two_runs_of_one_reviewer_are_one_result_and_a_failed_one_does_not_hide_the_other(self) -> None:
         self.assertEqual(self.results()["correctness"]["summary"], "two three")

@@ -8436,7 +8436,8 @@ def review_pr(
                 succeeded=frozenset(
                     str(result.get("agent")) for result in successful_agents if result.get("reused") is not True
                 ),
-                seen=session.read_by(),
+                # What the review does not count as read settles no earlier thread either.
+                seen={agent: read - differing for agent, read in session.read_by().items()},
                 renamed=renamed,
                 files=frozenset(str(item.get("filename")) for item in files if item.get("filename")),
                 head=str(head_sha),

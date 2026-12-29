@@ -398,6 +398,12 @@ class Change:
             raise ToolError(f"{path} is a binary file")
         return data.decode("utf-8", errors="replace")
 
+    def has(self, path: str) -> bool:
+        """Whether ``path`` is a file before or after the change, asked by name: a repository can be too large to list."""
+        if not path or "\0" in path:
+            return False
+        return any(self.git(["cat-file", "-t", f"{commit}:{path}"])[1].strip() == b"blob" for commit in self.commits.values())
+
     def paths(self, side: str = AFTER) -> List[str]:
         """Every file on ``side`` but the secret ones."""
         with self._lock:

@@ -382,12 +382,7 @@ class ReviewSession:
     def _is_file(self, name: str) -> bool:
         """Whether this is a file's name, whatever is in it: "app/[id]/page.tsx" is one. Files outside the review and
         those that are gone after the change count."""
-        if name in self._in_review:
-            return True
-        try:
-            return name in self.change.paths() or name in self.change.paths(review_tools.BEFORE)
-        except review_tools.ToolError:
-            return False  # a repository too large to list
+        return name in self._in_review or self.change.has(name)
 
     def _tell(self, runs: Sequence[Run]) -> None:
         """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""
