@@ -239,7 +239,7 @@ class ProgressCommentMetadataTest(unittest.TestCase):
             summary_meta={"model": "grok-4.6", "effort": "xhigh", "input_tokens": 100, "output_tokens": 20},
         )
         self.assertIn("**Model policy:** `gpt-6-astra[1m]` (effort xhigh) → `grok-4.6` · source: dashboard", body)
-        self.assertIn("| 1 | correctness | Correctness / regressions | ✅ Done | grok-4.6 · xhigh · 2 attempts | in 1,000 / out 200 / cache read 300 | P2 x 1 |", body)
+        self.assertIn("| 1 | correctness | Correctness | ✅ Done | grok-4.6 · xhigh · 2 attempts | in 1,000 / out 200 / cache read 300 | P2 x 1 |", body)
         self.assertIn("| 2 | security | Security / trust boundaries | ❌ Failed | — | — | agent failed |", body)
         self.assertIn("**Tokens so far:** in 1,100 / out 220 / cache read 300 (2 agent(s) reported usage) · **Models used:** `grok-4.6`", body)
         self.assertIn("<details>", body)

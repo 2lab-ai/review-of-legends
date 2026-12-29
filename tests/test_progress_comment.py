@@ -98,7 +98,7 @@ class ProgressCommentTest(unittest.TestCase):
         self.assertIn("오케스트레이터가 리뷰어 **2개**를 호출했습니다.", body)
         self.assertIn("**진행 상황: 1 / 2 완료**", body)
         self.assertIn("| # | Reviewer | Focus | Status | Model · effort | Tokens | 결과 요약 |", body)
-        self.assertIn("| 1 | correctness | Correctness / regressions | ✅ Done | — | — | P2 x 1 |", body)
+        self.assertIn("| 1 | correctness | Correctness | ✅ Done | — | — | P2 x 1 |", body)
         self.assertIn("| 2 | security | Security / trust boundaries | ⏸ Queued | — | — | — |", body)
         self.assertNotIn("Model policy:", body)
         self.assertNotIn("<details>", body)

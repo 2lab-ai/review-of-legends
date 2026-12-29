@@ -71,12 +71,12 @@ def call_everyone(session: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
     session._own_reader.opened = 1
     kept = {run.agent for run in session.runs}
     open_all(session, orchestrator.ID)
-    for agent in session.agents:
-        open_all(session, agent)
     asked = [{"agent": agent, "instructions": "look"} for agent in session.agents if agent not in kept]
     if asked:
         text, failed = session.call(orchestrator.RUN_REVIEWERS, {"reviewers": asked})
         assert not failed, text
+    for agent in session.agents:  # after the calls: a reviewer that connects starts with nothing opened
+        open_all(session, agent)
     settle(session)
     return {"agent": orchestrator.ID, "summary": session.report.summary, "findings": []}
 

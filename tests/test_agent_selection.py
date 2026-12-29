@@ -62,7 +62,7 @@ class ShippedConfigTest(unittest.TestCase):
             # render_prompt appends a "Review standard" that defers to the agent's finding definition;
             # each prompt must state its definition and keep the diff-only rule.
             self.assertIn("defers to this definition", text)
-            self.assertIn("diff-only rule still applies", text)
+            self.assertIn("what comes from the change still applies", text)
             self.assertIn("overall_correctness", text)
         self.assertIn("Never P0 or P1", simplify)
         self.assertIn("ponytail", simplify)

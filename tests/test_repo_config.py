@@ -389,7 +389,7 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         down = svc.ServiceError("GitHub API GET failed: 502")
         down.status_code = 502  # type: ignore[attr-defined]  # as the client raises it: not a rate limit
         unknown.merge_base.side_effect = down
-        self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unknown)[0]["diff"])
+        self.assertIn("src/Foo.cs", self.run_review(unknown)[0]["in_review"])
         # Asked only when a notice alone leaves an existing file out: not for a plain PR, and not for
         # a new file with the notice or an existing one a generated glob names.
         plain = _Client(self.files())
