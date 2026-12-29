@@ -14,12 +14,14 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   into it, checks out the PR head, and runs the review agents from that clone.
 - All Markdown files under the cloned repository's `./rules/**/*.md` path are read and injected
   into every review agent prompt.
-- Generated files, documentation and vendored dependencies are left out of the diff the agents
-  read, and secret paths are left out of every prompt; every changed file the agents did not read in full is
-  named on the review with its reason (see *Review scope*).
-- Every P0/P1 the agents raise is checked against the whole repository before it is posted: one that
-  the code contradicts is not posted, one whose impact is overstated becomes a P2 (see *Checking
-  blocking findings*).
+- One model leads the review: it reads the change, chooses which reviewer agents to call, checks
+  their findings in the code, merges duplicates and writes the report that is posted (see *The
+  orchestrator*).
+- No prompt carries a diff. The orchestrator and the reviewers open the change and the repository
+  before and after it with read-only tools (see *Review tools*).
+- Generated files, documentation and vendored dependencies are not reviewed, and secret paths are never
+  shown to a model; every changed file nobody opened in full is named on the review with its reason
+  (see *Review scope*).
 - Review comments are posted through the pull request review endpoint with `path`, `line`, and
   `side: RIGHT` on added lines. Findings on one line share a comment, a finding the bot already has
   an open thread for is not posted again, and outdated bot threads are resolved (see *Finding
@@ -35,7 +37,7 @@ configurable review agents, and posts one GitHub PR review containing a summary 
     LLM agents that decide P0/P1 see attacker-influenced PR titles, bodies, and diffs).
   - The PR author appears in the `approval.trusted_authors` allowlist (also in
     `config/reviewer.json`). An empty or missing list disables approvals entirely.
-  - All configured agents returned a valid response (no quorum failure).
+  - All agents the orchestrator called returned a valid response (no quorum failure).
   - No agent emitted a P0/P1 finding, checked against the **raw** agent results — a P0/P1 that
     fails to map onto an added diff line still blocks approval.
   - The bot identity is not the PR author (GitHub blocks self-approval anyway; the service falls
@@ -51,8 +53,9 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   `true` (also for `once` without `--pr`; an explicit `--pr N` reviews a draft); a queued review
   whose PR goes back to draft, closes or merges is dropped. A first-run baseline leaves drafts out,
   so marking one ready starts its first review.
-- Reviews are not posted unless `min_successful_agents` agents return valid JSON, and every
-  **required** agent finished (see *Configure agents*).
+- Reviews are not posted unless the orchestrator handed in a report, `min_successful_agents` of the
+  agents it called answered (all of them when it called fewer), and every **required** agent it called
+  finished (see *Configure agents*).
 - A head whose review was not posted (quorum or a required agent failed, or the review raised: a
   clone timeout, a diff fetch or GitHub API error — stage `error`) is retried by the poll
   loop at most `auto_retry_attempts` times in total (default 3), waiting
@@ -63,14 +66,15 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   another automatic attempt will run (and not before when, UTC) or that retries stopped. An admin
   retry from the dashboard and `once --force` always run; `once --pr N` without `--force` honours
   the limit.
-- An attempt that ends without a review because of the quorum or a required agent keeps the
-  results of the agents that succeeded, so the dashboard's **Retry failed agents** re-runs only the
-  others (see *Admin dashboard*). The poll loop's automatic retries still run every agent.
+- An attempt that ends without a review because of the quorum, a required agent or a missing report
+  keeps the results of the agents that succeeded, and the dashboard's **Retry and reuse** hands
+  them to the orchestrator of the next attempt (see *Admin dashboard*). The poll loop's automatic
+  retries start over.
 - Findings use the same review bar as the Soma review workflow: newly introduced, discrete,
   actionable issues only, with P0-P3 priority tags and optional overall correctness verdicts.
 - A separate executive summary agent synthesizes the completed review results into a Greptile-style
   PR timeline comment and updates the existing summary comment on subsequent reviews.
-- Before the reviewer agents are dispatched, one agent writes a visual outline of the change (why,
+- Before the orchestrator starts, one agent writes a visual outline of the change (why,
   what a reviewer must know, and diff-shaped views of the implementation) and posts it as a PR
   comment — once per PR, never blocking the review. See below.
 - Each posted PR review includes the running service version from `VERSION`. In deployed builds,
@@ -206,9 +210,9 @@ add to the threads already on the PR. Four switches in `config/reviewer.json` un
   people: its title cannot show the finding was not raised again; the log counts these threads. A finding an agent
   places on a line the diff did not add still counts as raised (it gets no inline comment, but it
   keeps the thread open). A thread is also kept open when an agent it names did not run to the end in
-  this review (a quorum can post without it) or was reused from an earlier attempt by a dashboard
-  retry (it read that attempt's diff), or unless its file's whole patch reached the agents: a file
-  cut at `max_diff_chars`, omitted by GitHub for a large file, or not in the PR's file list under
+  this review (the orchestrator did not call it, or a quorum posted without it) or was reused from an
+  earlier attempt by a dashboard retry, or unless every agent it names opened its file's whole diff in
+  this review: a file it did not open to the end, or one not in the PR's file list under
   its current name (GitHub's reported renames are followed; a reverted or further-moved file is
   not re-checked) keeps its threads open. Paths compare exactly (`a.py` and `src/a.py` are two
   files) once `.`, `..` and doubled slashes are folded; an absolute path inside the review's clone becomes the repository path, and any other
@@ -283,78 +287,117 @@ not on an added line* (and still blocks approval and a required status), and any
 collapsed *N findings with no place on an added line* section (up to 20). The daemon log counts the
 findings placed by quoted code, moved to another file, placed by line, and left without a place.
 
-### Checking blocking findings
+### The orchestrator
 
-Reviewer agents read the diff, with about three lines of context around each change, and cannot open
-a file. A P0/P1 therefore often rests on a guess about code nobody showed them. On one production
-release 44 of 55 P1 findings were closed as wrong; for about two thirds of them the answer was in code
-outside the diff, and the agents' confidence was the same for right and wrong ones.
+**In short:** one model leads each review. It opens the change, decides which reviewers to call,
+checks what they say in the code, and writes the one report that is posted.
 
-After the agents finish, each P0/P1 goes to one more model run that can open the repository at the
-reviewed commit. It answers with a verdict, a reason and quoted lines:
+Before v1.7.0 every configured agent ran on every review, each read the same pasted diff, and what
+they said was posted as they said it. On one production release 44 of 55 P1 findings were closed as
+wrong; for about two thirds of them the answer was in code outside the diff.
 
-- `confirmed` — posted as raised.
-- `overstated` — the observation holds, but something bounds the harm: posted as a P2 that says what.
-- `refuted` — what it says about the code is false: not posted. The model answers separately whether the
-  observation itself is true; if it is, or if that answer is missing, the service posts the finding as a
-  P2 whatever the verdict says, so harmless today is not hidden.
-- `by_design` — it does, and a comment or document in the repository gives a reason that holds: not
-  posted. Never for a security hole or lost data.
-- `unsure` — posted as raised.
+A review now goes like this:
 
-**Leaving a finding out takes two models.** One that the first run would not post is checked again by
-another model of the policy, fallbacks first, never the one that gave the first verdict (a fallback may
-have stood in for the primary model). It is not told that verdict. Only when both find that it does not
-hold is it left out. When the second only lowers it, it is posted as a P2; when they disagree, or no
-other model answers, it stays as raised. A policy with one model leaves nothing out: such a finding is
-posted as a P2 with the reason, and so is one where two names of the policy turn out to be served by the
-same upstream model. (Asked twice, one model repeats its own mistakes.) Lowering a finding to a P2 takes
-one model: it stays on the pull request as a comment.
+1. **The orchestrator reads the change** with the review tools below.
+2. **It calls reviewers.** The configuration says who *may* be called (*Configure agents*); who is
+   called, how often, on which files and with what assignment is the orchestrator's decision.
+   Reviewers run side by side, up to `max_parallel_agents`; it can call more once it has their answers.
+3. **It checks every finding in the code**, merges those with one cause, and looks once more at
+   files nobody raised anything on.
+4. **It hands in the report**, which the service checks before it is posted.
 
-**A finding is never lost by accident.** The service looks up every quote, as whole lines, in the
-reviewed commit itself. A verdict without a quote that is really there, or with nothing but the finding's own quote, a run that read no code, failed or ran out of
-time, a missing or contradictory answer, a verdict that does not name the finding: the finding stays
-exactly as the agent raised it, and the review says so. The
-review body has a section **Blocking findings checked against the repository** with the counts and, in
-a collapsed list, every finding that was not posted with its reason and `path:line`.
+The review body opens with its summary, whom it called and why, and how many findings were raised,
+posted and left out. Everything it left out is listed below that with the reason.
 
-**What it cannot know.** It reads this repository only. A claim that turns on something the repository does
-not show — how a library or a command line tool behaves, what another repository or a server does — may
-be confirmed although it is wrong. And whether a quoted line supports a verdict is a model's judgement,
-which is why it takes two models to leave a finding out.
+**What the service checks.** The report is a model's answer, so these rules are code
+(`code_review_service/orchestrator.py`):
 
-**What it changes downstream.** The required status, the inline comments and the executive summary
-read the findings after the check. Two things still read them as raised: a thread the bot opened
-earlier is not resolved because the check left its finding out, and a pull request on which the check
-lowered or left out a P0/P1 is not approved automatically (*Auto-approve*, and the App's own
-`APPROVE`): a person decides.
+- Every finding a reviewer raised is in the report, alone or merged with others, or is listed as not
+  posted with a reason: *not true of the code*, *a documented decision*, *true, not worth a comment*
+  or *not part of this change*.
+- A P0/P1 is left out only as untrue or as a documented decision, and only with lines quoted from the
+  repository. The service looks each quote up in the reviewed commits, as whole lines; the finding's
+  own quote does not count. When what it says is true but the harm is bounded, it is posted as a P2
+  that says what bounds it.
+- A P0/P1 the report keeps needs such a quote too, and every finding down to P2 a failure scenario.
+- What is missing or not backed by the code goes back to the orchestrator to repair, up to four times.
+  After that the service settles it: a finding the report did not settle is posted as it was raised.
+- A report on a change nobody opened is refused. Files under review that nobody opened in full are
+  pointed out once; if they stay unopened the review is partial and names them.
 
-**What the model can read.** Three read-only tools (`read_file`, `search`, `list_files`) over the git
-objects of the reviewed commit: not the working tree, nothing outside the repository, no symlink
-target, and no secret path (see *Review scope*). It executes nothing. More of the repository reaches
-the model than with the diff alone; switch the check off where that is not wanted.
+A pull request on which it lowered or left out a P0/P1 is not approved automatically
+(*Auto-approve*): a person decides. An earlier thread is not resolved because the orchestrator left
+its finding out: thread evidence reads the findings as they were raised.
 
-Settings, `finding_check` in `config/reviewer.json` (an absent block or key is the default):
+**What it cannot know.** It reads this repository only. A claim about something the repository does not
+show — how a library or a command line tool behaves, what another service does — may be confirmed
+although it is wrong.
 
-- `enabled` (default `true`) — `false` posts every P0/P1 as raised.
-- `timeout_seconds` (default `1800`) — for the whole check, both runs together. A run takes up to 4
-  findings; runs go in parallel, up to `max_parallel_agents`. What is not decided in time stays as
-  raised.
-- `max_findings` (default `24`) — how many P0/P1 of one review are checked, P0 first; the rest stay as
-  raised.
-- `effort` (default `""`: the model policy's) — the effort of the check alone.
+**Settings**, `orchestrator` in `config/reviewer.json` (an absent block or key is the default):
 
-The check runs on the review's model policy through `llm_runner`; with another runner (the Codex
-rollback) it does not run. A review without a P0/P1 runs nothing more than before. `rol doctor` prints
-whether it is on. Its model and tokens are the `finding-check` row of the progress comment's metadata,
-and are counted in the review's totals.
+- `model` (default `""`: the model policy's model) — an id or alias, as in *Model policy*. When it
+  fails, the model policy's models take over; a model that takes over starts from what the called
+  reviewers already answered.
+- `effort` (default `"high"`) — the model's reasoning effort. It also says how much to do: `low` calls
+  one or two reviewers or none and posts only what the opened code proves; `medium` calls the few that
+  are needed; `high` calls one for every subject the change touches and looks a second time at files
+  without a finding; `xhigh` and `max` add a second round of reviewers and look at every changed file
+  again. The reviewers themselves run at the model policy's effort.
+- `timeout_seconds` (default `5400`) — for the whole review, reviewers included. Reviewers may run in
+  the first 70% of it, less ten minutes kept for the report.
+- `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review.
+- `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
+- `runner` — a runner of its own, as for an agent.
+
+An admin can set the model and the effort on the dashboard's Settings page (section
+**Orchestrator**; `GET`, `PUT {"model", "effort"}` and `DELETE /api/settings/orchestrator`, store key
+`orchestrator`). The dashboard's value beats the config's and applies from the next attempt. A retry
+that pins a model policy runs the orchestrator on exactly that policy. `rol doctor` prints the
+config's values.
+
+When the orchestrator hands in no report (every model failed, or time ran out) nothing is posted:
+the attempt fails with stage `orchestrator`, is retried like any failed attempt, and keeps what the
+reviewers answered for a dashboard retry.
+
+**What it costs.** Reviewers that open the repository read far more than a pasted diff. A 384-line
+pull request measured on 2026-12-29 took 17 minutes and 0.8M input tokens plus 7.9M cached ones for
+six reviewers, where the version before took 3 to 10 minutes. `effort`, `max_reviewer_runs` and the
+model policy's effort are the levers.
+
+### Review tools
+
+No prompt carries a diff. Every reviewer, the orchestrator and the visual outline open the change
+themselves, with five read-only tools:
+
+- `changed_files` — the changed files with status and size; those outside the review are marked.
+- `diff` — the unified diff of the files the model names (or of everything under review), with as
+  many context lines as it asks for.
+- `read_file`, `search`, `list_files` — any file of the repository, `side: "after"` (the pull
+  request's head) or `side: "before"` (where its branch left the base, the old side of the diff
+  GitHub shows).
+
+They are served over MCP: each review starts a server on a loopback port
+(`code_review_service/review_mcp.py`, Streamable HTTP with JSON answers), and each model run gets a
+token of its own in a private `mcpServers` file that is deleted after the run. `llm_runner.py` takes
+that file as `--mcp-config`; the service adds the flag by itself. Any other runner command must name
+the file with the `{mcp_config}` placeholder (for example `--mcp-config {mcp_config}` for an agent
+CLI that reads such a file); a runner that takes neither fails its agent and `rol doctor` says so.
+
+**What they can read.** The git objects of the two commits, not the working tree: nothing outside
+the repository, no symlink target, and no secret path (*Review scope*), whether by its name or by the
+name the pull request gave it. A `.gitattributes` in the pull request cannot hide a text change. They
+execute nothing. One conversation may open `max_diff_chars` characters of diff and read 600,000 more
+of the repository; each call is bounded in time and size.
+
+`tools.jsonl` among a run's artifacts lists every call: who opened what, whom the orchestrator called
+with which assignment, and every report it handed in.
 
 ### Review scope
 
-The agents read the patches of the files in the review scope (`code_review_service/review_scope.py`).
-The other changed files appear in their prompt by name only, marked `[not in the diff below: <reason>]`,
-with an instruction not to report on them or on their absence. Line comments land only on files in
-the scope.
+The files in the review scope (`code_review_service/review_scope.py`) are what the orchestrator and the
+reviewers are asked to open. The other changed files are marked `[outside this review: <reason>]` in the
+`changed_files` tool: a reviewer may read them, not report on them. Line comments land only on files
+in the scope.
 
 **Left out by default** — the three `exclude_categories`:
 
@@ -371,11 +414,9 @@ Test files, `requirements.txt`, `CMakeLists.txt` and other code stay in. The ful
 `.env.template`, `.env.dist`), anything under a `.ssh` directory, `id_rsa`, `id_dsa`, `id_ecdsa`,
 `id_ed25519`, `.netrc`, `.npmrc`, `.pypirc`, `.dockercfg`, `.docker/config.json`, `*.pem`, `*.key`,
 `*.p12`, `*.pfx`, `*.jks`, `*.keystore` — by the file's name, or the name it was renamed from. No
-setting brings them back; the review names them. They are left out of every prompt the service
-builds: the diff and the repository rules (a `rules/**/*.md` file with such a name is skipped too).
-The reviewer agents read nothing but that prompt, and the check of blocking findings refuses the same
-paths (*Checking blocking findings*). A runner that opens the checkout itself —
-the Codex rollback runner — can still read them; it is outside this guarantee.
+setting brings them back; the review names them. The review tools refuse them on both sides of the
+change, and a `rules/**/*.md` file with such a name is left out of the prompts. An agent CLI used as a
+runner that opens the checkout itself can still read them; it is outside this guarantee.
 
 **Bringing files back** — `review_scope` in `config/reviewer.json`:
 
@@ -469,8 +510,7 @@ a JSON object at `.github/rol.config`:
 
 **Comment text** (`exclude_comments`). The agents' prompt says this repository's reviews leave
 comments out: no finding on comment wording, typos, or comments that are missing or out of date. The
-diff is not changed — every line, comments included, still reaches the agents and counts toward
-`max_diff_chars` — because a comment can be code: directives (`eslint-disable`, `@ts-ignore`, `NOLINT`,
+diff they open keeps every line, comments included, because a comment can be code: directives (`eslint-disable`, `@ts-ignore`, `NOLINT`,
 `//go:build`, pragmas), security-scanner suppressions (`nosec`, `trivy:ignore`, `NOSONAR`,
 `gitleaks:allow`, `checkov:skip`), doctests, magic comments, cgo preambles, template text, a Java Unicode escape
 or a C line splice that ends a comment, and CI, deploy and infrastructure annotations. The prompt tells
@@ -486,85 +526,82 @@ its tags with an effect (`@deprecated`, `@internal`) are code.
 *Files this review did not read* lists each file with its reason (up to 50; the count covers all):
 
 - a scope reason above: a secret path, a category, or `review_scope.exclude`;
-- `past the diff budget (max_diff_chars)` — the patch did not fit in `max_diff_chars` (default
-  180,000 characters, filled in GitHub's file order). The dashboard's Settings page shows the value in
-  effect and lets an admin replace it (see *Review limits on the dashboard*);
-- `GitHub sent no patch (the diff is too large)` — lines changed, but neither GitHub's file list nor the
-  pull request's diff carries a usable patch. GitHub's file list leaves out the patch of a large file
-  even in a small pull request (a 104 KB, 1,476-line added file, for one); when such a file is in the
-  review scope (by its path), the daemon fetches the pull request's whole diff once (`pulls/<n>`,
-  `Accept: application/vnd.github.v3.diff`: the comparison the file list comes from) and reads those
-  files from it. No diff is fetched for files the scope leaves out by path. The pull request is read
-  just before and just after that diff. The read before must show the base, head and base branch
-  the review started with, and its `updated_at` must lie at least 2 seconds behind GitHub's clock
-  (the response's `Date`; `updated_at` has second precision). A pull request updated just now is read
-  again after a wait of at most 4 seconds, twice at most; an `updated_at` ahead of GitHub's clock
-  fills nothing.
-  A patch is used only when the read after shows the same base, head, base branch and `updated_at`
-  (no retarget, push or other edit while the diff was read), every hunk is whole, its added and its
-  deleted lines each equal GitHub's counts for the file, and its `index` line names the blob GitHub's
-  file list gives.
-  Each filled patch is then checked against the two reviewed commits, whose git trees (`git/trees`;
-  a symlink's own blob, never its target's) give the file's blob at the merge base of the base and
-  head commits (`compare/<base>...<head>`) and at the head: the patch's `index` line must name both
-  (an added file absent at the merge base, a removed one at the head), with the same file modes,
-  and, as the `index` line abbreviates blob IDs, the patch must turn the merge base's file into the
-  head's line for line (both blobs are read, 32 MB at most per review). A branch moved and moved back
-  while the diff was served need not touch `updated_at`; fixed commits cannot move. A patch that
-  does not pass, or cannot be checked, is dropped again: no agent reads it, no comment is placed on
-  it, and the file is listed as `unverified` below (the daemon log names both blobs and the merge
-  base). A directory at the path, or a file in the way above it, counts as no file there (a file
-  replaced by a directory, or the reverse), as does a path below a submodule; a submodule at the
-  path does not. A path listed twice is not checked.
-  The merge base must be a full commit ID; the check relies on GitHub's answers being for the
-  objects it asks for, as the rest of the review relies on the file list and the diff. The first lookup that fails (a throttle, a missing commit,
-  an answer of another shape) leaves the remaining fills unverified with no further requests, as does
-  a check past 60 seconds (each request gets what is left of that time as its timeout). A
-  file that needs more than 40 trees, a tree answer over 1 MB, 100,000 tree entries in all or the
-  blob bytes left stays unverified; later files are still checked from what is cached. The whole
-  recovery (the reads of the pull request, its diff and the check) runs in a thread of its own: at 60
-  seconds the review goes on with what was verified by then, whatever it was waiting for (DNS, a
-  proxy, TLS). At most four such threads run at once across reviews; a review that finds none free
-  does not fill. A thread stuck in the network (a proxy or a body that trickles in under the socket
-  timeout, or a redirect followed after the deadline) keeps its slot until its connection gives
-  up: the limit is four such threads, and the
-  reviews meanwhile go on without filling. Recovery is also skipped, and no recovery request sent,
-  while the GitHub API quota last seen is under 1,000 requests, so the reviews themselves come first
-  (with a token whose hourly limit is 1,000, recovery is therefore off). The comparison that names
-  the merge base is read up to 8 MB. A renamed file must be gone at
-  the head and new at the merge base; shallow paths are checked first. The files' texts are compared as bytes, so an unchanged line outside the hunks need
-  not be UTF-8. A renamed file's patch must come from the old path
-  the file list names. A review that filled a file says so in its
-  header (`Recovered from the pull request's diff: …`) and is never auto-approved: an approval rests only
-  on GitHub's own per-file patches, and such a review takes back the approver's earlier approvals
-  like a failing one.
-  Listed here: a file that diff does not carry, whose part is not UTF-8 or appears twice (a type
-  change), a pull request that changed while its diff was read, or a diff GitHub refuses to send (the
-  daemon log says so);
-- `GitHub's patch is shorter than the change (cut by GitHub)` — the patch carries fewer added and
-  deleted lines than GitHub counts for the file;
-- `GitHub sent no patch, and the pull request's diff for it could not be verified against the
-  reviewed commits` — the fill above found a patch, but its old side did not match the file at the
-  reviewed merge base or could not be checked;
+- `nobody opened its whole diff` — the file is under review, and neither a reviewer nor the
+  orchestrator opened its diff to the end. One conversation may open `max_diff_chars` characters of
+  diff (default 180,000), so the orchestrator splits a larger change between several reviewers. The
+  dashboard's Settings page shows the value in effect and lets an admin replace it (see *Review
+  limits on the dashboard*);
 - `no text diff (binary file)`. A rename with no change has nothing to read and is not listed.
 
-The files that make a review partial are listed first. When the diff budget, or a missing or cut
-patch, kept the agents from a file in the scope, the review is
+**Files GitHub sends no patch for.** The reviewers diff the change in the clone, so such a file is
+reviewed like any other. Inline comments and approvals still rest on GitHub's patches, so the daemon
+tries to recover a missing one. GitHub's file list leaves out the patch of a large file
+even in a small pull request (a 104 KB, 1,476-line added file, for one); when such a file is in the
+review scope (by its path), the daemon fetches the pull request's whole diff once (`pulls/<n>`,
+`Accept: application/vnd.github.v3.diff`: the comparison the file list comes from) and takes those
+files' patches from it. No diff is fetched for files the scope leaves out by path. The pull request is read
+just before and just after that diff. The read before must show the base, head and base branch
+the review started with, and its `updated_at` must lie at least 2 seconds behind GitHub's clock
+(the response's `Date`; `updated_at` has second precision). A pull request updated just now is read
+again after a wait of at most 4 seconds, twice at most; an `updated_at` ahead of GitHub's clock
+fills nothing.
+A patch is used only when the read after shows the same base, head, base branch and `updated_at`
+(no retarget, push or other edit while the diff was read), every hunk is whole, its added and its
+deleted lines each equal GitHub's counts for the file, and its `index` line names the blob GitHub's
+file list gives.
+Each filled patch is then checked against the two reviewed commits, whose git trees (`git/trees`;
+a symlink's own blob, never its target's) give the file's blob at the merge base of the base and
+head commits (`compare/<base>...<head>`) and at the head: the patch's `index` line must name both
+(an added file absent at the merge base, a removed one at the head), with the same file modes,
+and, as the `index` line abbreviates blob IDs, the patch must turn the merge base's file into the
+head's line for line (both blobs are read, 32 MB at most per review). A branch moved and moved back
+while the diff was served need not touch `updated_at`; fixed commits cannot move. A patch that
+does not pass, or cannot be checked, is dropped again: no inline comment is placed on the file, and
+the pull request is not approved automatically (the daemon log names both blobs and the merge
+base). A directory at the path, or a file in the way above it, counts as no file there (a file
+replaced by a directory, or the reverse), as does a path below a submodule; a submodule at the
+path does not. A path listed twice is not checked.
+The merge base must be a full commit ID; the check relies on GitHub's answers being for the
+objects it asks for, as the rest of the review relies on the file list and the diff. The first lookup that fails (a throttle, a missing commit,
+an answer of another shape) leaves the remaining fills unverified with no further requests, as does
+a check past 60 seconds (each request gets what is left of that time as its timeout). A
+file that needs more than 40 trees, a tree answer over 1 MB, 100,000 tree entries in all or the
+blob bytes left stays unverified; later files are still checked from what is cached. The whole
+recovery (the reads of the pull request, its diff and the check) runs in a thread of its own: at 60
+seconds the review goes on with what was verified by then, whatever it was waiting for (DNS, a
+proxy, TLS). At most four such threads run at once across reviews; a review that finds none free
+does not fill. A thread stuck in the network (a proxy or a body that trickles in under the socket
+timeout, or a redirect followed after the deadline) keeps its slot until its connection gives
+up: the limit is four such threads, and the
+reviews meanwhile go on without filling. Recovery is also skipped, and no recovery request sent,
+while the GitHub API quota last seen is under 1,000 requests, so the reviews themselves come first
+(with a token whose hourly limit is 1,000, recovery is therefore off). The comparison that names
+the merge base is read up to 8 MB. A renamed file must be gone at
+the head and new at the merge base; shallow paths are checked first. The files' texts are compared as bytes, so an unchanged line outside the hunks need
+not be UTF-8. A renamed file's patch must come from the old path
+the file list names. A review that filled a file says so in its
+header (`Recovered from the pull request's diff: …`) and is never auto-approved: an approval rests only
+on GitHub's own per-file patches, and such a review takes back the approver's earlier approvals
+like a failing one.
+No patch is recovered for a file that diff does not carry, whose part is not UTF-8 or appears twice (a
+type change), when the pull request changed while its diff was read, or when GitHub refuses to send
+the diff (the daemon log says so). A finding in a file without a patch is listed in the review body
+instead of on a line, and the approval says *GitHub sent no whole patch for N file(s)*.
+
+The files that make a review partial are listed first. When nobody opened the whole diff of a file in
+the scope, the review is
 **partial**: the header says `(partial review)`, the section opens with a warning, and the
 `reviewed/<base>` status description ends in `; partial: N of M files in scope not read` (M counts the
 files in the review scope, not the files left out by it). The status stays
 `success`: it records that a review was posted. Files left out by the scope alone do not make a
 review partial.
 
-**Too large: stacked pull requests.** A partial review also tells the author to split the change
-into stacked pull requests (smaller parts, each built on the one before it, reviewed and merged in
-order), with the numbers that decided it. Past the diff budget
-it names the size of the reviewed files' diff and the limit and where that limit is set, e.g. *the
-diff of the files it reviews is 274,012 characters and this review reads up to 180,000
+**Too large: stacked pull requests.** When a partial review's diff is larger than one reviewer may
+open, the review also tells the author to split the change into stacked pull requests (smaller parts,
+each built on the one before it, reviewed and merged in order), with the numbers that decided it, e.g.
+*the diff of the files it reviews is 274,012 characters and one reviewer opens up to 180,000
 (`max_diff_chars`, config/reviewer.json)*; the size reads *at least* when GitHub sent a reviewed
-file's patch short or not at all, since only what GitHub sent is counted. It always asks for parts
-under that limit. For a file GitHub sends no whole patch for, it also asks to spread that file's
-change over several parts, so GitHub sends the file's whole diff in each. A part that is
+file's patch short or not at all, since only what GitHub sent is counted. A part that is
 squash-merged is not an ancestor of the next part's branch, so the advice says to move only the
 next part's own commits onto the updated base, leaving out every commit the squash already includes
 (also ones merged in from the earlier part), check that changes made in a merge survive (a rebase
@@ -721,14 +758,14 @@ the account has write access.
 
 A review **passes** when all of these hold:
 
-- every agent selected for the repository returned a result (no quorum shortfall);
+- every agent the orchestrator called returned a result (no quorum shortfall);
 - no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks,
-  and so does one the check against the repository lowered or left out (*Checking blocking findings*);
+  and so does one the orchestrator lowered or left out (*The orchestrator*);
 - no required agent failed its verdict;
-- **every changed file of the pull request was reviewed**: the agents read each one in full. Any
-  file on the review's "not read in full" list blocks approval, whatever the reason: cut because
-  the PR is larger than `max_diff_chars`, cut by GitHub, sent without a patch, binary, or left out
-  by the review scope (generated, documentation, vendored, `review_scope.exclude`, secret paths).
+- **every changed file of the pull request was reviewed**: somebody opened each one in full. Any
+  file on the review's "not read in full" list blocks approval, whatever the reason: opened by nobody,
+  binary, or left out by the review scope (generated, documentation, vendored, `review_scope.exclude`,
+  secret paths). So does a file GitHub sent no whole patch for.
   A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.
@@ -769,7 +806,7 @@ outcome is unknown):
 
 - **Passes:** the service reads the PR again with the App. It approves only when all of these hold:
   the head is still the reviewed commit; the PR still targets the reviewed base; the PR is open
-  and not a draft; every file the agents read came with GitHub's own patch (none was read from the
+  and not a draft; every file under review came with GitHub's own patch (none was recovered from the
   pull request's diff); GitHub counts no more changed files than the review read; the changed files and
   their patches are still the ones reviewed (a retarget or a stacked parent that landed changes
   them under the same head); the base branch drops stale approvals (above); and the approver key
@@ -856,9 +893,12 @@ stale approvals on new commits.
 
 Edit `config/reviewer.json`:
 
-- Add, remove, or disable entries in `agents`. Seven agents ship on by default (correctness,
-  security, maintainability, tests, reliability, red-team, simplify); `server-architect` ships
-  with `"opt_in": true`, so it runs nowhere until a repository switches it on. Every agent
+- Add, remove, or disable entries in `agents`: the reviewers the orchestrator **may** call. Which of
+  them run on a pull request is its decision (*The orchestrator*). Eight agents ship on by default
+  (correctness, regression, security, maintainability, tests, reliability, red-team, simplify);
+  `server-architect` ships with `"opt_in": true`, so it can be called nowhere until a repository
+  switches it on. The first paragraph of an agent's prompt tells the orchestrator what it is for.
+  The id `orchestrator` is taken. Every agent
   (enabled or not) needs an `id` of 1-64 lowercase letters, digits or `-`, starting with a letter
   or digit; any other id fails at startup, because it could not take a dashboard override.
 - Switch agents per repository in `repository_agents`, keyed by `owner/name`:
@@ -870,12 +910,15 @@ Edit `config/reviewer.json`:
   selected count fail at startup (`doctor` prints the per-repository list). A switch on an agent
   that is globally `"enabled": false` is accepted and the agent runs nowhere. The model-policy
   metadata on a PR is judged on the runners that repository actually executes.
-- Mark an agent `"required": true` (default `false`) when the review must not pass without it.
+- Mark an agent `"required": true` (default `false`) when a P0/P1 it raises must block the merge.
   Required covers two failures:
-  - **Run**: the agent does not finish — timeout, every model in the ladder exhausted, or invalid
-    JSON. The attempt ends like a quorum failure: no review is posted, the attempt is recorded
-    failed with stage `required`, and the PR progress comment names the agent and why.
-  - **Verdict**: the agent finishes with a P0/P1 finding (or a priority-less high severity). The
+  - **Run**: the orchestrator called the agent and it never finished — timeout, every model in the
+    ladder exhausted, or invalid JSON. The attempt ends like a quorum failure: no review is posted, the
+    attempt is recorded failed with stage `required`, and the PR progress comment names the agent and why.
+  - **Verdict**: the report keeps a P0/P1 (or a priority-less high severity) that the agent raised,
+    alone or with others, or that the orchestrator found itself. When the orchestrator did not call
+    every required agent, any P0/P1 of the report counts: not calling the reviewer a repository
+    relies on cannot let a blocker through. The
     service derives every agent's verdict from its findings: "patch is incorrect" exactly when it
     has a P0/P1, "patch is correct" otherwise, whatever the agent wrote in `overall_correctness`.
     A "patch is incorrect" without a P0/P1 is rewritten to "patch is correct" (and a P0/P1 under
@@ -890,8 +933,8 @@ Edit `config/reviewer.json`:
   `review-of-legends/required/main`) on the PR head: `pending` as soon
   as the attempt starts, `success` when the review is posted and every required agent passed,
   `failure` when a required agent failed its verdict, `error` when the review was not posted
-  (a required agent did not finish, the quorum failed, or anything raised — the diff fetch, the
-  clone, posting), so a re-run of a head never keeps an earlier result. The base branch is part
+  (a required agent did not finish, the quorum failed, the orchestrator handed in no report, or
+  anything raised — the diff fetch, the clone, posting), so a re-run of a head never keeps an earlier result. The base branch is part
   of the context because two open PRs can share a head commit with different bases (different
   diffs, different verdicts) and GitHub keys a status by commit and context. To block merging,
   make the context for that branch a required status check in its branch protection (for
@@ -907,7 +950,8 @@ Edit `config/reviewer.json`:
 - Point `prompt_path` at any Markdown instruction file.
 - Override `agent_runner.command` globally, or add a per-agent `runner` object.
 - Available placeholders in runner args: `{prompt_file}`, `{work_dir}`, `{run_dir}`,
-  `{artifact_dir}`, `{service_root}`, `{agent_id}`, `{repo}`, `{pr_number}`, and `{head_sha}`.
+  `{artifact_dir}`, `{service_root}`, `{agent_id}`, `{repo}`, `{pr_number}`, `{head_sha}`, and
+  `{mcp_config}` (the file that connects the model to the review tools; see *Review tools*).
 
 The default runner is `code_review_service/llm_runner.py`, a stdlib-only script that POSTs
 the rendered prompt to an Anthropic-Messages-compatible proxy (llmux) and writes the model's
@@ -1027,13 +1071,9 @@ Model fallback runs in order: the primary `--model` first, then each `--fallback
 policy in one place changes it for every agent. Requests carry no vendor client-identity or
 billing metadata: the body is the model, the token budget, the prompt, and the effort.
 
-**Rollback:** the previous Codex CLI runner is preserved in
-`config/reviewer.json` under `agent_runner_codex_rollback`; copy its `command` back into
-`agent_runner.command` to revert (the Codex auth-copy code path is still in the service).
-
 ### Visual outline comment
 
-Before any reviewer agent runs, one agent drafts a humanlayer `visual-pr`-style outline of the
+Before the orchestrator starts, one agent opens the change (*Review tools*) and drafts a humanlayer `visual-pr`-style outline of the
 change and posts it as a PR timeline comment: **왜 이 변경인가** (one sentence), **다이어그램** (one
 Mermaid diagram of the changed behaviour, below), **리뷰어가 알아야 할 것** (1-3 bullets a reviewer
 would be hurt by not knowing), and **변경 개요** — the smallest set of "show me" views that explain
@@ -1225,16 +1265,16 @@ PR titles, bodies, and diffs are attacker-controlled. To make prompt-injection l
   are **not** passed through and would have to be allow-listed explicitly.
 - `HOME` and `CODEX_HOME` are redirected to private subdirectories of the PR's run dir.
   With the default llmux runner no credential file is copied at all (the proxy holds the
-  accounts); when the Codex rollback runner is active, only the operator's
+  accounts); when the runner command is `codex`, only the operator's
   `~/.codex/auth.json` is copied (not symlinked) into the isolated `CODEX_HOME`. Set
   `agent_runner.isolate_home` to `false` to opt out.
-- The default llmux runner makes exactly one kind of side effect: HTTP POSTs to the
-  configured `--base-url`. It executes nothing from the PR checkout and reads nothing but
-  `{prompt_file}`, so the agent process is read-only toward the repository by construction.
-  The check of blocking findings adds `--repo-dir`: read-only tools over the reviewed commit's git
-  objects, bounded in time, size and number of calls (*Checking blocking findings*).
-  (The Codex rollback runner instead relies on `--sandbox read-only`,
-  `--ignore-user-config`, and `--ignore-rules`.) Repository `./rules/**/*.md` files are
+- The default llmux runner makes two kinds of requests: to the configured `--base-url`, and to the
+  review's own tool server on this host. It executes nothing from the PR checkout, and the tools only
+  read git objects (*Review tools*), so a model is read-only toward the repository by construction.
+  Each model run has a token of its own; only the orchestrator's can call reviewers and hand in the
+  report, and every token dies with its run. A reviewer's answer reaches the orchestrator as data, and
+  the report passes the checks in *The orchestrator* whatever a pull request told the model.
+  Repository `./rules/**/*.md` files are
   still used because the service reads them from the clone and injects them into the
   prompt explicitly.
 - Review prompts, agent responses, and stdout/stderr captures are written with mode `0600`.
@@ -1616,20 +1656,21 @@ with the same validation the daemon applies (see *Model policy* above).
 **Retry** (admin; the attempt page, `POST /api/runs/{id}/retry` with body `{"head_sha", "model_policy"?,
 "scope"?}`) queues a new attempt of a failed, interrupted or stale one on the same head:
 
-- An attempt that ended because too few agents succeeded or a required agent failed keeps the
-  results of the agents that succeeded (in the dashboard store: at most 32 results, 32,000
-  characters each and 128,000 in total; a result over that is not kept and its agent runs again).
-  Its panel offers **Retry failed agents (N)**, N being the agents without a kept result, and
-  **Retry all agents**, with a line naming the agents whose results are reused.
-- A reused result is used as it is: its findings, verdict, summary and the models it ran on count
-  toward the quorum, the required check, the executive summary and the posted review exactly like
-  a fresh one. The new attempt's agent rows and the PR progress comment mark those agents
+- An attempt that ended because too few agents succeeded, a required agent failed or the orchestrator
+  handed in no report keeps the results of the agents that succeeded (in the dashboard store: at most 32 results, 32,000
+  characters each and 128,000 in total; a result over that is not kept and is lost).
+  Its panel offers **Retry and reuse N results**, N being the agents with a kept result, and
+  **Retry from scratch**, with a line naming the agents whose results are reused.
+- The orchestrator of the new attempt finds the kept results in its first look at the review and
+  decides whom to call again; it checks and merges their findings like fresh ones, and they count
+  toward the quorum and the required check. What those reviewers opened in the earlier attempt does
+  not count as opened in this one. The new attempt's agent rows and the PR progress comment mark those agents
   "reused from the previous attempt", and their tokens stay with the attempt that spent them: the
   progress comment and the posted review count only the tokens of the agents that ran. A model
   pinned for the retry applies to the agents that run.
   A result is kept per agent id, head, base, diff and review language: a prompt or model changed on
   the Agents page since the failed attempt does not invalidate it. To apply such a change to every agent, use **Retry
-  all agents**.
+  from scratch**.
 - An attempt that kept nothing (interrupted, stale, failed before its agents finished) offers the
   whole review only.
 - `scope` is `failed` or `all`. It defaults to `failed` when the attempt kept results and to `all`
@@ -1644,7 +1685,7 @@ with the same validation the daemon applies (see *Model policy* above).
   sets or clears a language with `@review-of-legends lang` after the failed attempt gets every
   agent on the next retry, so no reused result is in the old language; a result kept before the
   language was recorded counts as written with none set. It reuses only for an agent the repository still
-  runs; every other agent runs, and the log names the reused agents or says why none was reused. Only the agents' ids reach the browser (`reusable_agents`); the results stay in
+  may call; the log names the reused agents or says why none was reused. Only the agents' ids reach the browser (`reusable_agents`); the results stay in
   the store.
 
 **Retrigger** (admin; the badge on the posted review and on the executive summary, the way
@@ -1764,7 +1805,7 @@ set-aside text and both buttons show at once and the next keystroke cannot land 
 
 #### Review limits on the dashboard
 
-The Settings page's **Review limits** section shows how many characters of diff the agents read
+The Settings page's **Review limits** section shows how many characters of diff one reviewer may open
 (`max_diff_chars`) and where the value comes from: set on the dashboard (when; by whom, for admins), from
 `config/reviewer.json`, or the built-in default of 180,000. Every signed-in account reads it. An
 admin types a new value (10,000 to 2,000,000 characters) and saves it, or **Use config** hands it back
@@ -1802,8 +1843,8 @@ ignored, and the config applies. The config's own `max_diff_chars` must be a pos
 startup.
 
 The limit counts characters, not lines. In one measured pull request the diff ran about 73
-characters per line, so 5,000 lines took about 365,000 characters: a deployment that wants pull
-requests of that size read in full sets about 400,000.
+characters per line, so 5,000 lines took about 365,000 characters. It is one reviewer's limit, not the
+review's: the orchestrator shares a larger change out between several.
 
 #### Repositories added on the dashboard
 

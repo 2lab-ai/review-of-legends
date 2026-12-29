@@ -32,6 +32,7 @@ from code_review_service import dashboard_execution as dx
 from code_review_service import mentions
 from code_review_service import service as svc
 from code_review_service.dashboard_store import DashboardStore
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 KOREAN_BLOCK = (
     "Write every human-readable sentence (summaries, finding titles and bodies, verdict sentences, outline text) "
@@ -206,10 +207,10 @@ class ReviewLanguageTest(AuthorSettingsTestCase):
     def test_without_a_language_the_prompts_are_exactly_what_they_were(self) -> None:
         pr = pull()
         self.assertEqual(
-            svc.render_prompt("owner/repo", pr, [], "diff", "agent"),
-            svc.render_prompt("owner/repo", pr, [], "diff", "agent", language=""),
+            svc.render_prompt("owner/repo", pr, "agent"),
+            svc.render_prompt("owner/repo", pr, "agent", language=""),
         )
-        self.assertTrue(svc.render_prompt("owner/repo", pr, [], "diff", "agent").endswith("no preamble, no plan, no markdown.\n"))
+        self.assertTrue(svc.render_prompt("owner/repo", pr, "agent").endswith("no preamble, no plan, no markdown.\n"))
 
     def test_a_store_that_cannot_be_read_costs_the_language_not_the_review(self) -> None:
         store = BrokenStore()

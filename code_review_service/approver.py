@@ -453,16 +453,17 @@ def diff_identity(files: List[Dict[str, Any]]) -> str:
 
 def blockers(
     *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]],
-    filled: int = 0, softened_findings: bool = False,
+    filled: int = 0, softened_findings: bool = False, patch_gaps: int = 0,
 ) -> List[str]:
     """Why this review does not pass; [] when it does.
 
     ``not_read`` (review_scope.files_not_read) lists every changed file the
-    agents did not read in full: cut by the diff budget or by GitHub, sent
-    without a patch, binary, out of scope, or an unverified fill. Any entry
-    blocks approval, as does any recovery counted by ``filled``.
-    ``softened_findings``: a reviewer raised a P0/P1 that the check against the
-    repository lowered or left out; a person decides on such a head.
+    agents did not read in full: binary, out of scope, or opened by nobody. Any
+    entry blocks approval, as does a file GitHub sent no whole patch for
+    (``patch_gaps``, counted from review_scope.patch_gaps) and any recovery
+    counted by ``filled``: an approval rests on GitHub's own per-file patches.
+    ``softened_findings``: a reviewer raised a P0/P1 that the orchestrator
+    lowered or left out; a person decides on such a head.
     """
     reasons = []
     if not all_agents_succeeded:
@@ -470,13 +471,15 @@ def blockers(
     if blocking_findings:
         reasons.append("a P0/P1 finding")
     elif softened_findings:
-        reasons.append("a P0/P1 finding was raised that did not hold when checked against the repository")
+        reasons.append("a P0/P1 finding was raised that the orchestrator lowered or left out")
     if required_failed:
         reasons.append("a required reviewer failed")
     if not_read:
         counts = collections.Counter(reason for _, reason in not_read)
         detail = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
         reasons.append(f"{len(not_read)} changed file(s) not reviewed in full ({detail})")
+    if patch_gaps:
+        reasons.append(f"GitHub sent no whole patch for {patch_gaps} file(s)")
     if filled:
         reasons.append(f"{filled} file(s) recovered from the pull request's diff, not from GitHub's own per-file patches")
     return reasons

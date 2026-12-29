@@ -614,7 +614,7 @@ def _write_config(directory: Path, github_app: object = None, include_app: bool 
     config = {
         "repositories": ["owner/repo"],
         "agents": [{"id": name, "prompt_path": f"../agents/{name}.md"} for name in ("a", "b", "c")],
-        "agent_runner": {"command": ["python3", "runner.py"]},
+        "agent_runner": {"command": ["python3", "llm_runner.py"]},
     }
     if include_app:
         config["github_app"] = github_app

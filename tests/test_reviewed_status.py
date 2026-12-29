@@ -41,6 +41,7 @@ from tests.shipped_config import load_shipped_config
 from tests.test_dashboard_integration import FakeStore
 from tests.test_required_agents import _config
 from tests.test_required_status import HEAD, PR_URL, _StatusClient
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 OLD = "0ld0ld0ld0ld0ld"
 CONFIG_PATH = ROOT / "config" / "reviewer.json"

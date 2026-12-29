@@ -40,6 +40,7 @@ from code_review_service import scheduler as sched_mod
 from code_review_service import service as svc
 from code_review_service.dashboard_store import DashboardStore
 from tests.test_dashboard_integration import FakeClient, FakeStore, _config, _stub_agent, _stub_clone
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 CONFIG_PATH = ROOT / "config" / "reviewer.json"
 REPO = "owner/repo"

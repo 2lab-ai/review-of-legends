@@ -1,11 +1,11 @@
 /** Review limits on the Settings page: how many characters of a pull request's
- *  diff the reviewer agents read (`max_diff_chars`), where that value comes from,
+ *  diff one reviewer opens (`max_diff_chars`), where that value comes from,
  *  and the draft an admin types to change it. Pure functions; the section itself
  *  is rendered by view-settings.js, its requests run in limits-handlers.js. */
 
 import { relativeTime } from './format.js';
 
-export const LIMITS_NOTE = 'Counted in characters, not lines: a pull request past it is reviewed in part, and the review tells its author to split it into stacked pull requests. Saving applies to the next review attempt.';
+export const LIMITS_NOTE = 'Counted in characters, not lines, for each reviewer the orchestrator calls: a larger pull request is split between several of them. Files nobody opened are named on the review, which then asks its author to split the pull request. Saving applies to the next review attempt.';
 
 const SOURCES = ['dashboard', 'config', 'default'];
 
@@ -149,7 +149,7 @@ function replacedSince(limits) {
  *  acknowledged this very write, so a different value means another admin wrote since. */
 export function saveOutcome(limits, value, landed = false) {
   if (limits.source === 'dashboard' && limits.maxDiffCharsText === String(value)) {
-    return { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' };
+    return { confirmed: true, notice: 'Limit saved. The next review attempt lets each reviewer open up to this many characters.' };
   }
   if (landed) return { confirmed: false, notice: `Your limit was saved, but ${replacedSince(limits)}` };
   return {

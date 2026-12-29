@@ -87,7 +87,7 @@ describe('review limits projection', () => {
     const overridden = JSON.parse(`{"max_diff_chars": 400000, "source": "dashboard", "config_max_diff_chars": ${big},`
       + ` "config_max_diff_chars_text": "${big}", "min": 10000, "max": 2000000}`);
     const shown = render(overridden).textContent;
-    assert.match(shown, /Diff the agents read, at most\s*400,000 characters/);
+    assert.match(shown, /Diff one reviewer opens, at most\s*400,000 characters/);
     assert.match(shown, /Config default\s*9,223,372,036,854,775,807 characters/);
   });
 
@@ -134,7 +134,7 @@ describe('review limits draft', () => {
 describe('review limits outcomes', () => {
   it('says saved only when the server reports that value from the dashboard', () => {
     assert.deepEqual(saveOutcome(projectLimits(DASHBOARD), 400000),
-      { confirmed: true, notice: 'Limit saved. The next review attempt reads up to this many characters.' });
+      { confirmed: true, notice: 'Limit saved. The next review attempt lets each reviewer open up to this many characters.' });
     const other = saveOutcome(projectLimits({ ...DASHBOARD, max_diff_chars: 500000, error: 'config max_diff_chars unavailable' }), 400000);
     assert.equal(other.confirmed, false);
     assert.match(other.notice, /^The server did not confirm the new limit; in effect: 500,000 characters, set on this dashboard by admin@company\.example\./);

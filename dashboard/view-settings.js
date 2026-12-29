@@ -3,7 +3,9 @@
  * `@review-of-legends` comments (read-only for everyone). Reviewer agents
  * have their own page (view-agents.js).
  *
- * The review limits section shows how many characters of diff the agents read
+ * The orchestrator section sets the model and effort of the run that leads each
+ * review (orchestrator.js). The review limits section shows how many characters
+ * of diff one reviewer opens
  * and where that value comes from; the admin can replace it (limits.js).
  *
  * The form edits a draft; nothing changes on the server until Save. What is in
@@ -43,6 +45,7 @@ import {
 import { cell, el, field, headerCell, replace, statusChip } from './dom.js';
 import { formatTimestamp, relativeTime } from './format.js';
 import { LIMITS_NOTE, describeLimitSource, formatChars, limitDraft, parseLimitDraft, saveBlocked } from './limits.js';
+import { ORCHESTRATOR_NOTE, POLICY_MODEL, describeOrchestrator, orchestratorDraftError } from './orchestrator.js';
 import {
   CLAUDE_NOTE,
   MAX_FALLBACKS,
@@ -311,6 +314,68 @@ function errorNotice(error, onReload) {
   ]);
 }
 
+/** The model and effort of the orchestrator: what is in effect, and (admin) the form that changes it. */
+export function renderOrchestratorSettings({ model, catalog, readOnly = false, now = Date.now(), onDraft, onSave, onReset, onReload }) {
+  const { setting, draft, saving } = model;
+  const body = [
+    el('h2', { class: 'section__heading', id: 'orchestrator-heading', text: 'Orchestrator' }),
+    el('p', { class: 'prose prose--quiet', text: ORCHESTRATOR_NOTE }),
+  ];
+  if (model.error) body.push(errorNotice(model.error, onReload));
+  if (model.notice) body.push(el('div', { class: 'notice', role: 'status' }, [el('span', { text: model.notice })]));
+  if (setting) {
+    const set = setting.source === 'dashboard';
+    body.push(el('div', { class: 'fields' }, [
+      field('In effect now', describeOrchestrator(setting, catalog), { mono: true }),
+      field('Source', set
+        ? `set on this dashboard${setting.updated_by ? ` by ${setting.updated_by}` : ''}${setting.updated_at ? `, ${relativeTime(setting.updated_at, now)}` : ''}`
+        : setting.source === 'config' ? 'from config/reviewer.json (orchestrator)' : 'the built-in default',
+      { title: setting.updated_at ? formatTimestamp(setting.updated_at) : null }),
+      set && setting.config ? field('Config default', describeOrchestrator(setting.config, catalog), { mono: true }) : null,
+    ].filter(Boolean)));
+    if (setting.error) body.push(el('p', { class: 'notice', role: 'status', text: setting.error }));
+  }
+  if (model.loading) body.push(el('p', { class: 'loading', role: 'status', text: 'Loading the orchestrator setting...' }));
+  if (readOnly && setting) body.push(el('p', { class: 'prose prose--quiet', text: 'Read-only account: only an admin can change the orchestrator.' }));
+  if (!readOnly && setting && draft) {
+    const problem = orchestratorDraftError(draft, catalog);
+    const unchanged = setting.source === 'dashboard' && draft.model === setting.model && draft.effort === setting.effort;
+    body.push(el('form', { class: 'policy', on: { submit: (event) => { event.preventDefault(); if (!problem && !saving && !unchanged) onSave(); } } }, [
+      el('div', { class: 'filters' }, [
+        el('div', { class: 'filters__group filters__group--grow' }, [
+          el('label', { class: 'control__label', for: 'orchestrator-model', text: 'Model' }),
+          el('select', {
+            class: 'control control--select',
+            id: 'orchestrator-model',
+            disabled: saving,
+            on: { change: (event) => onDraft({ model: event.target.value }) },
+          }, modelOptions(catalog, draft.model, { allowEmpty: true, emptyLabel: POLICY_MODEL })),
+        ]),
+        el('div', { class: 'filters__group' }, [
+          el('label', { class: 'control__label', for: 'orchestrator-effort', text: 'Effort' }),
+          effortSelect('orchestrator-effort', catalog, draft.model, draft.effort, (effort) => onDraft({ effort }), { disabled: saving }),
+        ]),
+      ]),
+      problem ? el('ul', { class: 'policy__errors', role: 'alert' }, [el('li', { text: problem })]) : null,
+      el('div', { class: 'policy__actions' }, [
+        el('button', {
+          class: 'button button--primary',
+          type: 'submit',
+          id: 'orchestrator-save',
+          disabled: saving || !!problem || unchanged,
+          'aria-busy': saving ? 'true' : null,
+          text: saving ? 'Saving...' : unchanged ? 'Saved' : 'Save orchestrator',
+        }),
+        setting.source === 'dashboard'
+          ? el('button', { class: 'button', type: 'button', id: 'orchestrator-reset', disabled: saving, text: 'Use config', on: { click: onReset } })
+          : null,
+      ]),
+      el('p', { class: 'prose prose--quiet', text: 'The effort also sets how much the orchestrator does: a low one calls few reviewers, a high one looks a second time at files without a finding. When its model fails, the models of the policy above take over. Saving applies to the next review attempt.' }),
+    ]));
+  }
+  return el('section', { class: 'panel__section', 'aria-labelledby': 'orchestrator-heading' }, body);
+}
+
 export function renderRepositorySettings({
   model,
   readOnly = false,
@@ -398,7 +463,7 @@ export function renderLimitSettings({
       ? `${formatChars(digits)}${limits.lastKnown ? ' (last known)' : ''}` : missing);
     body.push(el('div', { class: 'fields' }, [
       // Last known: a change since could not be read back (limits-handlers.js).
-      field('Diff the agents read, at most', count(limits.maxDiffCharsText, 'not known'), { mono: true }),
+      field('Diff one reviewer opens, at most', count(limits.maxDiffCharsText, 'not known'), { mono: true }),
       field('Source', describeLimitSource(limits, now), { title: limits.updatedAt ? formatTimestamp(limits.updatedAt) : null }),
       limits.source === 'dashboard'
         ? field('Config default', count(limits.configMaxDiffCharsText, 'could not be read'), { mono: true })
@@ -414,7 +479,7 @@ export function renderLimitSettings({
     // Typing patches the button without a render (syncLimitForm): the submit
     // handler judges the draft at submit time, in onSave, never this render's.
     body.push(el('form', { class: 'repo-add', on: { submit: (event) => { event.preventDefault(); onSave(); } } }, [
-      el('label', { class: 'control__label', for: 'limits-input', text: 'Characters of diff the agents read (max_diff_chars)' }),
+      el('label', { class: 'control__label', for: 'limits-input', text: 'Characters of diff one reviewer opens (max_diff_chars)' }),
       el('div', { class: 'repo-add__row' }, [
         // readonly, not disabled, while saving: a disabled input drops focus.
         el('input', {
@@ -674,6 +739,7 @@ export function renderSettings({
   onReset,
   onReload,
   readOnly = false,
+  orchestrator = null,
   limits = null,
   repositories = null,
   admins = null,
@@ -703,6 +769,7 @@ export function renderSettings({
         el('p', { class: 'panel__intent', text: 'Which models review pull requests, at what effort, and in which fallback order.' }),
       ]),
       ...body,
+      orchestrator ? renderOrchestratorSettings({ ...orchestrator, catalog, readOnly: true, now }) : null,
       limits ? renderLimitSettings({ ...limits, readOnly: true, now }) : null,
       repositories ? renderRepositorySettings({ ...repositories, readOnly: true, now }) : null,
       admins ? renderAdminSettings({ ...admins, now }) : null,
@@ -786,6 +853,7 @@ export function renderSettings({
       el('p', { class: 'panel__intent', text: 'Which models review pull requests, at what effort, and in which fallback order. The choice is stored by the service and applies to every repository it reviews.' }),
     ]),
     ...body,
+    orchestrator ? renderOrchestratorSettings({ ...orchestrator, catalog, readOnly: false, now }) : null,
     limits ? renderLimitSettings({ ...limits, readOnly: false, now }) : null,
     repositories ? renderRepositorySettings({ ...repositories, readOnly: false, now }) : null,
     // Its own rule, not readOnly: an added admin edits the sections above, not this one.

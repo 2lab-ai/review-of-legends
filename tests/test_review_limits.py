@@ -16,6 +16,8 @@ from code_review_service import dashboard_execution
 from code_review_service import review_limits as limits
 from code_review_service import review_scope as scope
 from code_review_service import service as svc
+from tests import orchestration
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 def _file(name: str, patch: str | None = "@@ -1,1 +1,2 @@\n context\n+added\n", **extra) -> dict:
@@ -27,9 +29,10 @@ def _file(name: str, patch: str | None = "@@ -1,1 +1,2 @@\n context\n+added\n", 
 
 
 def whole_diff_chars(files: list) -> int:
-    """The length of the agents' diff of ``files`` with no limit, as the builder writes it:
-    an expected size independent of diff_chars_needed, which the review body reports."""
-    return len(svc.diff_and_shown_files(files, max_chars=10 ** 9)[0])
+    """The length of a diff of ``files``: headers, status lines and patches, one after the other."""
+    return len("\n".join(
+        f"diff --git a/{item['filename']} b/{item['filename']}\n# status: {item['status']}\n"
+        + (item.get("patch") or "[patch omitted by GitHub API]") + "\n" for item in files))
 
 
 class ValidateTest(unittest.TestCase):
@@ -74,13 +77,12 @@ class EffectiveTest(unittest.TestCase):
 
 
 class AdviceTest(unittest.TestCase):
-    def test_the_budget_names_both_numbers_and_where_the_limit_is_set(self) -> None:
-        text = "\n".join(limits.stacked_pr_advice(["budget"], 274012, 180000, "dashboard"))
-        self.assertIn("the diff of the files it reviews is 274,012 characters and this review reads up to 180,000", text)
+    def test_it_names_both_numbers_and_where_the_limit_is_set(self) -> None:
+        text = "\n".join(limits.stacked_pr_advice(274012, 180000, "dashboard"))
+        self.assertIn("the diff of the files it reviews is 274,012 characters and one reviewer opens up to 180,000", text)
         self.assertIn("set on the dashboard", text)
         self.assertIn("**stacked pull requests**", text)
         self.assertIn("Keep each part under 180,000 characters of diff.", text)
-        self.assertNotIn("Spread a large file", text)
         self.assertIn("smaller parts, each built on the one before it, reviewed and merged in order", text)
         # A squash commit is not an ancestor of the next part: its diff would hold both parts again.
         # The restack, in words: only the next part's own commits, the merge caveat, then update the
@@ -93,46 +95,19 @@ class AdviceTest(unittest.TestCase):
         for command in ("git push", "git rebase"):
             self.assertNotIn(command, text)
 
-    def test_a_file_github_will_not_send_asks_to_spread_its_change(self) -> None:
-        text = "\n".join(limits.stacked_pr_advice(["no-patch"], 1000, 180000, "config"))
-        self.assertIn("GitHub does not send the whole diff of a file this large", text)
-        self.assertIn("Spread a large file's change over several parts too", text)
-        # A part GitHub sends whole is still cut past this deployment's limit.
-        self.assertIn("Keep each part under 180,000 characters of diff.", text)
-        self.assertNotIn("this review reads up to", text, "the cause stays GitHub's alone")
-        self.assertIn("squash-merged", text)
-
     def test_a_patch_github_cut_short_makes_the_size_a_floor(self) -> None:
-        text = "\n".join(limits.stacked_pr_advice(["budget"], 20142, 10000, "dashboard", at_least=True))
-        self.assertIn("the diff of the files it reviews is at least 20,142 characters", text)
+        text = "\n".join(limits.stacked_pr_advice(1000, 10000, "dashboard", at_least=True))
+        self.assertIn("the diff of the files it reviews is at least 1,000 characters", text)
 
-    def test_both_limits_name_both_causes_and_both_asks(self) -> None:
-        lines = limits.stacked_pr_advice(["cut-patch", "budget"], 274012, 180000, "config")
-        # A file without its whole patch counts only what was sent: the size is a floor.
-        self.assertEqual(lines[0], "**Too large to review in full:** the diff of the files it reviews is at least "
-                                   "274,012 characters and this review reads up to 180,000 (`max_diff_chars`, "
-                                   "config/reviewer.json); GitHub does not send the whole diff of a file this large.")
-        self.assertIn("Keep each part under 180,000 characters of diff. Spread a large file's change", lines[1])
-
-
-class UnverifiedAdviceTest(unittest.TestCase):
-    def test_a_file_whose_recovered_patch_was_not_verified_is_one_github_sent_no_patch_for(self) -> None:
-        # GitHub sent no patch (too large); the patch recovered from the pull request's diff could
-        # not be verified. The advice names that cause, alone or beside the budget, and the size
-        # counted without that file is a floor.
-        alone = limits.stacked_pr_advice(["unverified"], 1000, 180000, "config")
-        self.assertIn("GitHub does not send the whole diff of a file this large", alone[0])
-        self.assertNotEqual("**Too large to review in full:** .", alone[0])
-        both = "\n".join(limits.stacked_pr_advice(["unverified", "budget"], 274012, 180000, "config"))
-        self.assertIn("at least 274,012 characters", both)
+    def test_a_diff_one_reviewer_can_open_is_not_too_large(self) -> None:
+        self.assertEqual(limits.stacked_pr_advice(180000, 180000, "config"), [])
 
 
 class DiffCharsTest(unittest.TestCase):
-    def test_the_needed_size_is_the_uncut_diff_s_length(self) -> None:
+    def test_the_needed_size_is_the_diff_s_length(self) -> None:
         files = [_file("a.py"), _file("b.py", patch="@@ -1 +1 @@\n-x\n+y"), _file("c.bin", patch=None)]
-        text, _ = svc.diff_and_shown_files(files, max_chars=10 ** 9)
-        self.assertEqual(svc.diff_chars_needed(files), len(text))
-        self.assertEqual(svc.diff_chars_needed(files[:1]), len(svc.diff_and_shown_files(files[:1], 10 ** 9)[0]))
+        self.assertEqual(svc.diff_chars_needed(files), whole_diff_chars(files))
+        self.assertEqual(svc.diff_chars_needed(files[:1]), whole_diff_chars(files[:1]))
         self.assertEqual(svc.diff_chars_needed([]), 0)
 
 
@@ -161,11 +136,12 @@ class _Client:
 
 
 class ReviewPrLimitTest(unittest.TestCase):
-    def run_review(self, files: list[dict], max_diff_chars: int, stored: dict | None = None) -> tuple[_Client, list]:
-        seen: list[str] = []
+    def run_review(self, files: list[dict], max_diff_chars: int, stored: dict | None = None, unopened: set = frozenset()):
+        """``(client, the limit each reviewer's reader got)``."""
+        given: list[int] = []
 
-        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, *args, **kwargs):
-            seen.append(diff_text)
+        def fake_run_agent(agent, *args, tools=None, **kwargs):
+            given.append(tools.reader.max_diff_chars)
             return {"agent": agent["id"], "summary": "ok", "findings": []}
 
         def setting(_recorder, key):
@@ -188,85 +164,51 @@ class ReviewPrLimitTest(unittest.TestCase):
                   "title": "t", "body": "", "user": {"login": "someone"}}
             with mock.patch.object(svc, "clone_pr_source", lambda *a, **k: None), \
                     mock.patch.object(svc, "run_agent", fake_run_agent), \
+                    mock.patch.object(orchestration, "unopened", set(unopened)), \
                     mock.patch.object(dashboard_execution.DashboardRecorder, "setting", setting):
                 svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, {"reviewed": {}})
-        return client, seen
+        return client, given
 
     def big(self) -> list[dict]:
         return [_file("app.py"), _file("big.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 900 + "\n")]
 
-    def test_a_cut_review_tells_the_author_to_stack_with_the_numbers(self) -> None:
+    def test_unread_files_of_a_large_change_tell_the_author_to_stack_with_the_numbers(self) -> None:
         files = self.big()
-        client, _ = self.run_review(files, max_diff_chars=400)
+        client, _ = self.run_review(files, max_diff_chars=400, unopened={"big.py"})
         body = client.reviews[0][0]
         self.assertIn("**Partial review:**", body)
-        needed = whole_diff_chars(files)
-        self.assertIn(f"the diff of the files it reviews is {needed:,} characters and this review reads up to 400 "
-                      "(`max_diff_chars`, config/reviewer.json)", body)
+        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars(files):,} characters and one reviewer opens "
+                      "up to 400 (`max_diff_chars`, config/reviewer.json)", body)
         self.assertIn("**stacked pull requests**", body)
 
-    def test_the_dashboard_value_decides_how_much_the_agents_read(self) -> None:
-        # The config alone cuts big.py; the dashboard's 10,000 reads it in full.
-        client, seen = self.run_review(self.big(), max_diff_chars=400, stored={"max_diff_chars": 10000})
-        self.assertIn("x" * 900, seen[0])
-        body = client.reviews[0][0]
-        self.assertIn("Files read in full: 2/2\n", body)
-        self.assertNotIn("stacked pull requests", body)
+    def test_a_large_change_that_was_read_in_full_gets_no_advice(self) -> None:
+        # Several reviewers share it: the limit is one reviewer's, not the review's.
+        client, _ = self.run_review(self.big(), max_diff_chars=400)
+        self.assertIn("Files read in full: 2/2\n", client.reviews[0][0])
+        self.assertNotIn("stacked pull requests", client.reviews[0][0])
 
-    def test_a_lower_dashboard_value_cuts_what_the_config_would_read(self) -> None:
-        files = [_file("app.py"), _file("big.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")]
-        client, seen = self.run_review(files, max_diff_chars=180000, stored={"max_diff_chars": 10000})
-        self.assertNotIn("x" * 20000, seen[0])
-        self.assertIn("this review reads up to 10,000 (`max_diff_chars`, set on the dashboard)", client.reviews[0][0])
-        # Every patch is whole: the size is exact, not a floor.
-        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars(files):,} characters", client.reviews[0][0])
+    def test_an_unread_file_of_a_small_change_is_named_without_the_advice(self) -> None:
+        client, _ = self.run_review(self.big(), max_diff_chars=180000, unopened={"big.py"})
+        self.assertIn("- `big.py` — nobody opened its whole diff", client.reviews[0][0])
+        self.assertNotIn("stacked pull requests", client.reviews[0][0])
+
+    def test_the_dashboard_value_decides_how_much_a_reviewer_opens(self) -> None:
+        self.assertEqual(self.run_review(self.big(), max_diff_chars=400)[1], [400])
+        self.assertEqual(self.run_review(self.big(), max_diff_chars=400, stored={"max_diff_chars": 10000})[1], [10000])
 
     def test_files_left_out_by_the_scope_alone_bring_no_stacking_advice(self) -> None:
         # README.md is left out as documentation: not read, yet the review is not partial.
-        client, _ = self.run_review([_file("app.py"), _file("README.md")], max_diff_chars=180000)
+        client, _ = self.run_review([_file("app.py"), _file("README.md")], max_diff_chars=400)
         self.assertNotIn("stacked", client.reviews[0][0])
 
-    def test_a_patch_github_cut_short_past_the_budget_gives_the_size_as_a_floor(self) -> None:
-        # gen.py's patch carries 1 of the 5,000 lines GitHub counts, and the budget cuts it off:
-        # it is listed as past the budget, yet the size counts only GitHub's short patch.
-        files = [_file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n"),
-                 _file("gen.py", additions=5000)]
-        client, _ = self.run_review(files, max_diff_chars=10000)
-        body = client.reviews[0][0]
-        self.assertIn(f"the diff of the files it reviews is at least {whole_diff_chars(files):,} characters", body)
-        self.assertIn("past the diff budget", body)
-
-    def test_a_short_patch_the_scope_leaves_out_does_not_make_the_size_a_floor(self) -> None:
-        # README.md (documentation, left out) carries 1 of its 5,000 counted lines; the reviewed
-        # app.py patch is whole: the size of the reviewed files is exact.
+    def test_only_a_reviewed_file_github_cut_short_makes_the_size_a_floor(self) -> None:
         app = _file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")
-        client, _ = self.run_review([app, _file("README.md", additions=5000)], max_diff_chars=10000)
-        body = client.reviews[0][0]
-        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars([app]):,} characters", body)
-        self.assertNotIn("at least", body)
-
-    def test_a_known_floor_skips_scanning_the_patches_past_the_budget(self) -> None:
-        # huge.sql has no patch (a no-patch reason: the size is a floor already), so the
-        # patches past the budget are not scanned for it.
-        scanned: list = []
-        real = scope.patch_incomplete
-
-        def counting(file_info):
-            scanned.append(file_info.get("filename"))
-            return real(file_info)
-
-        files = [_file("huge.sql", patch=None, additions=5000),
-                 _file("app.py", patch="@@ -1,1 +1,2 @@\n a\n+" + "x" * 20000 + "\n")]
-        with mock.patch.object(scope, "patch_incomplete", side_effect=counting):
-            client, _ = self.run_review(files, max_diff_chars=10000)
-        self.assertNotIn("app.py", scanned, "app.py is past the budget: only the floor scan would read it")
-        self.assertIn("is at least", client.reviews[0][0])
-
-    def test_a_file_github_sent_no_patch_for_asks_for_a_part_of_its_own(self) -> None:
-        client, _ = self.run_review([_file("app.py"), _file("huge.sql", patch=None, additions=5000)], max_diff_chars=180000)
-        body = client.reviews[0][0]
-        self.assertIn("GitHub does not send the whole diff of a file this large", body)
-        self.assertNotIn("this review reads up to", body)
+        short = [app, _file("gen.py", additions=5000)]
+        client, _ = self.run_review(short, max_diff_chars=10000, unopened={"app.py"})
+        self.assertIn(f"the diff of the files it reviews is at least {whole_diff_chars(short):,} characters", client.reviews[0][0])
+        # README.md (documentation, left out) carries 1 of its 5,000 counted lines: the reviewed size is exact.
+        client, _ = self.run_review([app, _file("README.md", additions=5000)], max_diff_chars=10000, unopened={"app.py"})
+        self.assertIn(f"the diff of the files it reviews is {whole_diff_chars([app]):,} characters", client.reviews[0][0])
 
 
 class ConfigLoadTest(unittest.TestCase):

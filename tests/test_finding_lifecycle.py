@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import service as svc
 from code_review_service.service import Finding
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 ALL_ON = {"merge_same_line": True, "skip_open_duplicates": True, "resolve_outdated_threads": True,
           "feedback_tally": True}
@@ -63,6 +64,11 @@ def _meta_line(agents, titles, instr: str = INSTR, version: Any = 1) -> str:
     meta = {"v": version, "instr": instr, "agents": list(agents),
             "titles": [svc.normalize_finding_title(title) for title in titles]}
     return "<!-- review-of-legends-finding %s -->" % base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+
+
+def read(paths, *agents):
+    """ReviewEvidence.seen: each of ``agents`` (every one these tests use) opened ``paths`` in full."""
+    return {agent: frozenset(paths) for agent in agents or ("correctness", "security", "tests")}
 
 
 def _thread(thread_id: str, path: str = "a.py", line: int = 2, *, resolved: bool = False, outdated: bool = False,
@@ -1662,20 +1668,17 @@ class ReviewFollowUpTest(unittest.TestCase):
     """Second-pass review of PR #37: files the agents never saw, person tokens, title prefixes."""
 
     def test_a_thread_on_a_file_the_agents_did_not_see_stays_open(self) -> None:
-        files = [
-            {"filename": "a.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n x\n+" + "y" * 400},
-            {"filename": "b.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n x\n+z"},
-            {"filename": "big.lock", "status": "modified"},
-        ]
-        shown = svc.diff_and_shown_files(files, max_chars=300)[1]
-        self.assertEqual(shown, frozenset(), "a.py was cut, b.py never reached, big.lock has no patch")
-        self.assertEqual(svc.diff_and_shown_files(files, max_chars=180000)[1], frozenset({"a.py", "b.py"}))
-        evidence = svc.ReviewEvidence(seen=frozenset({"a.py"}))
+        evidence = svc.ReviewEvidence(seen=read({"a.py"}))
         threads = [_thread("T1", path="b.py", outdated=True), _thread("T2", path="big.lock", outdated=True),
                    _thread("T3", path="gone.py", outdated=True), _thread("T4", path="a.py", outdated=True)]
         plan = svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=evidence)
         self.assertEqual([thread.id for thread in plan.resolve], ["T4"],
-                         "only a file whose whole patch the agents read is re-checked; gone.py may have moved")
+                         "only a file whose whole diff the agent read is re-checked; gone.py may have moved")
+
+    def test_a_file_only_another_agent_opened_does_not_resolve_this_agents_thread(self) -> None:
+        evidence = svc.ReviewEvidence(seen={"security": frozenset({"a.py"}), "correctness": frozenset({"b.py"})})
+        plan = svc.plan_thread_lifecycle([_thread("T1", path="a.py", outdated=True)], [], BOT, ALL_ON, evidence=evidence)
+        self.assertEqual(plan.resolve, (), "correctness never looked at a.py again")
 
     def test_review_pr_keeps_threads_on_unseen_files_open(self) -> None:
         client = _LifecycleClient([_thread("T1", path="huge.lock", outdated=True, title="Old"),
@@ -1831,15 +1834,15 @@ class GateRoundThreeTest(unittest.TestCase):
     def test_a_thread_on_a_renamed_file_follows_the_new_name(self) -> None:
         threads = [_thread("T1", path="old.py", outdated=True)]
         renamed = (("old.py", "new.py"),)
-        seen = svc.ReviewEvidence(seen=frozenset({"new.py"}), renamed=renamed)
+        seen = svc.ReviewEvidence(seen=read({"new.py"}), renamed=renamed)
         self.assertEqual(len(svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=seen).resolve), 1)
         again = [_finding(path="new.py", title="Retry key misses the base")]
         self.assertEqual(svc.plan_thread_lifecycle(threads, again, BOT, ALL_ON, evidence=seen).resolve, (),
                          "raised again under the new name")
-        unseen = svc.ReviewEvidence(seen=frozenset(), renamed=renamed)
+        unseen = svc.ReviewEvidence(seen=read(set()), renamed=renamed)
         self.assertEqual(svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=unseen).resolve, (),
                          "the renamed file's patch was not read")
-        no_alias = svc.ReviewEvidence(seen=frozenset({"new.py"}))
+        no_alias = svc.ReviewEvidence(seen=read({"new.py"}))
         self.assertEqual(svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=no_alias).resolve, (),
                          "a path the review does not know was not re-checked")
 
@@ -1970,11 +1973,11 @@ class GateRoundFourTest(unittest.TestCase):
         results = [{"agent": "correctness", "findings": [{"path": "a.py", "line": 9, "priority": 2,
                                                           "title": title, "body": "b"}]}]
         evidence = svc.ReviewEvidence(raised=svc.raised_finding_keys(results, ["a.py"]),
-                                      succeeded=frozenset({"correctness"}), seen=frozenset({"a.py"}),
+                                      succeeded=frozenset({"correctness"}), seen=read({"a.py"}),
                                       instructions=INSTR)
         self.assertEqual(svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=evidence).resolve, (),
                          "the same finding raised again without its prefix")
-        control = svc.ReviewEvidence(succeeded=frozenset({"correctness"}), seen=frozenset({"a.py"}), instructions=INSTR)
+        control = svc.ReviewEvidence(succeeded=frozenset({"correctness"}), seen=read({"a.py"}), instructions=INSTR)
         self.assertEqual(len(svc.plan_thread_lifecycle(threads, [], BOT, ALL_ON, evidence=control).resolve), 1,
                          "the fixture resolves when nothing is raised again")
         again = svc.normalize_findings(results, {"a.py": {9}})
@@ -2012,7 +2015,7 @@ class GateRoundFiveTest(unittest.TestCase):
         results = [{"agent": "correctness", "findings": [{"path": "a.py", "line": line, "priority": 2,
                                                           "title": title, "body": "b"}]}]
         evidence = svc.ReviewEvidence(raised=svc.raised_finding_keys(results, ["a.py"]),
-                                      succeeded=frozenset({"correctness"}), seen=frozenset({"a.py"}))
+                                      succeeded=frozenset({"correctness"}), seen=read({"a.py"}))
         return svc.normalize_findings(results, {"a.py": {line}}), evidence
 
     def test_a_thread_posted_before_the_lifecycle_is_left_to_people(self) -> None:
@@ -2067,7 +2070,7 @@ class GateRoundSevenTest(unittest.TestCase):
         results = [{"agent": "correctness", "findings": [{"path": "a.py", "line": line, "priority": 2,
                                                           "title": title, "body": "b"}]}]
         evidence = svc.ReviewEvidence(raised=svc.raised_finding_keys(results, ["a.py"]),
-                                      succeeded=frozenset({"correctness"}), seen=frozenset({"a.py"}),
+                                      succeeded=frozenset({"correctness"}), seen=read({"a.py"}),
                                       instructions=instructions)
         return svc.normalize_findings(results, {"a.py": {line}}), evidence
 
@@ -2139,7 +2142,7 @@ class GateRoundSevenTest(unittest.TestCase):
                 results = [{"agent": "correctness", "findings": [{"path": raised_path, "line": 9, "priority": 2,
                                                                   "title": "Retry key misses the base", "body": "b"}]}]
                 evidence = svc.ReviewEvidence(raised=svc.raised_finding_keys(results, ["b.py", "c.py", "a.py"]),
-                                              succeeded=frozenset({"correctness"}), seen=frozenset({"b.py", "c.py"}),
+                                              succeeded=frozenset({"correctness"}), seen=read({"b.py", "c.py"}),
                                               renamed=renamed)
                 plan = svc.plan_thread_lifecycle([thread], [], BOT, ALL_ON, evidence=evidence)
                 # c.py is the file that was b.py in the base: another file than the thread's.
@@ -2199,7 +2202,7 @@ class BotRoundSevenTest(unittest.TestCase):
 
         with mock.patch.object(svc.mentions, "stored_language", lambda value: "ko"):
             self.assertTrue(_review(client, {"correctness": [_raw(line=2, title="새 지적")]}, instructions=key))
-        self.assertEqual(seen, [(["correctness", "security", "tests"], "", "ko")])
+        self.assertEqual(seen, [(["correctness", "orchestrator", "security", "tests"], "", "ko")])
         self.assertEqual(client.resolves(), ["T2"], "the thread written under other instructions is left to people")
         posted = client.reviews[0]["comments"][0]["body"]
         self.assertEqual(svc.parse_bot_thread(_thread("N", body=posted), BOT).instructions, "key-ko")
@@ -2247,6 +2250,8 @@ class BotRoundSevenTest(unittest.TestCase):
              mock.patch.object(svc, "run_agent", run_agent):
             # _review patches run_agent too; this one wins because it is entered last.
             self.assertTrue(_review(client, {}, instructions=key, run_agent=run_agent))
+        lead = hashed[0].pop("orchestrator")
+        self.assertIn("You decide who reviews this change", lead, "the orchestrator's instructions decide the words too")
         self.assertEqual(hashed, [snapshot])
         self.assertEqual(ran, {"correctness": "Prompt C", "security": "Prompt S", "tests": None})
 
@@ -2302,7 +2307,7 @@ class BotRoundEightTest(unittest.TestCase):
     def test_an_ambiguous_rename_name_is_left_alone(self) -> None:
         renamed = (("a.py", "b.py"), ("b.py", "c.py"))
         evidence = svc.ReviewEvidence(renamed=renamed, succeeded=frozenset({"correctness"}),
-                                      seen=frozenset({"b.py", "c.py"}))
+                                      seen=read({"b.py", "c.py"}))
         self.assertTrue(evidence.ambiguous("b.py"))
         self.assertFalse(evidence.ambiguous("a.py"))
         self.assertEqual([evidence.current_path(path) for path in ("a.py", "b.py", "c.py", "d.py")],
@@ -2326,7 +2331,7 @@ class BotRoundEightTest(unittest.TestCase):
                 results = [{"agent": "correctness", "findings": [{"path": raised_path, "line": 9, "priority": 2,
                                                                   "title": "Still broken", "body": "b"}]}]
                 evidence = svc.ReviewEvidence(raised=svc.raised_finding_keys(results, ["b.py", "c.py", "d.py"]),
-                                              succeeded=frozenset({"correctness"}), seen=frozenset({"b.py", "c.py"}),
+                                              succeeded=frozenset({"correctness"}), seen=read({"b.py", "c.py"}),
                                               renamed=renamed)
                 plan = svc.plan_thread_lifecycle([thread_c], [], BOT, ALL_ON, evidence=evidence)
                 self.assertEqual(len(plan.resolve), resolved)
@@ -2358,7 +2363,7 @@ class BotRoundTenTest(unittest.TestCase):
 
     def test_a_rename_source_that_is_a_file_again_is_ambiguous(self) -> None:
         evidence = svc.ReviewEvidence(renamed=(("old.py", "new.py"),), files=frozenset({"old.py", "new.py"}),
-                                      succeeded=frozenset({"correctness"}), seen=frozenset({"old.py", "new.py"}))
+                                      succeeded=frozenset({"correctness"}), seen=read({"old.py", "new.py"}))
         self.assertTrue(evidence.ambiguous("old.py"))
         self.assertEqual(evidence.current_path("old.py"), "old.py")
         open_old = _thread("T1", path="old.py", line=2)

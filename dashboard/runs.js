@@ -162,7 +162,7 @@ const RUN_PATCH_FIELDS = [
   // (dashboard_web.EVENT_PAYLOAD_FIELDS), so the header can fill in live.
   'llm',
   // The agents a failed attempt kept results for: the open attempt's retry
-  // buttons switch to "Retry failed agents (N)" the moment it fails.
+  // buttons switch to "Retry and reuse N results" the moment it fails.
   'reusable_agents',
 ];
 
@@ -360,8 +360,8 @@ export function retryAttemptFor(runs, requests, run) {
 /** The retry buttons for one attempt.
  *
  *  An attempt that kept agent results (`reusable_agents`, ids only) offers
- *  "Retry failed agents (N)" first, N being its agents without a kept result,
- *  and "Retry all agents" second. An attempt that kept nothing (interrupted,
+ *  "Retry and reuse N results" first, N being the agents with a kept result,
+ *  and "Retry from scratch" second. An attempt that kept nothing (interrupted,
  *  stale, or failed before its agents finished) offers the whole review only,
  *  as before. `model` is the model pinned for the retry, if any; it applies to
  *  either button. */
@@ -373,30 +373,21 @@ export function retryChoices(run, model = '') {
   if (kept.length === 0) {
     return {
       reused: [],
-      rerun: null,
       primary: { scope: 'all', label: `Confirm retry of the entire review${suffix}` },
       secondary: null,
     };
   }
-  const ids = Array.isArray(run.agents)
-    ? run.agents.map((agent) => (agent && typeof agent.id === 'string' ? agent.id : null)).filter((id) => id !== null)
-    : [];
-  // The attempt's own agent rows name what has no kept result; without rows,
-  // the recorded total minus the kept ones.
-  const rerun = ids.length > 0
-    ? ids.filter((id) => !kept.includes(id)).length
-    : Math.max(0, (typeof run.total_agents === 'number' ? run.total_agents : 0) - kept.length);
+  // Which agents run again is not known here: the orchestrator decides once it has read the kept results.
   return {
     reused: kept,
-    rerun,
-    primary: { scope: 'failed', label: `Retry failed agents (${rerun})${suffix}` },
-    secondary: { scope: 'all', label: `Retry all agents${suffix}` },
+    primary: { scope: 'failed', label: `Retry and reuse ${kept.length} ${kept.length === 1 ? 'result' : 'results'}${suffix}` },
+    secondary: { scope: 'all', label: `Retry from scratch${suffix}` },
   };
 }
 
 /** How a retry request's scope reads; a request queued before scopes existed ran every agent. */
 export function retryScopeLabel(scope) {
-  return scope === 'failed' ? 'failed agents only; the others are reused' : 'every agent';
+  return scope === 'failed' ? 'as the orchestrator decides; earlier results are reused' : 'as the orchestrator decides, from scratch';
 }
 
 /** Panel state for one run: optimistic local phases plus the durable request.

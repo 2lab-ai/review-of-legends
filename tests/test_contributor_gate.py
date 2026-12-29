@@ -30,6 +30,7 @@ from code_review_service import service as svc
 from code_review_service.dashboard_store import DashboardStore
 from tests.shipped_config import load_shipped_config
 from tests.test_scheduler import REPO, GitHub, SchedulerTestCase, pr
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 BOT = "review-of-legends[bot]"
 GATE = {

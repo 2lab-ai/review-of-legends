@@ -23,6 +23,7 @@ from unittest import mock
 
 from code_review_service import approver
 from code_review_service import service as svc
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 HEAD = "a" * 40
 OLD = "b" * 40

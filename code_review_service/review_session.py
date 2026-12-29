@@ -1,0 +1,349 @@
+"""One orchestrated review while it runs: who was called, what they raised, and the report.
+
+``ReviewSession`` stands between the models and the service. It owns the
+review's MCP server and hands out one connection per model: every reviewer gets
+the review tools over the change (review_tools.Reader), the orchestrator gets
+those plus its own three (orchestrator.tool_definitions). How a reviewer is run
+is the service's business (``run_reviewer``); which one, and with what
+assignment, is the orchestrator's.
+
+Standard library only: the daemon runs on macOS's stock Python 3.9.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import dataclasses
+import threading
+import time
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+from . import orchestrator, review_mcp, review_tools
+
+#: Kept for the orchestrator to check the answers and write the report once the reviewers are done.
+REPORT_RESERVE_SECONDS = 600
+#: A reviewer with less time than this would only be cut off.
+MIN_REVIEWER_SECONDS = 120
+MAX_FILES_NAMED = 100
+_FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body", "failure_scenario", "assumes", "confidence")
+
+
+@dataclasses.dataclass
+class Run:
+    """One call of one reviewer. ``name`` is the agent's id, with a number from its second call on."""
+
+    name: str
+    agent: str
+    instructions: str = ""
+    paths: Tuple[str, ...] = ()
+    result: Optional[Dict[str, Any]] = None
+    raised: Tuple[orchestrator.Raised, ...] = ()
+    reused: bool = False
+
+    @property
+    def failed(self) -> bool:
+        return self.result is not None and "error" in self.result
+
+
+@dataclasses.dataclass(frozen=True)
+class Connection:
+    """What a runner needs to reach its tools, and what it opened with them."""
+
+    config: str  # the mcpServers JSON
+    token: str
+    reader: review_tools.Reader
+
+
+class ReviewSession:
+    """``run_reviewer(run, connection, seconds)`` answers an agent result; one that raises fails that run only.
+
+    ``agents`` are the reviewers that may be called, as ``{"id", "about"}``.
+    ``in_review`` are the changed files under review, ``outside`` the others
+    with the reason. ``on_change(runs)`` is told when runs start and when one
+    ends, one call at a time. ``kept`` are results of an earlier attempt on the
+    same commit: they count as runs, and the orchestrator reads them first.
+    """
+
+    def __init__(
+        self,
+        change: review_tools.Change,
+        agents: Sequence[Mapping[str, str]],
+        run_reviewer: Callable[[Run, Connection, float], Dict[str, Any]],
+        *,
+        in_review: Sequence[str] = (),
+        outside: Optional[Mapping[str, str]] = None,
+        priority_of: Callable[[Dict[str, Any]], Optional[int]],
+        is_blocking: Callable[[Dict[str, Any]], bool],
+        max_diff_chars: int = 180000,
+        max_parallel: int = 6,
+        max_runs: int = 16,
+        kept: Sequence[Dict[str, Any]] = (),
+        on_change: Callable[[Sequence[Run]], None] = lambda runs: None,
+        log: Callable[[str], None] = lambda message: None,
+        trace: Callable[[Dict[str, Any]], None] = lambda entry: None,
+        version: str = "",
+    ) -> None:
+        self.change = change
+        self.agents = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
+        self.coverage = review_tools.Coverage()
+        self.runs: List[Run] = []
+        self.report: Optional[orchestrator.Report] = None
+        self.repairs = 0
+        self._run_reviewer = run_reviewer
+        self._in_review = tuple(in_review)
+        self._outside = dict(outside or {})
+        self._priority_of = priority_of
+        self._is_blocking = is_blocking
+        self._max_diff_chars = max_diff_chars
+        self._max_runs = max_runs
+        self._on_change = on_change
+        self._log = log
+        self._trace = trace
+        self._lock = threading.RLock()
+        self._telling = threading.Lock()
+        self._deadline = float("inf")
+        self._told_unread = False
+        self._closed = False
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel), thread_name_prefix="reviewer")
+        self._server = review_mcp.ReviewServer(version=version, log=log)
+        for result in kept:
+            run = self._new_run(str(result["agent"]))
+            run.reused = True
+            self._finish(run, result)
+
+    # --------------------------------------------------------- connections
+    def connect_reader(self, who: str, counted: bool = True) -> Connection:
+        """The review tools for one model. ``counted`` False: what it opens is not a review of it (the outline)."""
+        reader = review_tools.Reader(
+            self.change, who, coverage=self.coverage if counted else None, outside=self._outside,
+            max_diff_chars=self._max_diff_chars,
+        )
+        token = self._server.add(review_mcp.Endpoint(reader.definitions, self._traced(who, reader.call), reader.reset))
+        return Connection(self._server.client_config(token), token, reader)
+
+    def connect_orchestrator(self, seconds: float) -> Connection:
+        """The orchestrator's connection; ``seconds`` is what its whole run may take from now."""
+        self._deadline = time.monotonic() + seconds
+        reader = review_tools.Reader(
+            self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
+        )
+        self._own_reader = reader
+        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents))
+        token = self._server.add(review_mcp.Endpoint(definitions, self._traced(orchestrator.ID, self.call), reader.reset))
+        return Connection(self._server.client_config(token), token, reader)
+
+    def _traced(self, who: str, call: Callable[[Any, Any], Tuple[str, bool]]) -> Callable[[Any, Any], Tuple[str, bool]]:
+        """``call`` that also tells ``trace`` who called what: the record of how a review came about."""
+        def traced(name: Any, args: Any) -> Tuple[str, bool]:
+            started = time.monotonic()
+            text, failed = call(name, args)
+            self._trace({
+                "who": who, "tool": name, "arguments": args, "failed": failed, "chars": len(text),
+                "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
+            })
+            return text, failed
+        return traced
+
+    def disconnect(self, connection: Connection) -> None:
+        self._server.remove(connection.token)
+
+    def close(self) -> None:
+        """Waits for reviewers still running: they work in the clone the caller removes next. Safe to call twice."""
+        self._pool.shutdown(wait=True)
+        if not self._closed:
+            self._closed = True
+            self._server.close()
+
+    # --------------------------------------------------------------- tools
+    def call(self, name: Any, args: Any) -> Tuple[str, bool]:
+        """One tool call of the orchestrator."""
+        args = args if isinstance(args, dict) else {}
+        if name == orchestrator.REVIEW_STATUS:
+            return self.status(), False
+        if name == orchestrator.RUN_REVIEWERS:
+            return self._run_reviewers(args)
+        if name == orchestrator.SUBMIT_REPORT:
+            return self._submit(args)
+        return self._own_reader.call(name, args)
+
+    def status(self) -> str:
+        with self._lock:
+            lines = ["Reviewers you may call:"]
+            for agent, about in self.agents.items():
+                calls = sum(1 for run in self.runs if run.agent == agent)
+                lines.append(f"- {agent}: {about}" + (f" [called {calls}x]" if calls else ""))
+            if not self.agents:
+                lines.append("- none: review the change yourself")
+            lines.append(f"Calls left: {self._max_runs - len(self.runs)}")
+            lines.append(f"Each of them, and you, may open {self._max_diff_chars} characters of diff, about "
+                         f"{self._max_diff_chars // review_tools.CHARS_PER_LINE} lines: split a larger change between them.")
+            if self.runs:
+                lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(_answer, self.runs))]
+            lines += ["", self._unread_note() or "Every file in this review has been opened in full by somebody."]
+        return "\n".join(lines)
+
+    def _unread(self) -> List[str]:
+        return review_tools.unread(self._in_review, self.coverage)
+
+    def _unread_note(self) -> str:
+        unread = self._unread()
+        if not unread:
+            return ""
+        more = f" and {len(unread) - MAX_FILES_NAMED} more" if len(unread) > MAX_FILES_NAMED else ""
+        return (f"Files in this review whose diff nobody has opened in full ({len(unread)}): "
+                + ", ".join(unread[:MAX_FILES_NAMED]) + more)
+
+    def _new_run(self, agent: str, instructions: str = "", paths: Sequence[str] = ()) -> Run:
+        with self._lock:
+            number = 1 + sum(1 for run in self.runs if run.agent == agent)
+            run = Run(agent if number == 1 else f"{agent}-{number}", agent, instructions, tuple(paths))
+            self.runs.append(run)
+            return run
+
+    def _finish(self, run: Run, result: Dict[str, Any]) -> None:
+        findings = result.get("findings") if isinstance(result.get("findings"), list) else []
+        raised = tuple(
+            orchestrator.Raised(f"{run.name}#{number}", run.agent, raw, self._priority_of(raw), self._is_blocking(raw))
+            for number, raw in enumerate((raw for raw in findings if isinstance(raw, dict)), start=1)
+        ) if "error" not in result else ()
+        with self._lock:
+            run.raised, run.result = raised, result
+
+    def _run_reviewers(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        asked = args.get("reviewers")
+        if not isinstance(asked, list) or not asked:
+            return "reviewers is a list with at least one entry", True
+        problems = []
+        for item in asked:
+            agent = item.get("agent") if isinstance(item, dict) else None
+            if agent not in self.agents:
+                problems.append(f"there is no reviewer {str(agent)[:60]!r}; you may call {', '.join(self.agents)}")
+            elif not isinstance(item.get("instructions"), str) or not item["instructions"].strip():
+                problems.append(f"{agent}: write its instructions")
+            elif not isinstance(item.get("paths") or [], list):
+                problems.append(f"{agent}: paths is a list")
+        if problems:
+            return "; ".join(problems), True
+        with self._lock:
+            if self.report is not None:
+                return "the report has been accepted; the review is over", True
+            left = self._max_runs - len(self.runs)
+            if len(asked) > left:
+                return f"{left} calls are left in this review; you asked for {len(asked)}", True
+            seconds = self._deadline - time.monotonic() - REPORT_RESERVE_SECONDS
+            if seconds < MIN_REVIEWER_SECONDS:
+                return "there is no time left to run reviewers: check what you have and submit the report", True
+            runs = [
+                self._new_run(
+                    item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS],
+                    [str(path) for path in item.get("paths") or []][: review_tools.MAX_DIFF_PATHS],
+                ) for item in asked
+            ]
+        self._tell(runs)
+        futures = {self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS): run for run in runs}
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+            self._tell([futures[future]])
+        answer = orchestrator.raised_json(map(_answer, runs))
+        note = self._unread_note()
+        return (f"{answer}\n\n{note}" if note else answer), False
+
+    def _tell(self, runs: Sequence[Run]) -> None:
+        """Progress only: what goes wrong while it is shown must not cost the reviewers' answers."""
+        with self._telling:
+            try:
+                self._on_change(runs)
+            except Exception as exc:  # noqa: BLE001 - see above
+                self._log(f"WARNING showing the reviewers' progress failed: {type(exc).__name__}: {exc}")
+
+    def _one(self, run: Run, end: float) -> None:
+        connection = None
+        try:
+            connection = self.connect_reader(run.name)
+            result = self._run_reviewer(run, connection, max(end - time.monotonic(), 1.0))
+        except Exception as exc:  # noqa: BLE001 - one reviewer must never cost the review
+            result = {
+                "agent": run.agent, "summary": f"agent failed before returning a result: {exc}", "findings": [],
+                "error": repr(exc),
+            }
+        finally:
+            if connection is not None:
+                self.disconnect(connection)
+        self._finish(run, result)
+
+    def _submit(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        with self._lock:
+            if self.report is not None:
+                return "the report has been accepted already", False
+            waiting = [run.name for run in self.runs if run.result is None]
+            if waiting:
+                return f"{', '.join(waiting)} still at work; read review_status until each has answered", True
+            unread = self._unread()
+            if self._in_review and len(unread) == len(self._in_review) and not self._opened():
+                return "nobody has opened the change: diff it before you report on it", True
+            report, problems = orchestrator.read_report(args, self.raised(), self._look_up)
+            if unread and not self._told_unread:
+                self._told_unread = True
+                problems = problems + [
+                    f"{self._unread_note()}. Open them or send a reviewer. If that is not possible, submit again: the "
+                    "review will say that nobody read them"]
+            if problems and self.repairs < orchestrator.MAX_REPAIRS:
+                self.repairs += 1
+                return orchestrator.repair_message(problems), True
+            if problems:
+                self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])
+            self.report = report
+        return "accepted", False
+
+    def _opened(self) -> bool:
+        return self._own_reader.opened > 0 or any(self.coverage.read_by(run.name) for run in self.runs)
+
+    def _look_up(self, path: str, side: str, quote: str) -> Optional[int]:
+        try:
+            return orchestrator.find_quote(self.change.file_text(path, side), quote)
+        except (review_tools.ToolError, OSError):
+            return None
+
+    # ------------------------------------------------------------- outcome
+    def raised(self) -> Dict[str, orchestrator.Raised]:
+        with self._lock:
+            return {item.id: item for run in self.runs for item in run.raised}
+
+    def results(self) -> List[Dict[str, Any]]:
+        """Every finished run's result as the reviewer returned it, a kept one marked ``reused``."""
+        with self._lock:
+            return [
+                {**run.result, "reused": True} if run.reused else dict(run.result)
+                for run in self.runs if run.result is not None
+            ]
+
+    def read_by(self) -> Dict[str, FrozenSet[str]]:
+        """Agent id -> the files its runs in this session opened in full; the orchestrator is one of them."""
+        found: Dict[str, FrozenSet[str]] = {orchestrator.ID: self.coverage.read_by(orchestrator.ID)}
+        with self._lock:
+            for run in self.runs:
+                found[run.agent] = found.get(run.agent, frozenset()) | self.coverage.read_by(run.name)
+        return found
+
+
+def _answer(run: Run) -> Dict[str, Any]:
+    """One run as the orchestrator reads it."""
+    if run.result is None:
+        return {"reviewer": run.name, "status": "still at work"}
+    if run.failed:
+        return {"reviewer": run.name, "status": "failed", "why": str(run.result.get("summary") or "")[:300]}
+    return {
+        "reviewer": run.name,
+        "status": "answered in an earlier try on this commit" if run.reused else "answered",
+        "summary": str(run.result.get("summary") or "")[:1500],
+        "findings": [
+            {"id": item.id, **{key: _clip(item.raw[key]) for key in _FINDING_FIELDS if item.raw.get(key) not in (None, "")}}
+            for item in run.raised
+        ],
+    }
+
+
+def _clip(value: Any) -> Any:
+    if isinstance(value, int) and abs(value) > 10 ** 9:
+        return "(a number that is none here)"  # no line, and one of thousands of digits cannot even be written as JSON
+    return value if not isinstance(value, str) or len(value) <= orchestrator.MAX_TEXT_CHARS else value[: orchestrator.MAX_TEXT_CHARS]

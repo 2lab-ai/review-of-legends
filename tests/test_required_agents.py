@@ -29,6 +29,7 @@ from code_review_service import service as svc
 from tests.shipped_config import app_key_stand_in, load_shipped_config
 from tests.test_dashboard_integration import FakeStore
 from tests.test_progress_comment import _FakeClient
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 CONFIG_PATH = ROOT / "config" / "reviewer.json"
 HEAD = "abc123456789"
@@ -684,7 +685,8 @@ class ReviewPrRequiredTest(_ReviewPrHarness):
             "fallback_models": ["gpt-6.1-sol[1m]", "grok-4.7[1m]"],
             "source": "dashboard",
         })
-        default = {**policy, "source": "dashboard", "agent_models": {"arch": "gpt-6-astra[1m]"}}
+        default = {**policy, "source": "dashboard", "agent_models": {"arch": "gpt-6-astra[1m]"},
+                   "orchestrator": {"model": "gpt-6.1-sol[1m]", "effort": "high"}}
         self.assertEqual(self.policies["a"], default)
         self.assertIs(self.policies["a"], self.policies["b"], "every other agent shares the attempt's ladder")
 
@@ -697,7 +699,7 @@ class ReviewPrRequiredTest(_ReviewPrHarness):
         self.assertEqual({agent_id: ladder["model"] for agent_id, ladder in self.policies.items()},
                          {"a": "grok-4.7[1m]", "b": "grok-4.7[1m]", "arch": "grok-4.7[1m]"})
         self.assertEqual(self.policies["arch"]["source"], "request")
-        self.assertIn("**Model policy:** `grok-4.7[1m]` (effort high) · no fallback · source: request\n", client.progress_bodies[-1])
+        self.assertIn("**Model policy:** `grok-4.7[1m]` (effort high) · no fallback · source: request · orchestrator: `grok-4.7[1m]` (effort high)\n", client.progress_bodies[-1])
         self.assertNotIn("agent models", "\n".join(client.progress_bodies))
 
 
@@ -736,11 +738,12 @@ class ReviewPrReuseTest(_ReviewPrHarness):
         self.assertIn("(a): [P2] kept finding of a", body, "reused findings are posted like fresh ones")
         self.assertIn("- **b**: patch is correct", body)
         rows = {row["id"]: row for row in run["agents"]}
-        self.assertEqual({agent_id: row.get("reused") for agent_id, row in rows.items()}, {"a": True, "b": True, "arch": None})
+        self.assertEqual({agent_id: row.get("reused") for agent_id, row in rows.items()}, {"a": True, "b": True, "arch": None, "orchestrator": None})
         self.assertEqual((rows["a"]["status"], rows["a"]["model"]), ("done", "gpt-6-astra[1m]"), "the reused row keeps its models")
         progress = client.progress_bodies[-1]
         self.assertIn("Reused from the previous attempt (not run again): a, b.", progress)
-        self.assertIn("| 1 | a | ", progress, "the table keeps its format")
+        self.assertIn("| 1 | orchestrator | ", progress)
+        self.assertIn("| 2 | a | ", progress, "the table keeps its format")
 
     def test_a_required_agent_that_failed_runs_again_and_its_success_posts(self) -> None:
         posted, client, failed_run, _, _, calls = self._run(failing=("arch",))
@@ -785,7 +788,7 @@ class ReviewPrReuseTest(_ReviewPrHarness):
         self.assertTrue(posted)
         self.assertEqual(set(calls), {"b", "arch"})
         lines = [call.args[0] for call in logged.call_args_list]
-        self.assertIn("owner/repo pr #3: reusing results of a from attempt run-earlier; running b, arch", lines)
+        self.assertIn("owner/repo pr #3: reusing results of a from attempt run-earlier", lines)
 
     def test_a_pinned_retry_model_runs_only_the_rerun_agents(self) -> None:
         pinned = {"model": "grok-4.7[1m]", "effort": "high", "fallback_models": []}
@@ -934,7 +937,7 @@ class ReviewPrReuseTest(_ReviewPrHarness):
         self.assertTrue(posted)
         self.assertEqual(set(calls), {"arch"})
         body = client.reviews[0]["body"]
-        self.assertIn("Tokens (reviewer agents only): in 100 / out 50 (1/1 runner invocations reported usage)", body)
+        self.assertIn("Tokens (orchestrator + reviewer agents): in 100 / out 50 (1/2 runner invocations reported usage)", body)
         self.assertIn("Models used: `gpt-6-astra[1m]`, `grok-4.7[1m]`", body)
         self.assertIn("Agents: 3", body, "reused agents still count as agents of the review")
 

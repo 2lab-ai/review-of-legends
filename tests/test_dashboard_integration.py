@@ -45,6 +45,7 @@ import code_review_service
 from code_review_service import dashboard_execution as dx
 from code_review_service import service as svc
 from code_review_service.dashboard_store import DashboardStore
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 class FakeStore:
@@ -581,7 +582,8 @@ class PollLifecycleTest(unittest.TestCase):
         self.assertEqual(
             run["review_url"], "https://github.invalid/owner/repo/pull/1#pullrequestreview-999"
         )
-        self.assertEqual(run["agents"], [{"id": "fake", "status": "done", "summary": "ok"}])
+        self.assertEqual(run["agents"], [{"id": "fake", "status": "done", "summary": "ok"},
+                                         {"id": "orchestrator", "status": "done", "summary": "stand-in report"}])
         self.assertIn("fetching", store.stages())
         self.assertIn("cloning", store.stages())
         self.assertIn("posting", store.stages())
@@ -2401,7 +2403,7 @@ class ModelPolicyExecutorTest(unittest.TestCase):
         recorder = dx.DashboardRecorder(self.store, logger=lambda message: None)
         seen: list = []
 
-        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, repository_rules="", artifact_root=None, policy=None):
+        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, repository_rules="", artifact_root=None, policy=None, **kwargs):
             seen.append(policy)
             return {"agent": agent["id"], "summary": "ok", "findings": [], "llm": {"model": policy["model"], "effort": policy["effort"], "input_tokens": 3, "output_tokens": 1}}
 
@@ -2430,7 +2432,7 @@ class ModelPolicyExecutorTest(unittest.TestCase):
         self.assertEqual(run["llm"]["policy"]["model"], "gpt-5.6-sol[1m]")
         self.assertEqual(run["llm"]["totals"]["input_tokens"], 6)
         self.assertEqual(run["llm"]["totals"]["models_used"], ["gpt-5.6-sol[1m]"])
-        self.assertEqual({row["model"] for row in run["agents"]}, {"gpt-5.6-sol[1m]"})
+        self.assertEqual({row["model"] for row in run["agents"] if row["id"] != "orchestrator"}, {"gpt-5.6-sol[1m]"})
         self.assertIn("run_dir", run)
 
 

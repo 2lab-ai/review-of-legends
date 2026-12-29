@@ -19,6 +19,8 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import review_scope as scope
 from code_review_service import service as svc
+from tests import orchestration
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 
 def _file(name: str, patch: str = "@@ -1,1 +1,2 @@\n context\n+added\n", **extra) -> dict:
@@ -207,8 +209,9 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         """``seen`` holds what each fake agent got; with ``real_agent`` the real run_agent runs."""
         seen: list[dict] = []
 
-        def fake_run_agent(agent, config, config_dir, run_dir, repo, pr, files, diff_text, *args, **kwargs):
-            seen.append({"diff": diff_text, "not_read": kwargs.get("not_read"),
+        def fake_run_agent(agent, *args, **kwargs):
+            session = orchestration.sessions[-1]
+            seen.append({"in_review": list(session._in_review), "outside": dict(session._outside),
                          "comments_excluded": kwargs.get("comments_excluded", False)})
             return {"agent": agent["id"], "summary": "ok", "findings": [
                 {"path": "src/A.cs", "line": 14, "priority": 2, "title": "[P2] code", "body": "b",
@@ -247,11 +250,8 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         client = _Client(self.files(), rol_config=rol)
         seen = self.run_review(client)
         client.repository_file.assert_called_once_with(".github/rol.config", self.BASE)  # never the head
-        self.assertEqual(seen[0]["not_read"], {"ApiClient/Generated/Client.cs": scope.GENERATED})
-        self.assertNotIn("class C {}", seen[0]["diff"], "a generated file's patch is not sent")
-        # The diff keeps every line: a comment can be code. The prompt rules comment text out.
-        self.assertIn("/// Docs", seen[0]["diff"])
-        self.assertIn("-// old comment", seen[0]["diff"])
+        self.assertEqual(seen[0]["outside"], {"ApiClient/Generated/Client.cs": "generated file"})
+        self.assertEqual(seen[0]["in_review"], ["src/A.cs"])
         self.assertTrue(seen[0]["comments_excluded"])
         body, comments = client.reviews[0]
         self.assertIn("Repository config: `.github/rol.config` at the base commit: comment text not reviewed, "
@@ -267,12 +267,12 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         seen = self.run_review(client, extra=config_override)
         self.assertFalse(seen[0]["comments_excluded"])
         self.assertIn("comments reviewed (the service config overrides the file)", client.reviews[0][0])
-        # The switch changes the prompt only: the agents' diff is the same either way.
+        # The switch changes the prompt only: the files under review are the same either way.
         on = self.run_review(_Client(self.files(), rol_config=json.dumps({"exclude_comments": True})))
         self.assertTrue(on[0]["comments_excluded"])
-        self.assertEqual(on[0]["diff"], seen[0]["diff"])
+        self.assertEqual(on[0]["in_review"], seen[0]["in_review"])
 
-    def test_the_agent_s_prompt_carries_the_comment_rule_and_the_same_diff(self) -> None:
+    def test_the_agent_s_prompt_carries_the_comment_rule_and_nothing_else_changes(self) -> None:
         # The real run_agent and render_prompt, up to the runner command.
         prompts: list[str] = []
         real_run_command = svc.run_command
@@ -283,32 +283,28 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
             prompts.append(Path(args[1]).read_text(encoding="utf-8"))
             return subprocess.CompletedProcess(args, 0, json.dumps({"summary": "ok", "findings": []}), "")
 
-        # The directive is a line of the hunk: its count says 13 new lines.
-        patch = CS_PATCH.replace("+10,12", "+10,13") + "\n+// @ts-ignore"
-        files = [_file("src/A.cs", patch=patch, additions=10, deletions=1)]
-        runner = {"agent_runner": {"command": ["true", "{prompt_file}"]}}
+        files = [_file("src/A.cs", patch=CS_PATCH, additions=9, deletions=1)]
+        runner = {"agent_runner": {"command": ["true", "{prompt_file}", "{mcp_config}"]}}
         with mock.patch.object(svc, "run_command", run_command):
             for rol in ({"exclude_comments": True}, {"exclude_comments": False}):
                 self.run_review(_Client(files, rol_config=json.dumps(rol)), extra=runner, real_agent=True)
         on, off = prompts
         self.assertIn("do not report on comment text", on)
         self.assertNotIn("do not report on comment text", off)
-        diff_on, diff_off = (prompt[prompt.index("@@ -10,4 +10,13 @@"):] for prompt in (on, off))
-        for line in ("+// @ts-ignore", "a trailing comment stays", "+  /* block", "-// old comment"):
-            self.assertIn(line, diff_on)
-        self.assertEqual(diff_on, diff_off, "the diff and everything after it are the same")
+        self.assertEqual(on.replace(svc.orchestrator.COMMENTS_EXCLUDED + "\n\n", ""), off)
+        self.assertNotIn("old comment", on, "no prompt carries the diff")
 
     def test_no_file_changes_nothing(self) -> None:
         client = _Client(self.files(), rol_config=None)
         seen = self.run_review(client)
-        self.assertIn("/// Docs", seen[0]["diff"])
+        self.assertEqual(seen[0]["in_review"], ["src/A.cs", "ApiClient/Generated/Client.cs"])
         self.assertFalse(seen[0]["comments_excluded"])
         self.assertNotIn("Repository config", client.reviews[0][0])
 
     def test_a_bad_or_unreadable_file_is_named_and_not_used(self) -> None:
         client = _Client(self.files(), rol_config='{"exclude_coments": true}')
         seen = self.run_review(client)
-        self.assertIn("/// Docs", seen[0]["diff"])
+        self.assertEqual(seen[0]["in_review"], ["src/A.cs", "ApiClient/Generated/Client.cs"])
         self.assertIn("Repository config: `.github/rol.config` at the base commit was not used: "
                       "`.github/rol.config has unknown keys ['exclude_coments']", client.reviews[0][0])
         # GitHubClient.repository_file stops reading past the limit and raises (RepositoryFileTest).
@@ -359,30 +355,26 @@ class ReviewPrRepoConfigTest(unittest.TestCase):
         forked = _Client(files, rol_config=rol, merge_base="a" * 40)
         seen = self.run_review(forked)
         forked.merge_base.assert_called_once_with(self.BASE, "abcdef1234567890")
-        self.assertIn("+if (user.IsAdmin) return true;", seen[0]["diff"])
-        self.assertIn("-class Gone {}", seen[0]["diff"])
-        self.assertNotIn("IsOwner", seen[0]["diff"])
-        self.assertEqual(seen[0]["not_read"], {"src/New.g.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
-        self.assertNotIn("class Fresh {}", seen[0]["diff"])
+        self.assertEqual(seen[0]["in_review"], ["src/Foo.cs", "src/B.cs", "src/Old.cs"])
+        self.assertEqual(set(seen[0]["outside"]), {"src/New.g.cs", "ApiClient/Generated/Client.cs"})
         up_to_date = _Client(files, rol_config=rol, merge_base=self.BASE)
         seen = self.run_review(up_to_date)
-        self.assertEqual(seen[0]["not_read"], {"src/Foo.cs": scope.GENERATED, "src/New.g.cs": scope.GENERATED,
-                                               "src/Old.cs": scope.GENERATED, "ApiClient/Generated/Client.cs": scope.GENERATED})
+        self.assertEqual(seen[0]["in_review"], ["src/B.cs"])
         # A deleted file alone asks for the merge base too.
         only_deleted = _Client([removed, _file("src/B.cs")], merge_base="a" * 40)
         seen = self.run_review(only_deleted)
         only_deleted.merge_base.assert_called_once()
-        self.assertIn("-class Gone {}", seen[0]["diff"])
+        self.assertIn("src/Old.cs", seen[0]["in_review"])
         # A compare answer without a merge base is not the base either.
         unnamed = _Client(files, rol_config=rol, merge_base="")
-        self.assertIn("+if (user.IsAdmin) return true;", self.run_review(unnamed)[0]["diff"])
+        self.assertIn("src/Foo.cs", self.run_review(unnamed)[0]["in_review"])
         # The pull request names no base commit: there is nothing to compare the fork point with, so
         # no compare call is made and the notice alone hides nothing.
         unnamed_base = _Client(files, merge_base="")
         with mock.patch.object(self, "BASE", ""):
             seen = self.run_review(unnamed_base)
         unnamed_base.merge_base.assert_not_called()
-        self.assertIn("+if (user.IsAdmin) return true;", seen[0]["diff"])
+        self.assertIn("src/Foo.cs", seen[0]["in_review"])
         # A rate limit on the compare call fails the attempt: the review could not be posted under it.
         for text in ("API rate limit exceeded", "You have triggered an abuse detection mechanism"):
             limited = svc.ServiceError("GitHub API GET failed: 403 " + text)
@@ -467,8 +459,7 @@ class SameRepositoryConfigTest(unittest.TestCase):
 class PromptTest(unittest.TestCase):
     def test_the_prompt_says_comments_are_left_out_only_when_they_are(self) -> None:
         pr = {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "x"}}
-        files = [_file("a.py")]
-        on = svc.render_prompt("acme-corp/app", pr, files, "diff", "agent", comments_excluded=True)
+        on = svc.render_prompt("acme-corp/app", pr, "agent", comments_excluded=True)
         self.assertIn("do not report on comment text", on)
         self.assertIn("doctests", on)
         self.assertIn("A security problem in a comment is still reported", on)
@@ -480,7 +471,7 @@ class PromptTest(unittest.TestCase):
         self.assertIn("security-scanner suppressions (nosec, trivy:ignore", on)
         self.assertIn("What a program or tool acts on in a comment", on)
         self.assertNotIn("Anything a tool or compiler reads", on)
-        off = svc.render_prompt("acme-corp/app", pr, files, "diff", "agent")
+        off = svc.render_prompt("acme-corp/app", pr, "agent")
         self.assertNotIn("leave comments out", off)
 
 

@@ -26,6 +26,7 @@ from code_review_service import service as svc
 from tests import test_required_status as trs
 from tests.test_dashboard_integration import FakeStore
 from tests.test_required_agents import _config
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 SECTION = "### Blocking findings not on an added line"
 

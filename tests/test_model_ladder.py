@@ -62,13 +62,12 @@ class ModelLadderTest(unittest.TestCase):
         xhigh grok-4.6 exhausted 32,000 on Pluto #508 (three agents truncated)."""
         self.assertGreaterEqual(int(self.command[self.command.index("--max-tokens") + 1]), 100000)
 
-    def test_prompt_closes_with_the_no_tools_json_only_instruction(self) -> None:
+    def test_prompt_closes_with_the_json_only_instruction(self) -> None:
         """grok answered the agent-style prompt with a plan and stopped (Pluto #508)."""
-        prompt = svc.render_prompt("o/r", {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "x", "sha": "abc"}, "user": {"login": "u"}}, [], "diff --git a b", "focus")
+        prompt = svc.render_prompt("o/r", {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "x", "sha": "abc"}, "user": {"login": "u"}}, "focus")
         tail = prompt[-400:]
-        self.assertIn("You have no tools and cannot open files", tail)
         self.assertIn("nothing else: no preamble, no plan, no markdown", tail)
-        self.assertLess(prompt.rfind("diff --git a b"), prompt.rfind("End of input."), "the instruction follows the diff")
+        self.assertIn("changed_files lists what changed", prompt, "it is told how to open the change")
 
     def test_default_runner_targets_the_local_llmux_proxy(self) -> None:
         self.assertIn("--base-url", self.command)

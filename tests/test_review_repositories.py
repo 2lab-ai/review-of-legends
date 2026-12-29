@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 from code_review_service import dashboard_execution as dx
 from code_review_service import service as svc
 from tests.test_dashboard_integration import FakeStore
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 CONFIG_PATH = ROOT / "config" / "reviewer.json"
 OWNERS = ["acme-corp"]

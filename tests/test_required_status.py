@@ -30,6 +30,7 @@ from tests.shipped_config import load_shipped_config
 from tests.test_dashboard_integration import FakeStore
 from tests.test_progress_comment import _FakeClient
 from tests.test_required_agents import _config
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 HEAD = "abc123456789"
 PR_URL = "https://github.invalid/owner/repo/pull/3"

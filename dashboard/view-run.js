@@ -2,7 +2,7 @@
  *
  * Honesty rules encoded here:
  *   - The retry panel names what runs again. An attempt that kept the results of
- *     its successful agents (`reusable_agents`) offers "Retry failed agents (N)"
+ *     its successful agents (`reusable_agents`) offers "Retry and reuse N results"
  *     and "Retry all agents" and lists the agents whose results are reused; an
  *     attempt that kept nothing offers the whole review only (retryChoices).
  *   - The dispatch state comes from the durable retry request (/api/retries), so
@@ -218,8 +218,8 @@ function retryPanel({ run, state, route, childRun, catalog, policy, choice, onCh
 
   const disclosure = el('ul', { class: 'retry__scope' }, [
     choices.secondary
-      ? el('li', { text: 'Scope: "Retry failed agents" runs again only the agents this attempt kept no result for; the results of the others are reused as they are, with the models they ran on, and count toward the new review like fresh ones. "Retry all agents" runs every agent again and consumes provider usage again.' })
-      : el('li', { text: 'Scope: the entire review runs again. This attempt kept no agent results to reuse, so every agent re-runs and consumes provider usage again.' }),
+      ? el('li', { text: 'Scope: "Retry and reuse" hands the answers this attempt kept to the orchestrator, which checks it like fresh answers and decides whom to call again. "Retry from scratch" keeps nothing and consumes provider usage again.' })
+      : el('li', { text: 'Scope: the entire review runs again. This attempt kept no agent results to reuse, so it starts over and consumes provider usage again.' }),
     el('li', {}, [
       el('span', { text: 'Commit submitted: ' }),
       el('span', { class: 'mono', text: shortSha(run.head_sha), title: run.head_sha || '' }),
@@ -227,7 +227,7 @@ function retryPanel({ run, state, route, childRun, catalog, policy, choice, onCh
     ]),
     el('li', { text: 'This attempt and its failure stay in history. The retry creates a new attempt linked to this one.' }),
     el('li', { text: 'Dispatching queues the request. The review service claims it between pull requests, so the new attempt may not start immediately.' }),
-    el('li', { text: 'One request per commit: if a retry for this commit is already queued or running, the server reuses it, with the model and the agents it was created with. What is shown under "Model for this request" and "Agents run again" is what runs.' }),
+    el('li', { text: 'One request per commit: if a retry for this commit is already queued or running, the server reuses it, with the model and the agents it was created with. What is shown under "Model for this request" and "Agents" is what runs.' }),
   ]);
 
   const status = [];
@@ -242,7 +242,7 @@ function retryPanel({ run, state, route, childRun, catalog, policy, choice, onCh
         const pinned = projectRequestPolicy(request.model_policy);
         return pinned ? describePolicy(pinned) : 'service policy at dispatch time';
       })(), { mono: true }),
-      field('Agents run again', retryScopeLabel(request.scope)),
+      field('Agents', retryScopeLabel(request.scope)),
       request.error ? field('Dispatch error', request.error) : null,
     ].filter(Boolean)));
   }

@@ -58,7 +58,7 @@ sequenceDiagram
 
 Rules for either type:
 
-- Show only behaviour that is visible in the diff. Do not draw code you cannot see.
+- Show only behaviour the diff introduces or changes. Do not draw code you have not opened.
 - One diagram only; never two blocks.
 
 When the diff has no meaningful flow to draw (documentation, configuration, a rename), write
@@ -91,8 +91,8 @@ the thing is mostly new and there is no prior shape to diff against. Diagrams be
 Put one short sentence next to each view saying what it shows. Nothing else.
 
 Rules:
-- Only describe files, functions, and behavior that appear in the diff. Do not invent anything, and
-  do not guess at code you cannot see.
+- Only describe files, functions, and behavior the diff touches. Do not invent anything, and do not
+  guess at code you have not opened.
 - No file-by-file changelog prose. If a view would just restate the diff line by line, drop it.
 - Nothing about correctness, risk, bugs, or whether the change should merge — that is the reviewers'
   job, and they post separately.

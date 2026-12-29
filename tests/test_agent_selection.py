@@ -15,6 +15,7 @@ from unittest import mock
 
 from code_review_service import service as svc
 from tests.shipped_config import load_shipped_config
+from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,7 +78,7 @@ class ShippedConfigTest(unittest.TestCase):
 
     def test_rendered_prompt_keeps_agent_instructions_ahead_of_the_review_standard(self) -> None:
         agent_prompt = (ROOT / "agents" / "simplify.md").read_text(encoding="utf-8")
-        rendered = svc.render_prompt("o/r", {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "f"}}, [], "", agent_prompt)
+        rendered = svc.render_prompt("o/r", {"number": 1, "title": "t", "body": "", "base": {"ref": "main"}, "head": {"ref": "f"}}, agent_prompt)
         scope = rendered.index("Scope for this agent")
         standard = rendered.index("Review standard:")
         self.assertLess(scope, standard)
@@ -196,7 +197,7 @@ class ReviewPrUsesTheRepositorySelectionTest(unittest.TestCase):
 
     def test_the_opt_in_agent_runs_on_the_switched_on_repository_only(self) -> None:
         dispatched, state, _ = self._run("o/gamma")
-        self.assertEqual(dispatched, ["a", "arch", "b", "c"])
+        self.assertEqual(sorted(dispatched), ["a", "arch", "b", "c"])
         self.assertEqual(state["reviewed"]["3"]["agents"], ["a", "b", "c", "arch"])
         dispatched, state, _ = self._run("o/other")
         self.assertEqual(dispatched, ["a", "b", "c"])

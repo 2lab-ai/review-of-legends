@@ -40,7 +40,7 @@ CONFIGURED = "configured"
 GENERATED = "generated"
 DOCUMENTATION = "documentation"
 VENDORED = "vendored"
-BUDGET = "budget"
+NOT_OPENED = "not-opened"
 NO_PATCH = "no-patch"
 BINARY = "binary"
 CUT_PATCH = "cut-patch"
@@ -49,7 +49,7 @@ UNVERIFIED = "unverified"
 CATEGORIES = (GENERATED, DOCUMENTATION, VENDORED)
 DEFAULT_EXCLUDE_CATEGORIES = CATEGORIES
 # Reasons that make a review partial: a file it chose to review, it did not read.
-PARTIAL_REASONS = frozenset({BUDGET, NO_PATCH, CUT_PATCH, UNVERIFIED})
+PARTIAL_REASONS = frozenset({NOT_OPENED})
 
 REASON_TEXT = {
     SECRET: "secret path, left out of every prompt",
@@ -57,7 +57,7 @@ REASON_TEXT = {
     GENERATED: "generated file",
     DOCUMENTATION: "documentation",
     VENDORED: "vendored dependency",
-    BUDGET: "past the diff budget (max_diff_chars)",
+    NOT_OPENED: "nobody opened its whole diff",
     NO_PATCH: "GitHub sent no patch (the diff is too large)",
     BINARY: "no text diff (binary file)",
     CUT_PATCH: "GitHub's patch is shorter than the change (cut by GitHub)",
@@ -394,44 +394,54 @@ def select_files(
     return Scope(tuple(reviewed), tuple(excluded))
 
 
-def files_not_read(scope: Scope, shown: Iterable[str], unverified: Iterable[str] = ()) -> list:
-    """Every changed file the agents did not read in full: ``[(path, reason)]``.
+def files_not_read(scope: Scope, read: Iterable[str]) -> list:
+    """Every changed file nobody read in full: ``[(path, reason)]``.
 
-    ``unverified`` names files GitHub sent no patch for whose patch in the pull
-    request's diff could not be verified against the reviewed commits: the
-    agents did not read them, and they are listed as ``unverified``.
-
-    ``shown`` is the set of files whose whole patch was in the agents' diff
-    (diff_and_shown_files). A reviewed file outside it was cut by the diff
-    budget, or GitHub sent no patch: for a binary file (nothing added or
-    deleted) that is ``binary``, otherwise the diff was too large. A file in
-    ``shown`` whose patch has fewer added and deleted lines than GitHub counts
-    for it was cut by GitHub (``cut-patch``). A rename with no change has
-    nothing to read and is not listed.
+    ``read`` is the set of files whose whole diff a reviewer or the
+    orchestrator opened (review_tools.Coverage). A binary file has no text to
+    read (GitHub counts nothing added or deleted) and is always listed; a
+    rename with no change has nothing to read and never is.
 
     The files that make the review partial come first, so a list cut for
     length still names them.
     """
-    seen = frozenset(shown)
-    doubtful = frozenset(unverified)
+    seen = frozenset(read)
     missing = list(scope.excluded)
     for file_info in scope.reviewed:
         path = str(file_info.get("filename") or "<unknown>")
-        if path in doubtful and not file_info.get("patch"):
-            missing.append((path, UNVERIFIED))
-            continue
-        if path in seen:
-            if patch_incomplete(file_info):
-                missing.append((path, CUT_PATCH))
-            continue
-        if file_info.get("patch"):
-            missing.append((path, BUDGET))
-            continue
-        if _changed(file_info):
-            missing.append((path, NO_PATCH))
+        if has_text_diff(file_info):
+            if path not in seen:
+                missing.append((path, NOT_OPENED))
         elif file_info.get("status") != "renamed":
             missing.append((path, BINARY))
     return sorted(missing, key=lambda item: item[1] not in PARTIAL_REASONS)
+
+
+def has_text_diff(file_info: dict[str, Any]) -> bool:
+    """Whether GitHub shows, or counts, changed lines in the file."""
+    return bool(file_info.get("patch") or _changed(file_info))
+
+
+def patch_gaps(scope: Scope, unverified: Iterable[str] = ()) -> list:
+    """The files under review GitHub sent no whole patch for: ``[(path, reason)]``.
+
+    The reviewers open such a file with their own tools all the same; its lines
+    may get no inline comment, and an approval, which rests on GitHub's own
+    per-file patches, does not cover it. ``unverified`` names those whose patch
+    in the pull request's diff could not be verified against the reviewed commits.
+    """
+    doubtful = frozenset(unverified)
+    gaps = []
+    for file_info in scope.reviewed:
+        path = str(file_info.get("filename") or "<unknown>")
+        if not file_info.get("patch"):
+            if path in doubtful:
+                gaps.append((path, UNVERIFIED))
+            elif _changed(file_info):
+                gaps.append((path, NO_PATCH))
+        elif patch_incomplete(file_info):
+            gaps.append((path, CUT_PATCH))
+    return gaps
 
 
 def _changed(file_info: dict[str, Any]) -> int:

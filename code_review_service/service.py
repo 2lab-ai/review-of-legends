@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
-import concurrent.futures
 import contextlib
 import dataclasses
 import datetime as dt
@@ -35,13 +34,14 @@ from . import anchors
 from . import approver
 from . import contributors
 from . import dashboard_execution
-from . import finding_check
 from . import gate
 from . import mentions
+from . import orchestrator
 from . import pr_diff
-from . import repo_tools
 from . import review_limits
 from . import review_scope
+from . import review_session
+from . import review_tools
 from . import ui_diff
 
 
@@ -210,11 +210,9 @@ MAX_UNPOSTED_BLOCKERS_SHOWN = 10
 # P2/P3 findings with no place on the diff, listed in a collapsed section of the body.
 MAX_UNPLACED_SHOWN = 20
 UNPOSTED_BLOCKER_BODY_CHARS = 600
-# P0/P1 the check against the repository left out, listed in the body with the reason.
-MAX_CHECKED_OUT_SHOWN = 24
-MAX_CHECKED_OUT_CHARS = 15000
-# A run with less time than this left would only be cut off: its findings stay as raised.
-MIN_FINDING_CHECK_SECONDS = 30
+# Findings the orchestrator did not post, listed in the body with the reason.
+MAX_LEFT_OUT_SHOWN = 40
+MAX_LEFT_OUT_CHARS = 15000
 MAX_FINDING_PATH_CHARS = 300
 MAX_FINDING_LINE = 10**7
 # A merged comment carries at most this many findings, so its header, entry and
@@ -269,7 +267,8 @@ class BodyTooLarge(ServiceError):
 
 
 _AGENT_FOCUS = {
-    "correctness": "Correctness / regressions",
+    "correctness": "Correctness",
+    "regression": "Removed behaviour / callers left behind",
     "security": "Security / trust boundaries",
     "maintainability": "Maintainability / API contracts",
     "tests": "Test coverage / regression risk",
@@ -397,7 +396,7 @@ def load_config(path: Path) -> dict[str, Any]:
         review_limits.config_max_diff_chars(config)
         ui_diff.validate(config)
         approver.validate(config)
-        finding_check.validate(config, MODEL_EFFORTS)
+        validate_orchestrator_config(config)
     except ValueError as exc:
         raise ServiceError(str(exc)) from None
     dashboard = config.get("dashboard")
@@ -1265,6 +1264,95 @@ def agent_model_ladder(ladder: dict[str, Any] | None, model: str | None) -> dict
     }
 
 
+def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
+    """Normalise ``{model, effort}``, the orchestrator's dashboard setting; ``ValueError`` names the first defect.
+
+    An empty model is the model policy's first one; an empty effort is the proxy's default.
+    """
+    if not isinstance(candidate, dict):
+        raise ValueError("the orchestrator setting must be an object")
+    unknown = sorted(str(key) for key in candidate if key not in ("model", "effort"))
+    if unknown:
+        raise ValueError("the orchestrator setting has unknown fields: " + ", ".join(unknown))
+    model = candidate.get("model") or ""
+    if model != "":
+        model = validate_model_id(model, "model")
+    effort = candidate.get("effort", orchestrator.DEFAULT_EFFORT)
+    if not isinstance(effort, str) or effort.strip().lower() not in MODEL_EFFORTS:
+        raise ValueError("effort must be one of: " + ", ".join(level or "(proxy default)" for level in MODEL_EFFORTS))
+    return {"model": model, "effort": effort.strip().lower()}
+
+
+def validate_orchestrator_config(config: dict[str, Any]) -> None:
+    """ValueError when the config's ``orchestrator`` block is malformed: load_config refuses it at startup."""
+    if any(str(agent.get("id")) == orchestrator.ID for agent in config.get("agents") or [] if isinstance(agent, dict)):
+        raise ValueError(f"config.agents id {orchestrator.ID!r} is taken: it is the orchestrator's own")
+    if orchestrator.SETTING not in config:
+        return
+    block = config[orchestrator.SETTING]
+    if not isinstance(block, dict):
+        raise ValueError("config.orchestrator must be an object")
+    unknown = sorted(str(key) for key in block if key not in (*orchestrator.DEFAULTS, "runner") and not str(key).startswith("_"))
+    if unknown:
+        raise ValueError("config.orchestrator has unknown keys: " + ", ".join(unknown))
+    try:
+        validate_orchestrator_setting({key: block[key] for key in ("model", "effort") if key in block})
+    except ValueError as exc:
+        raise ValueError(f"config.orchestrator: {exc}") from None
+    for key in ("timeout_seconds", "max_reviewer_runs"):
+        value = block.get(key, orchestrator.DEFAULTS[key])
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"config.orchestrator.{key} must be a positive integer")
+    if not isinstance(block.get("prompt_path", ""), str):
+        raise ValueError("config.orchestrator.prompt_path must be a path")
+
+
+def resolve_orchestrator(config: dict[str, Any], stored: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The orchestrator's settings for the next review: ``orchestrator.DEFAULTS`` < config < the dashboard's model and effort.
+
+    ``source`` says where model and effort come from. A stored value that no
+    longer validates is logged and ignored: the config still applies.
+    """
+    block = config.get(orchestrator.SETTING)
+    block = block if isinstance(block, dict) else {}
+    settings = {**orchestrator.DEFAULTS, **{key: value for key, value in block.items() if key in (*orchestrator.DEFAULTS, "runner")}}
+    source = "config" if {"model", "effort"} & block.keys() else "default"
+    chosen = {key: settings[key] for key in ("model", "effort")}
+    if stored:
+        try:
+            chosen, source = validate_orchestrator_setting(stored), "dashboard"
+        except ValueError as exc:
+            log(f"WARNING ignoring the dashboard's orchestrator setting: {exc}")
+    if source != "dashboard":
+        chosen = validate_orchestrator_setting(chosen)
+    return {**settings, **chosen, "source": source}
+
+
+def orchestrator_ladder(ladder: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    """The models the orchestrator runs on: its own first, then the attempt's ladder, all at its own effort.
+
+    An operator's retry that names a policy asked for exactly that one, so it runs as asked.
+    """
+    if ladder.get("source") == "request":
+        return ladder
+    # Never "command": a legacy argv's own --effort would then stay in place of this one.
+    return {**(agent_model_ladder(ladder, settings["model"] or None) or ladder), "effort": settings["effort"], "source": "config"}
+
+
+def review_tool_args(command: Any, mcp_config: str) -> list[str]:
+    """What to append to a runner argv so the model gets its tools: nothing when the argv places
+    ``{mcp_config}`` itself, ``--mcp-config`` for llm_runner; ServiceError for a runner that takes neither."""
+    args = [str(arg) for arg in command] if isinstance(command, (list, tuple)) else []
+    if any("{mcp_config}" in arg for arg in args):
+        return []
+    if any(posixpath.basename(arg) == "llm_runner.py" for arg in args):
+        return ["--mcp-config", mcp_config]
+    raise ServiceError(
+        "this runner cannot give the model the review tools, and no prompt carries the diff: use llm_runner.py, or put "
+        "{mcp_config} (an mcpServers file) in the runner command"
+    )
+
+
 def model_policy_args(policy: dict[str, Any]) -> list[str]:
     args = ["--model", str(policy["model"])]
     effort = str(policy.get("effort") or "")
@@ -1300,6 +1388,9 @@ def describe_model_policy(policy: dict[str, Any] | None) -> str:
     if isinstance(agent_models, dict) and agent_models:
         text += " · agent models: " + ", ".join(
             f"{agent_id} → {name(model)}" for agent_id, model in sorted(agent_models.items()))
+    lead = policy.get("orchestrator")
+    if isinstance(lead, dict):
+        text += f" · orchestrator: {name(lead['model'])}" + (f" (effort {lead['effort']})" if lead.get("effort") else "")
     return text
 
 
@@ -1624,9 +1715,9 @@ def llm_totals(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        for model in entry.get("models") or [entry.get("model")]:
-            if isinstance(model, str) and model and model not in models:
-                models.append(model)
+        model = entry.get("model")
+        if isinstance(model, str) and model and model not in models:
+            models.append(model)
         if entry.get("reused") is True:
             # A result kept from the previous attempt: its tokens were spent and
             # counted there, so adding them here would count them twice.
@@ -1694,15 +1785,12 @@ def build_llm_details(
     policy: dict[str, Any] | None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
-    check_meta: dict[str, Any] | None = None,
 ) -> list[str]:
     """A collapsible block with every recorded model/usage field per agent."""
     rows = [entry for entry in entries if isinstance(entry, dict)]
     # The visual outline runs before the reviewers, so it leads the rows.
     if visual_meta:
         rows.insert(0, {"agent": "visual-outline", **visual_meta})
-    if check_meta:
-        rows.append({"agent": "finding-check", **check_meta})
     if summary_meta:
         rows.append({"agent": "executive-summary", **summary_meta})
     if not any(entry.get("model") or entry.get("route") for entry in rows):
@@ -1715,7 +1803,7 @@ def build_llm_details(
         agent = progress_table_cell(entry.get("agent") or entry.get("id") or "?")
         bits: list[str] = []
         if entry.get("model"):
-            bits.append("model " + ", ".join(f"`{model}`" for model in entry.get("models") or [entry["model"]]))
+            bits.append(f"model `{entry['model']}`")
         if entry.get("response_model") and entry.get("response_model") != entry.get("model"):
             bits.append(f"upstream `{entry['response_model']}`")
         if entry.get("effort"):
@@ -4029,7 +4117,7 @@ def _pull_request_revision(pr: dict[str, Any]) -> tuple[str, str, str, str]:
 
 
 def _diff_chunk_parts(file_info: dict[str, Any]) -> tuple[str, str]:
-    """One file's part of the agents' diff: its header (name and status) and its patch."""
+    """One file's part of the pull request's diff: its header (name and status) and its patch."""
     filename = file_info.get("filename", "<unknown>")
     status = file_info.get("status", "modified")
     patch = file_info.get("patch") or "[patch omitted by GitHub API]"
@@ -4037,187 +4125,38 @@ def _diff_chunk_parts(file_info: dict[str, Any]) -> tuple[str, str]:
 
 
 def diff_chars_needed(files: list[dict[str, Any]]) -> int:
-    """The characters the agents' diff of ``files`` takes with no limit (diff_and_shown_files).
+    """About how many characters of diff the reviewers have to open to read all of ``files``.
 
-    Counted without building that diff: a pull request sets the size of its own
-    patches, and the uncut diff is never needed.
+    Counted from GitHub's patches without building a diff: a pull request sets
+    the size of its own patches.
     """
     total = sum(len(header) + len(patch) + 1 for header, patch in map(_diff_chunk_parts, files))
     return total + max(len(files) - 1, 0)
 
 
-def diff_and_shown_files(files: list[dict[str, Any]], max_chars: int) -> tuple[str, frozenset]:
-    """The diff the agents read, and the files whose whole patch is in it.
-
-    A file cut by ``max_chars``, never reached, or without a patch from GitHub
-    was not reviewed, so not raising it again proves nothing (G3).
-    """
-    chunks: list[str] = []
-    shown: set[str] = set()
-    used = 0
-    for file_info in files:
-        filename = file_info.get("filename", "<unknown>")
-        header, patch = _diff_chunk_parts(file_info)
-        chunk = header + patch + "\n"
-        if used + len(chunk) > max_chars:
-            remaining = max_chars - used
-            if remaining > 200:
-                chunks.append(chunk[:remaining])
-            chunks.append("\n[diff truncated]\n")
-            break
-        chunks.append(chunk)
-        used += len(chunk)
-        if file_info.get("patch"):
-            shown.add(str(filename))
-    return "\n".join(chunks), frozenset(shown)
-
-
 def render_prompt(
     repo: str,
     pr: dict[str, Any],
-    files: list[dict[str, Any]],
-    diff_text: str,
     agent_prompt: str,
     repository_rules: str = "",
     language: str = "",
     answered: str = "",
-    not_read: dict[str, str] | None = None,
     comments_excluded: bool = False,
+    assignment: str = "",
+    paths: Iterable[str] = (),
 ) -> str:
-    """The prompt one reviewer agent reads.
+    """The prompt one reviewer agent reads (orchestrator.render_reviewer_prompt), in the PR author's language.
 
     ``answered`` is the block of earlier findings people answered on this pull
-    request (answered_findings_section); it goes in after the repository rules,
-    before the output contract, and an empty one leaves the prompt as it was.
-    ``not_read`` maps each changed file the diff does not carry in full to its
-    reason (review_scope.files_not_read); those files are marked in the list,
-    and none leaves the prompt as it was. ``comments_excluded`` (the
-    repository's exclude_comments) asks for no finding about comment text; the
-    diff keeps every line, since a comment can be code.
+    request (answered_findings_section); ``comments_excluded`` (the repository's
+    exclude_comments) asks for no finding about comment text; ``assignment`` and
+    ``paths`` are the orchestrator's. No prompt carries a diff: the change is
+    behind the review tools.
     """
-    not_read = not_read or {}
-
-    def listed(item: dict[str, Any]) -> str:
-        line = f"- {item.get('filename')} ({item.get('status')}, +{item.get('additions')}, -{item.get('deletions')})"
-        reason = not_read.get(str(item.get("filename")))
-        if reason == review_scope.CUT_PATCH:
-            # Its visible hunks are in the diff and reviewable; only the rest is missing.
-            return f"{line} [only part of this change is in the diff below: GitHub cut its patch]"
-        return f"{line} [not in the diff below: {review_scope.REASON_TEXT.get(reason, reason)}]" if reason else line
-
-    file_list = "\n".join(listed(item) for item in files)
-    if any(reason != review_scope.CUT_PATCH for reason in not_read.values()):
-        file_list += (
-            "\n\nFiles marked [not in the diff below] are outside this review: do not report on them, "
-            "and do not report that they are missing or unchanged."
-        )
-    if review_scope.CUT_PATCH in not_read.values():
-        file_list += (
-            "\n\nFiles marked [only part of this change is in the diff below] are reviewed as shown: report on "
-            "their visible hunks, and do not guess at the part GitHub left out."
-        )
-    if comments_excluded:
-        file_list += (
-            "\n\nThis repository's reviews leave comments out: do not report on comment text, its wording or "
-            "typos, or on comments that are missing or out of date. What a program or tool acts on in a comment "
-            "(anything that changes what is built, run, checked, allowed or deployed) is code, and you review it "
-            "as code: directives (eslint-disable, @ts-ignore, NOLINT, //go:build, pragmas), security-scanner "
-            "suppressions (nosec, trivy:ignore, NOSONAR, gitleaks:allow, checkov:skip), CI, deploy and "
-            "infrastructure annotations, doctests, magic comments, and a comment that changes what the code around it "
-            "is (a line splice, a Unicode escape, a commented-out or uncommented block). So is comment or "
-            "docstring text the program reads at run time: a usage string a CLI parser reads (docopt), a "
-            "docstring used as an LLM tool description or prompt, text a framework parses into routes, schemas or "
-            "options. Documentation prose only people read (Javadoc, docstrings, XML doc comments) stays out even "
-            "when a tool publishes it; only its tags with an effect (@deprecated, @internal) are code. A security "
-            "problem in a comment is still reported: a credential, a secret or personal data written in one."
-        )
-    title = pr.get("title", "")
-    body = pr.get("body") or ""
-    number = pr.get("number")
-    base = pr.get("base", {}).get("ref", "")
-    head = pr.get("head", {}).get("ref", "")
-    answered_block = f"{answered}\n\n" if answered else ""
-    prompt = f"""You are one specialized code review agent in an automated PR review system.
-
-Repository: {repo}
-Pull request: #{number}
-Title: {title}
-Base branch: {base}
-Head branch: {head}
-
-PR body:
-{body}
-
-Changed files:
-{file_list}
-
-Agent instructions:
-{agent_prompt}
-
-Repository rules from ./rules/**/*.md:
-{repository_rules if repository_rules else "(No repository rules were found.)"}
-
-{answered_block}Return only valid JSON matching this schema:
-{{
-  "summary": "one or two sentences",
-  "overall_correctness": "patch is correct|patch is incorrect",
-  "overall_explanation": "1-3 sentence explanation",
-  "overall_confidence_score": 0.0,
-  "findings": [
-    {{
-      "path": "relative/file/path",
-      "line": 123,
-      "existing_code": "the changed line(s) the finding is about, copied verbatim from the diff",
-      "severity": "high|medium|low",
-      "priority": 2,
-      "title": "short finding title",
-      "body": "actionable review comment",
-      "assumes": "what the finding takes for granted about code that is not shown here, or empty",
-      "confidence": 0.0
-    }}
-  ]
-}}
-
-Review standard:
-- Report only discrete, actionable findings that the PR author would likely act on if they knew
-  about them. The agent instructions above define what counts as a finding for this agent: a
-  bug unless they say otherwise (a cut for a simplification agent, an architectural hazard or
-  proposal for an architecture agent). The rules below bind every agent.
-- The issue must be newly introduced by this diff and directly supported by changed lines.
-- Do not flag pre-existing code, speculative downstream breakage, subjective style, or broad refactors.
-- Identify the exact scenario, input, environment, or invariant that makes the issue real.
-- You see the changed lines and about three lines around each change. The rest of these files, files
-  this pull request does not change, configuration and libraries exist but are not shown. Code you do
-  not see is not missing code. When a finding depends on what such code does, name that in "assumes";
-  leave "assumes" empty when the diff alone shows the failure.
-- A comment beside the code that gives the reason for a behaviour records a decision. Report that
-  behaviour only when the reason is wrong, and say why it is; a security hole, lost data or corrupted
-  data is reported whatever a comment says.
-- Use the shortest useful line location on the new side of the diff, preferably an added line.
-- Set existing_code to the code the finding is about, copied character for character from the new
-  side of the diff (one to a few lines, without the leading "+"). The service places the comment by
-  finding this text in the diff; "line" is used only when the text is not found.
-- Priority mapping: P0=blocks release or operations; P1=the patch is wrong: a defect this diff
-  introduces that must be fixed before merging; P2=worth fixing, but the patch is not wrong
-  without it (an unlikely edge case, hardening, a missing test, a measurable inefficiency);
-  P3=low/nice-to-have. Put "[P#]" at the beginning of the title and set numeric priority.
-- Set severity from priority: P0/P1=high, P2=medium, P3=low.
-- overall_correctness is "patch is incorrect" exactly when your findings include a P0 or P1, and
-  "patch is correct" otherwise. A P2 or P3 never makes the patch incorrect: if what you found
-  makes the patch wrong, it is a P0 or P1. The service derives the verdict from your priorities
-  this way whatever you write.
-- Keep comment bodies one concise paragraph, matter-of-fact, and avoid praise.
-- If there are no findings that meet this bar, return an empty findings array.
-- Do not include markdown fences around the JSON.
-
-Unified diff:
-{diff_text}
-
-End of input. You have no tools and cannot open files: everything needed is above.
-Respond now with the single JSON object described under "Return only valid JSON", and
-nothing else: no preamble, no plan, no markdown.
-"""
-    return with_language(prompt, language)
+    return with_language(orchestrator.render_reviewer_prompt(
+        repo, pr, agent_prompt, repository_rules=repository_rules, answered=answered,
+        comments_excluded=comments_excluded, assignment=assignment, paths=list(paths),
+    ), language)
 
 
 def with_language(prompt: str, language: str) -> str:
@@ -4247,7 +4186,7 @@ def render_summary_prompt(
     summary_prompt: str,
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
-    checked_out: list[finding_check.Outcome] | None = None,
+    left_out: list[orchestrator.Left] | None = None,
 ) -> str:
     files_payload = [
         {
@@ -4275,15 +4214,15 @@ def render_summary_prompt(
     ]
     blockers_payload = [dataclasses.asdict(finding) for finding in list(unposted_blockers or [])[:100]]
     checked_block = ""
-    if checked_out:
+    if left_out:
         # The agents' own summaries above still speak of these: without this the summary would too.
         checked_payload = [
-            {"title": str(item.claim.raw.get("title") or ""), "why_not": item.verdict.reason} for item in checked_out[:100]
+            {"title": str(item.raised.raw.get("title") or ""), "why_not": item.reason} for item in left_out[:100]
         ]
         checked_block = f"""
-Findings that did not hold, JSON (raised from the diff, then checked against the whole repository and
-not posted; the agent review results above may still mention them. They are not issues of this pull
-request: do not list them as open):
+Findings that are not posted, JSON (raised by a reviewer, then left out by the orchestrator after it
+checked them in the code; the agent review results above may still mention them. They are not issues of
+this pull request: do not list them as open):
 {json.dumps(checked_payload, ensure_ascii=False, indent=2)}
 """
     title = pr.get("title", "")
@@ -4344,7 +4283,7 @@ def run_executive_summary_agent(
     meta_sink: dict[str, Any] | None = None,
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
-    checked_out: list[finding_check.Outcome] | None = None,
+    left_out: list[orchestrator.Left] | None = None,
 ) -> str | None:
     summary_config = config.get("executive_summary") or {}
     if not summary_config.get("enabled", False):
@@ -4354,7 +4293,7 @@ def run_executive_summary_agent(
     summary_prompt = prompt_path.read_text(encoding="utf-8")
     prompt = render_summary_prompt(
         repo, pr, files, results, findings, summary_prompt, language=language, unposted_blockers=unposted_blockers,
-        checked_out=checked_out,
+        left_out=left_out,
     )
     artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
     try:
@@ -4450,15 +4389,9 @@ def visual_outline_exists(client: GitHubClient, number: int, marker: str) -> boo
 def render_visual_outline_prompt(
     repo: str,
     pr: dict[str, Any],
-    files: list[dict[str, Any]],
-    diff_text: str,
     outline_prompt: str,
     language: str = "",
 ) -> str:
-    file_list = "\n".join(
-        f"- {item.get('filename')} ({item.get('status')}, +{item.get('additions')}, -{item.get('deletions')})"
-        for item in files
-    )
     title = pr.get("title", "")
     body = pr.get("body") or ""
     number = pr.get("number")
@@ -4476,18 +4409,16 @@ Head branch: {head}
 PR body:
 {body}
 
-Changed files:
-{file_list}
-
 Outline instructions:
 {outline_prompt}
 
-Unified diff:
-{diff_text}
+The change is not shown here. Open it yourself: changed_files lists what changed, diff shows the
+changed lines of the files you pick, and read_file, search and list_files read the repository after
+the change (side "after") and before it (side "before"). Open what the shape of the change needs, and
+no more.
 
-End of input. You have no tools and cannot open files: everything needed is above.
-Respond now with the Markdown outline only: no preamble, no JSON, and no code fence around
-the whole answer.
+When you have seen enough, answer with the Markdown outline only: no preamble, no JSON, and no code
+fence around the whole answer.
 """
     return with_language(prompt, language)
 
@@ -4546,12 +4477,11 @@ def run_visual_outline_agent(
     run_dir: Path,
     repo: str,
     pr: dict[str, Any],
-    files: list[dict[str, Any]],
-    diff_text: str,
     artifact_root: Path | None = None,
     policy: dict[str, Any] | None = None,
     meta_sink: dict[str, Any] | None = None,
     language: str = "",
+    tools: review_session.Connection | None = None,
 ) -> str | None:
     """The outline Markdown, or None when the run produced nothing usable."""
     # Whether this repository gets an outline is the caller's decision
@@ -4563,67 +4493,21 @@ def run_visual_outline_agent(
 
     prompt_path = expand_path(outline_config.get("prompt_path", "../agents/visual-outline.md"), config_dir)
     outline_prompt = prompt_path.read_text(encoding="utf-8")
-    prompt = render_visual_outline_prompt(repo, pr, files, diff_text, outline_prompt, language=language)
-    artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
-    try:
-        os.chmod(str(artifact_dir), 0o700)
-    except OSError:
-        pass
-    prompt_file = artifact_dir / "visual-outline.prompt.md"
-    response_file = artifact_dir / "visual-outline.response.md"
-    meta_file = artifact_dir / "visual-outline.meta.json"
-    # Clear stale files from a previous run on the same PR/head so a failed run
-    # cannot publish the previous run's outline.
-    for stale in (response_file, meta_file):
-        if stale.exists():
-            try:
-                stale.unlink()
-            except OSError:
-                pass
-    write_private_text(prompt_file, prompt)
-
     runner = outline_config.get("runner") or config.get("agent_runner") or {}
-    command = runner.get("command")
-    if not command:
+    if not runner.get("command"):
         return None
-
-    timeout = int(outline_config.get("timeout_seconds") or config.get("agent_timeout_seconds", 900))
-    values = {
-        "agent_id": "visual-outline",
+    run = run_model(
+        "visual-outline", render_visual_outline_prompt(repo, pr, outline_prompt, language=language), runner, config_dir,
+        run_dir, repo, pr,
         # Markdown, not JSON: the outline carries nested code fences that models
         # mangle when they have to survive inside a JSON string.
-        "output_contract": "markdown",
-        "prompt": prompt,
-        "prompt_file": str(prompt_file),
-        "response_file": str(response_file),
-        "meta_file": str(meta_file),
-        "run_dir": str(run_dir),
-        "work_dir": str(run_dir),
-        "service_root": str(service_root_for_config_dir(Path(config_dir))),
-        "artifact_dir": str(artifact_dir),
-        "repo": repo,
-        "pr_number": str(pr.get("number")),
-        "head_sha": str(pr.get("head", {}).get("sha", "")),
-    }
-    args = render_runner_command(command, values, policy)
-    env = build_agent_environ(runner, artifact_dir, config_dir)
-    try:
-        proc = run_command(args, timeout=timeout, cwd=run_dir, env=env)
-    except subprocess.TimeoutExpired:
-        # The runner writes its meta record on failure too: publish which models
-        # were tried even when none answered.
-        if meta_sink is not None:
-            meta_sink.update(llm_fields_from_meta(read_runner_meta(meta_file)))
-        return None
-    write_private_text(artifact_dir / "visual-outline.stdout.txt", proc.stdout)
-    write_private_text(artifact_dir / "visual-outline.stderr.txt", proc.stderr)
+        contract="markdown",
+        timeout=int(outline_config.get("timeout_seconds") or config.get("agent_timeout_seconds", 900)),
+        policy=policy, artifact_root=artifact_root, mcp_config=tools.config if tools else "",
+    )
     if meta_sink is not None:
-        meta_sink.update(llm_fields_from_meta(read_runner_meta(meta_file)))
-    if proc.returncode != 0:
-        return None
-    raw = response_file.read_text(encoding="utf-8") if response_file.exists() else proc.stdout
-    outline = strip_markdown_fence(raw)
-    return outline or None
+        meta_sink.update(run.llm)
+    return None if run.failure else strip_markdown_fence(run.answer) or None
 
 
 def build_visual_outline_body(
@@ -4732,70 +4616,71 @@ def post_ui_diff_section(client: Any, config: dict[str, Any], number: int, secti
     return client.create_issue_comment(int(number), ui_diff.merge_section(ui_diff.pending_outline_body(marker), section))
 
 
-def run_agent(
-    agent: dict[str, Any],
-    config: dict[str, Any],
+@dataclasses.dataclass(frozen=True)
+class ModelRun:
+    """One finished runner process. ``answer`` is the response file, else stdout.
+
+    ``failure`` says in a few words why there is no answer ("" when there is one),
+    ``error`` is the runner's own text about it.
+    """
+
+    answer: str
+    failure: str
+    error: str
+    stdout: str
+    llm: dict[str, Any]
+
+
+def run_model(
+    name: str,
+    prompt: str,
+    runner: dict[str, Any],
     config_dir: Path,
     run_dir: Path,
     repo: str,
     pr: dict[str, Any],
-    files: list[dict[str, Any]],
-    diff_text: str,
-    repository_rules: str = "",
-    artifact_root: Path | None = None,
+    *,
+    contract: str,
+    timeout: int,
     policy: dict[str, Any] | None = None,
-    prompt_text: str | None = None,
-    language: str = "",
-    answered: str = "",
-    not_read: dict[str, str] | None = None,
-    comments_excluded: bool = False,
-) -> dict[str, Any]:
-    agent_id = agent["id"]
-    # ``prompt_text`` is the prompt review_pr read at attempt start (agent_prompt_texts:
-    # the dashboard override, else the prompt file); None reads the file here.
-    # ``language`` is the PR author's output language (with_language); ``answered``
-    # the earlier findings people answered on the PR (answered_findings_section).
-    if prompt_text is None:
-        prompt_text = expand_path(agent["prompt_path"], config_dir).read_text(encoding="utf-8")
-    agent_prompt = prompt_text
-    prompt = render_prompt(
-        repo, pr, files, diff_text, agent_prompt, repository_rules, language=language, answered=answered,
-        **({"not_read": not_read} if not_read else {}),
-        **({"comments_excluded": True} if comments_excluded else {}),
-    )
+    artifact_root: Path | None = None,
+    mcp_config: str = "",
+    options: Iterable[str] = (),
+) -> ModelRun:
+    """Run one model through ``runner`` in the clone and read its answer.
 
+    ``mcp_config`` (the JSON of a review_session.Connection) gives it the
+    review tools: written to a private file for the run and removed after it.
+    ``options`` are appended for llm_runner only; the last of a repeated flag
+    wins, so they replace the configured ones.
+    """
+    command = runner.get("command")
+    if not command:
+        raise ServiceError("agent_runner.command is required")
     artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
     try:
         os.chmod(str(artifact_dir), 0o700)
     except OSError:
         pass
-    prompt_file = artifact_dir / f"{agent_id}.prompt.md"
-    response_file = artifact_dir / f"{agent_id}.response.json"
-    meta_file = artifact_dir / f"{agent_id}.meta.json"
+    prompt_file = artifact_dir / f"{name}.prompt.md"
+    response_file = artifact_dir / f"{name}.response.{'md' if contract == 'markdown' else 'json'}"
+    meta_file = artifact_dir / f"{name}.meta.json"
+    tools_file = artifact_dir / f"{name}.mcp.json"
     # Clear stale response/meta files from a previous run on the same PR/head
     # so we don't republish prior-run findings if the new run fails before writing.
     for stale in (response_file, meta_file):
-        if stale.exists():
-            try:
-                stale.unlink()
-            except OSError:
-                pass
+        with contextlib.suppress(OSError):
+            stale.unlink()
     write_private_text(prompt_file, prompt)
-
-    runner = agent.get("runner") or config.get("agent_runner") or {}
-    command = runner.get("command")
-    if not command:
-        raise ServiceError("agent_runner.command is required")
-
-    timeout = int(agent.get("timeout_seconds") or config.get("agent_timeout_seconds", 900))
     values = {
-        "agent_id": agent_id,
+        "agent_id": name,
         # The runner nudges a model that answers with prose instead of the object.
-        "output_contract": "json",
+        "output_contract": contract,
         "prompt": prompt,
         "prompt_file": str(prompt_file),
         "response_file": str(response_file),
         "meta_file": str(meta_file),
+        "mcp_config": str(tools_file),
         "run_dir": str(run_dir),
         "work_dir": str(run_dir),
         "service_root": str(service_root_for_config_dir(Path(config_dir))),
@@ -4805,49 +4690,97 @@ def run_agent(
         "head_sha": str(pr.get("head", {}).get("sha", "")),
     }
     args = render_runner_command(command, values, policy)
-    env = build_agent_environ(runner, artifact_dir, config_dir)
+    if mcp_config:
+        args += review_tool_args(command, str(tools_file))
+        write_private_text(tools_file, mcp_config)
+    if any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in command):
+        args += list(options)
     try:
-        proc = run_command(args, timeout=timeout, cwd=run_dir, env=env)
+        proc = run_command(args, timeout=timeout, cwd=run_dir, env=build_agent_environ(runner, artifact_dir, config_dir))
     except subprocess.TimeoutExpired:
-        return {
-            "agent": agent_id,
-            "summary": f"agent timed out after {timeout}s",
-            "findings": [],
-            # Not str(exc): that is the whole runner argv, and the dashboard shows this text.
-            "error": f"agent timed out after {timeout}s",
-            "llm": llm_fields_from_meta(read_runner_meta(meta_file)),
-        }
-    write_private_text(artifact_dir / f"{agent_id}.stdout.txt", proc.stdout)
-    write_private_text(artifact_dir / f"{agent_id}.stderr.txt", proc.stderr)
+        # Not str(exc): that is the whole runner argv, and the dashboard shows this text.
+        failure = f"agent timed out after {timeout}s"
+        return ModelRun("", failure, failure, "", llm_fields_from_meta(read_runner_meta(meta_file)))
+    finally:
+        with contextlib.suppress(OSError):
+            tools_file.unlink()
+    write_private_text(artifact_dir / f"{name}.stdout.txt", proc.stdout)
+    write_private_text(artifact_dir / f"{name}.stderr.txt", proc.stderr)
     # The runner writes its meta record on success and on failure alike, so
     # the operator can see which models were tried even when none answered.
     llm = llm_fields_from_meta(read_runner_meta(meta_file))
+    answer = response_file.read_text(encoding="utf-8") if response_file.exists() else proc.stdout
+    if proc.returncode == 0:
+        return ModelRun(answer, "", "", proc.stdout, llm)
+    failure = f"agent failed with exit code {proc.returncode}"
+    # Never empty: an empty reason must not read as "no error" anywhere.
+    return ModelRun(answer, failure, proc.stderr[-2000:] if proc.stderr.strip() else failure, proc.stdout, llm)
 
-    if proc.returncode != 0:
-        summary = f"agent failed with exit code {proc.returncode}"
-        return {
-            "agent": agent_id,
-            "summary": summary,
-            "findings": [],
-            # Never empty: an empty reason must not read as "no error" anywhere.
-            "error": proc.stderr[-2000:] if proc.stderr.strip() else summary,
-            "llm": llm,
-        }
 
-    parse_source = response_file.read_text(encoding="utf-8") if response_file.exists() else proc.stdout
+#: Seconds between a runner's own budget and the moment the service stops it.
+RUNNER_GRACE_SECONDS = 30
+
+
+def run_agent(
+    agent: dict[str, Any],
+    config: dict[str, Any],
+    config_dir: Path,
+    run_dir: Path,
+    repo: str,
+    pr: dict[str, Any],
+    repository_rules: str = "",
+    artifact_root: Path | None = None,
+    policy: dict[str, Any] | None = None,
+    prompt_text: str | None = None,
+    language: str = "",
+    answered: str = "",
+    comments_excluded: bool = False,
+    call: review_session.Run | None = None,
+    tools: review_session.Connection | None = None,
+    seconds: float | None = None,
+) -> dict[str, Any]:
+    """Run one reviewer and return its result; a failed run is a result with an ``error``.
+
+    ``prompt_text`` is the prompt review_pr read at attempt start (agent_prompt_texts:
+    the dashboard override, else the prompt file); None reads the file here.
+    ``language`` is the PR author's output language (with_language); ``answered``
+    the earlier findings people answered on the PR (answered_findings_section).
+    ``call`` is the orchestrator's assignment, ``tools`` the reviewer's connection
+    to the review tools, ``seconds`` what is left for reviewers in this review.
+    """
+    agent_id = agent["id"]
+    if prompt_text is None:
+        prompt_text = expand_path(agent["prompt_path"], config_dir).read_text(encoding="utf-8")
+    prompt = render_prompt(
+        repo, pr, prompt_text, repository_rules, language=language, answered=answered, comments_excluded=comments_excluded,
+        assignment=call.instructions if call else "", paths=call.paths if call else (),
+    )
+    timeout = int(agent.get("timeout_seconds") or config.get("agent_timeout_seconds", 900))
+    options: list[str] = []
+    if seconds is not None and seconds < timeout:
+        timeout = max(int(seconds), 1)
+        budget = str(max(timeout - RUNNER_GRACE_SECONDS, 1))
+        options = ["--timeout", budget, "--total-budget", budget]
+    run = run_model(
+        call.name if call else agent_id, prompt, agent.get("runner") or config.get("agent_runner") or {}, config_dir, run_dir,
+        repo, pr, contract="json", timeout=timeout, policy=policy, artifact_root=artifact_root,
+        mcp_config=tools.config if tools else "", options=options,
+    )
+
+    def failed(summary: str, error: str) -> dict[str, Any]:
+        return {"agent": agent_id, "summary": summary, "findings": [], "error": error, "llm": run.llm}
+
+    if run.failure:
+        return failed(run.failure, run.error)
     try:
-        parsed = parse_agent_json(parse_source)
+        parsed = parse_agent_json(run.answer)
     except ServiceError as exc:
+        # The response file may have been the parse source with stdout empty.
         summary = f"agent returned invalid JSON: {exc}"
-        return {
-            "agent": agent_id,
-            "summary": summary,
-            "findings": [],
-            # The response file may have been the parse source with stdout empty.
-            "error": proc.stdout[-2000:] if proc.stdout.strip() else summary,
-            "llm": llm,
-        }
-
+        return failed(summary, run.stdout[-2000:] if run.stdout.strip() else summary)
+    if tools is not None and not tools.reader.opened:
+        # It answered from the pull request's text alone: that is no review.
+        return failed("agent opened no part of the change", "the agent answered without opening the change")
     # ``error`` marks a failed run (agent_failed). A model that echoes an empty
     # or null "error" field has not failed; a non-empty one still fails it.
     if not parsed.get("error"):
@@ -4855,226 +4788,88 @@ def run_agent(
     parsed["agent"] = agent_id
     parsed.setdefault("summary", "")
     parsed.setdefault("findings", [])
-    parsed["llm"] = llm
+    parsed["llm"] = run.llm
     return parsed
 
 
-# ---------------------------------------------------------------- finding check
-def finding_check_runs(config: dict[str, Any], policy: dict[str, Any] | None) -> bool:
-    """Whether this deployment can check findings: the switch is on and its runner is llm_runner.
+# ---------------------------------------------------------------- orchestrator
+def open_change(source_dir: Path, base_sha: str, head_sha: str) -> review_tools.Change:
+    """The pull request's two sides in its clone. ServiceError when the clone cannot show them."""
+    try:
+        return review_tools.Change(source_dir, base_sha, head_sha)
+    except (ValueError, OSError) as exc:
+        raise ServiceError(f"the change cannot be opened in the clone: {exc}") from exc
 
-    Another runner's argv (the Codex CLI rollback) does not take ``--repo-dir``:
-    its findings are posted as raised, as before the check existed.
+
+def tool_trace(path: Path) -> Callable[[dict[str, Any]], None]:
+    """A writer that adds one JSON line per tool call to ``path``, a private file among the run's artifacts.
+
+    It shows what each model opened, what the orchestrator asked of whom, and
+    every report it handed in. Never raises: a full disk costs the record only.
     """
-    command = (config.get("agent_runner") or {}).get("command")
-    args = command if isinstance(command, (list, tuple)) else []
-    return (
-        bool(finding_check.settings(config)["enabled"])
-        and any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in args)
-        and policy_applies(command, policy)
-    )
+    lock = threading.Lock()
+
+    def write(entry: dict[str, Any]) -> None:
+        line = json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **entry}, ensure_ascii=False)
+        with lock, contextlib.suppress(OSError):
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as out:
+                out.write(line + "\n")
+
+    return write
 
 
-def run_finding_check(
+def orchestrator_instructions(settings: dict[str, Any], config_dir: Path) -> str:
+    """The orchestrator's instructions: ``orchestrator.prompt_path``, else the shipped file beside this package."""
+    configured = str(settings.get("prompt_path") or "")
+    path = expand_path(configured, config_dir) if configured else Path(__file__).resolve().parents[1] / "agents" / "orchestrator.md"
+    return path.read_text(encoding="utf-8")
+
+
+#: The share of the orchestrator's time in which reviewers may run. The runner stops tool calls at three
+#: quarters of an attempt (llm_runner.TOOL_TIME_SHARE), and the answers must be checked before that.
+REVIEWER_TIME_SHARE = 0.7
+ORCHESTRATOR_TOOL_TURNS = 200
+
+
+def run_orchestrator(
+    session: review_session.ReviewSession,
     config: dict[str, Any],
     config_dir: Path,
-    source_dir: Path,
+    run_dir: Path,
     repo: str,
     pr: dict[str, Any],
-    files: list[dict[str, Any]],
-    results: list[dict[str, Any]],
+    prompt: str,
+    settings: dict[str, Any],
     artifact_root: Path | None = None,
     policy: dict[str, Any] | None = None,
-    meta_sink: dict[str, Any] | None = None,
-    language: str = "",
-) -> tuple[list[dict[str, Any]], list[finding_check.Outcome]]:
-    """Check the raised P0/P1 against the clone; ``(results after the check, outcomes)``.
+) -> dict[str, Any]:
+    """Let the orchestrator lead the review. Its result carries an ``error`` when it handed in no report.
 
-    A finding is left out only when two models find on their own that it does not
-    hold. Under a policy with one model it is lowered to a P2 instead.
-
-    Never raises and never costs a finding: whatever goes wrong with a run, its
-    findings come back as they were raised (finding_check.UNSURE, with why).
+    The report is ``session.report``, accepted by the session's own checks; what
+    the model says last, and how its process ends after that, does not matter.
     """
-    claims = finding_check.collect(results, raw_finding_is_p0_p1)
-    if not claims:
-        return results, []
-    settings = finding_check.settings(config)
-    # P0 first, so the limit never leaves the worst ones out.
-    ranked = sorted(claims, key=lambda claim: (0 if extract_priority(claim.raw) == 0 else 1, claim.id))
-    chosen = ranked[: int(settings["max_findings"])]
-    verdicts = {
-        claim.id: finding_check.Verdict(finding_check.UNSURE, f"more than {settings['max_findings']} P0/P1 findings")
-        for claim in ranked[int(settings["max_findings"]):]
-    }
-    metas: list[dict[str, Any]] = []
-    # Claim id -> the model that answered, as (name in the policy, name the upstream reported), one entry per round.
-    answered_by: dict[int, list[tuple[str, str]]] = {}
-    seconds = int(settings["timeout_seconds"])  # for both rounds together
-    started = time.monotonic()
-    ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
+    timeout = int(settings["timeout_seconds"])
+    budget = str(max(timeout - 2 * RUNNER_GRACE_SECONDS, 1))
+    tools = session.connect_orchestrator(timeout * REVIEWER_TIME_SHARE)
     try:
-        tools = repo_tools.RepoTools(source_dir, str((pr.get("head") or {}).get("sha") or ""))
-
-        def check(round_name: str, asked: list[finding_check.Claim], models: dict[str, Any],
-                  deadline: float) -> dict[int, finding_check.Verdict]:
-            found: dict[int, finding_check.Verdict] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(config.get("max_parallel_agents", 3)))) as pool:
-                for done in [
-                    pool.submit(
-                        _check_batch, f"finding-check-{round_name}{index}", group, config, config_dir, source_dir, repo, pr,
-                        files, tools, artifact_root, models, deadline, language, metas, answered_by,
-                    )
-                    for index, group in enumerate(finding_check.batches(asked), start=1)
-                ]:
-                    found.update(done.result())
-            return found
-
-        first = check("", chosen, ladder, started + seconds * finding_check.FIRST_ROUND_SHARE)
-        # Until the second round agrees, a finding the first would leave out counts as raised.
-        verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
-        doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
-        # By the model that answered, not the one that was asked: a fallback may have stood in.
-        for number, model in enumerate(sorted({answered_by[claim.id][0][0] for claim in doubted}), start=1):
-            asked = [claim for claim in doubted if answered_by[claim.id][0][0] == model]
-            others = second_opinion_ladder(ladder, model)
-            if others is None:
-                verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in asked})
-                continue
-            second = check(f"second-{number}-", asked, others, started + seconds)
-            for claim in asked:
-                verdict = finding_check.second_opinion(first[claim.id], second[claim.id])
-                upstream = [served for _, served in answered_by[claim.id] if served]
-                if verdict.kind in finding_check.DROPPING and len(upstream) == 2 and upstream[0] == upstream[1]:
-                    # Two names in the policy, one model behind them: its agreement is no second opinion.
-                    verdict = finding_check.lowered_instead(verdict)
-                verdicts[claim.id] = verdict
-    except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
-        log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
-            f"{_redacted_detail(str(exc))}")
-    if meta_sink is not None:
-        meta_sink.update(merged_llm_fields("finding-check", metas))
-    for claim in claims:
-        verdicts.setdefault(claim.id, finding_check.Verdict(finding_check.UNSURE, "the check did not run"))
-    return finding_check.apply(results, claims, verdicts, strip_priority_prefix)
-
-
-def second_opinion_ladder(policy: dict[str, Any], answered: str) -> dict[str, Any] | None:
-    """The policy's models but ``answered``, the one that gave the first verdict, fallbacks first; None without one.
-
-    No model confirms itself: asked again in a new conversation, the first model
-    repeated each of the 3 mistakes another model caught.
-    """
-    def name(model: Any) -> str:
-        return re.sub(r"\[[^\]]*\]$", "", str(model))  # "m[1m]" is m with a larger context
-
-    others = [
-        str(model) for model in [*(policy.get("fallback_models") or []), policy.get("model")]
-        if model and name(model) != name(answered)
-    ]
-    if not others:
-        return None
-    return {**policy, "model": others[0], "fallback_models": others[1:]}
-
-
-def _check_batch(
-    name: str, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
-    pr: dict[str, Any], files: list[dict[str, Any]], tools: repo_tools.RepoTools, artifact_root: Path | None,
-    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]],
-    answered_by: dict[int, list[tuple[str, str]]],
-) -> dict[int, finding_check.Verdict]:
-    """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE.
-
-    ``answered_by`` gets the model that answered, appended for each claim.
-    """
-    def undecided(why: str) -> dict[int, finding_check.Verdict]:
-        log(f"{repo} pr #{pr.get('number')}: {name}: {why}; its findings stay as raised")
-        return {claim.id: finding_check.Verdict(finding_check.UNSURE, why) for claim in claims}
-
-    timeout = int(deadline - time.monotonic())
-    if timeout < MIN_FINDING_CHECK_SECONDS:
-        return undecided("no time was left to check")
-    try:
-        prompt = with_language(finding_check.render_prompt(repo, pr, claims, files), language)
-        artifact_dir = prepare_review_artifact_dir(source_dir, artifact_root)
-        paths = {key: artifact_dir / f"{name}.{suffix}" for key, suffix in (
-            ("prompt", "prompt.md"), ("response", "response.json"), ("meta", "meta.json"))}
-        for stale in (paths["response"], paths["meta"]):
-            with contextlib.suppress(OSError):
-                stale.unlink()
-        write_private_text(paths["prompt"], prompt)
-        runner = config.get("agent_runner") or {}
-        values = {
-            "agent_id": name,
-            "output_contract": "json",
-            "prompt": prompt,
-            "prompt_file": str(paths["prompt"]),
-            "response_file": str(paths["response"]),
-            "meta_file": str(paths["meta"]),
-            "run_dir": str(source_dir),
-            "work_dir": str(source_dir),
-            "service_root": str(service_root_for_config_dir(Path(config_dir))),
-            "artifact_dir": str(artifact_dir),
-            "repo": repo,
-            "pr_number": str(pr.get("number")),
-            "head_sha": tools.commit,
-        }
-        # The last of a repeated flag wins: the check's own time replaces the reviewers'.
-        budget = max(timeout - 30, 1)
-        args = render_runner_command(runner["command"], values, policy) + [
-            "--repo-dir", str(source_dir), "--repo-commit", tools.commit,
-            "--json-key", "verdicts", "--timeout", str(budget), "--total-budget", str(budget),
-        ]
-        proc = run_command(args, timeout=timeout, cwd=source_dir, env=build_agent_environ(runner, artifact_dir, config_dir))
-        write_private_text(artifact_dir / f"{name}.stderr.txt", proc.stderr)
-        meta = read_runner_meta(paths["meta"])
-        metas.append(llm_fields_from_meta(meta))
-        if proc.returncode != 0:
-            return undecided("the check did not finish")
-        if not (meta or {}).get("tool_reads"):
-            # An answer from the diff alone is what the reviewer already gave. A list of
-            # files, or a call that was refused, showed no code either.
-            return undecided("the check read no code")
-        for claim in claims:
-            answered_by.setdefault(claim.id, []).append(
-                (str(meta.get("model") or policy.get("model")), str(meta.get("response_model") or "")))
-        answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
-    except subprocess.TimeoutExpired:
-        return undecided("the check ran out of time")
-    except Exception as exc:  # noqa: BLE001 - see run_finding_check
-        log(f"{repo} pr #{pr.get('number')}: {name} failed: {_redacted_detail(str(exc))}")
-        return undecided("the check failed")
-
-    def file_text(path: str) -> str | None:
-        if time.monotonic() > deadline:
-            return None  # evidence not looked up in time is no evidence
-        try:
-            return tools.file_text(path)
-        except (repo_tools.ToolError, OSError):
-            return None
-
-    return finding_check.read_verdicts(answer, claims, file_text)
-
-
-def merged_llm_fields(agent: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """One LLM row for several runs of ``agent``: tokens added up, the longest time, every model that answered (``models``)."""
-    rows = [row for row in rows if row]
-    if not rows:
-        return {}
-    merged: dict[str, Any] = {"agent": agent}
-    for key in ("model", "response_model", "effort", "ladder", "outcome"):
-        value = next((row[key] for row in rows if row.get(key)), None)
-        if value:
-            merged[key] = value
-    merged["models"] = list(dict.fromkeys(row["model"] for row in rows if row.get("model")))
-    for key in LLM_TOTAL_KEYS:
-        values = [row[key] for row in rows if _meta_int(row.get(key)) is not None]
-        if values:
-            merged[key] = sum(values)
-    elapsed = [row["elapsed_seconds"] for row in rows if isinstance(row.get("elapsed_seconds"), (int, float))]
-    if elapsed:
-        merged["elapsed_seconds"] = max(elapsed)
-    return merged
+        run = run_model(
+            orchestrator.ID, prompt, settings.get("runner") or config.get("agent_runner") or {}, config_dir, run_dir, repo, pr,
+            contract="text", timeout=timeout, policy=policy, artifact_root=artifact_root, mcp_config=tools.config,
+            options=[
+                "--final-tool", orchestrator.SUBMIT_REPORT, "--max-tool-turns", str(ORCHESTRATOR_TOOL_TURNS),
+                "--timeout", budget, "--total-budget", budget,
+            ],
+        )
+    finally:
+        session.disconnect(tools)
+    result: dict[str, Any] = {"agent": orchestrator.ID, "summary": "", "findings": [], "llm": run.llm}
+    if session.report is None:
+        why = run.failure or "it ended without an accepted report"
+        result.update(summary=f"no report: {why}", error=run.error or why)
+    else:
+        result["summary"] = session.report.summary
+    return result
 
 
 def agent_focus(agent: dict[str, Any]) -> str:
@@ -5082,6 +4877,20 @@ def agent_focus(agent: dict[str, Any]) -> str:
     if custom_focus:
         return custom_focus
     return _AGENT_FOCUS.get(str(agent.get("id", "")), "Code review")
+
+
+def reviewer_subject(agent: dict[str, Any], prompt: str | None) -> str:
+    """What a reviewer is for, as the orchestrator reads it: its focus, and the first paragraph of its instructions."""
+    first = " ".join((prompt or "").strip().split("\n\n", 1)[0].split())
+    return f"{agent_focus(agent)}. {first[:400]}".strip()
+
+
+def reviewers_line(runs: Iterable[review_session.Run], available: Iterable[str]) -> str:
+    """Who was called and who was not, for the review body."""
+    called = collections.Counter(run.agent for run in runs)
+    names = ", ".join(agent if count == 1 else f"{agent} ({count} times)" for agent, count in called.items())
+    rest = [agent for agent in available if agent not in called]
+    return f"{names or 'none, the orchestrator reviewed the change itself'}" + (f"; not called: {', '.join(rest)}" if rest else "")
 
 
 def make_progress_entries(
@@ -5154,18 +4963,19 @@ def build_progress_comment_body(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
-    check_meta: dict[str, Any] | None = None,
 ) -> str:
     marker = config.get("progress_marker", PROGRESS_MARKER)
-    completed = sum(1 for entry in entries.values() if entry.get("status") in {"done", "failed", "skipped"})
-    total = len(entries)
+    reviewers = [entry for key, entry in entries.items() if key != orchestrator.ID]
+    completed = sum(1 for entry in reviewers if entry.get("status") in {"done", "failed", "skipped"})
+    total = len(reviewers)
     updated_at = dt.datetime.now(dt.timezone.utc)
     lines = [
         marker,
         "",
         "## Auto Review In Progress",
         "",
-        f"Reviewer agents **{total}개** 디스패치되었습니다. 결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 종합 결과는 별도 PR review 로 제출합니다.",
+        (f"오케스트레이터가 리뷰어 **{total}개**를 호출했습니다." if total else "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.")
+        + " 결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 오케스트레이터가 확인한 최종 리포트는 별도 PR review 로 제출합니다.",
         "",
         f"**진행 상황: {completed} / {total} 완료**",
         "",
@@ -5196,7 +5006,7 @@ def build_progress_comment_body(
     if reused:
         # A dashboard retry of a failed attempt kept these agents' results.
         lines.extend(["", f"Reused from the previous attempt (not run again): {progress_table_cell(', '.join(reused))}."])
-    extra_rows = [row for row in (visual_meta, check_meta, summary_meta) if row]
+    extra_rows = [row for row in (visual_meta, summary_meta) if row]
     totals = llm_totals(list(entries.values()) + extra_rows)
     if totals["agents_with_usage"]:
         models = ", ".join(f"`{model}`" for model in totals["models_used"]) or "—"
@@ -5207,7 +5017,7 @@ def build_progress_comment_body(
                 f"({totals['agents_with_usage']} agent(s) reported usage) · **Models used:** {models}",
             ]
         )
-    lines.extend(build_llm_details(list(entries.values()), policy, summary_meta, visual_meta=visual_meta, check_meta=check_meta))
+    lines.extend(build_llm_details(list(entries.values()), policy, summary_meta, visual_meta=visual_meta))
     lines.extend(
         [
             "",
@@ -5239,7 +5049,6 @@ def update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
-    check_meta: dict[str, Any] | None = None,
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -5252,7 +5061,6 @@ def update_progress_comment(
         policy=policy,
         summary_meta=summary_meta,
         visual_meta=visual_meta,
-        check_meta=check_meta,
     )
     client.upsert_issue_comment(int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body)
 
@@ -5270,7 +5078,6 @@ def try_update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
-    check_meta: dict[str, Any] | None = None,
 ) -> None:
     if dry_run or not progress_comment_enabled(config):
         return
@@ -5287,8 +5094,7 @@ def try_update_progress_comment(
             policy=policy,
             summary_meta=summary_meta,
             visual_meta=visual_meta,
-            check_meta=check_meta,
-        )
+            )
     except ServiceError as exc:
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
 
@@ -5610,8 +5416,9 @@ def build_review_body(
     diff_limit: tuple[int, int, str, bool] | None = None,
     repository_config: str = "",
     filled_from_diff: int = 0,
-    check_outcomes: list[finding_check.Outcome] | None = None,
-    check_meta: dict[str, Any] | None = None,
+    report: orchestrator.Report | None = None,
+    counts: str = "",
+    called: str = "",
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5628,8 +5435,9 @@ def build_review_body(
     (read_repository_config); empty leaves the header as it was. ``filled_from_diff``
     counts the files recovered from the pull request's diff because GitHub sent
     no patch for them; such a review gets a line saying it is not auto-approved.
-    ``check_outcomes`` (run_finding_check) says what the check of the P0/P1 did,
-    with every finding it lowered or left out; ``check_meta`` is its LLM row."""
+    ``report`` is the orchestrator's: its summary and its choice of reviewers
+    (``called`` names them, ``counts`` is orchestrator.counts_line) open the body,
+    and every finding it did not post is listed with the reason."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -5645,7 +5453,7 @@ def build_review_body(
         f"Version: `{version}`  ",
         f"PR: #{pr.get('number')}  ",
         f"Head SHA: `{head_sha}`  ",
-        f"Agents: {len(results)}  ",
+        f"Agents: {sum(1 for result in results if result.get('agent') != orchestrator.ID)}  ",
         f"Line comments: {included_comments}/{len(findings)}",
     ]
     not_read = list(not_read or [])
@@ -5659,7 +5467,7 @@ def build_review_body(
     ]
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
-    extra_rows = [row for row in (check_meta, summary_meta) if row]
+    extra_rows = [row for row in (summary_meta,) if row]
     invocations = sum(1 for result in results if result.get("reused") is not True) + len(extra_rows)
     totals = llm_totals(llm_rows + extra_rows)
     if policy:
@@ -5672,8 +5480,7 @@ def build_review_body(
     if totals["agents_with_usage"]:
         lines[-1] += "  "
         models = ", ".join(f"`{model}`" for model in totals["models_used"]) or "—"
-        extras = [name for name, row in (("finding check", check_meta), ("executive summary", summary_meta)) if row]
-        scope = " + ".join(["reviewer agents", *extras]) if extras else "reviewer agents only"
+        scope = "orchestrator + reviewer agents" + (" + executive summary" if summary_meta else "")
         lines.append(f"Models used: {models}  ")
         lines.append(
             f"Tokens ({scope}): {format_token_pair(totals)} "
@@ -5695,15 +5502,20 @@ def build_review_body(
     if required_note:
         lines.extend(["", f"**{required_note}**"])
     lines.extend(unposted_blockers_section(list(unposted_blockers or [])))
-    lines.extend(finding_check_section(list(check_outcomes or [])))
+    if report is not None:
+        lines.extend(["", "### Report", plain_report_text(report.summary) or "No summary.", "", f"Reviewers: {called}."])
+        if report.reviewer_choice:
+            lines[-1] += f" {plain_report_text(report.reviewer_choice)}"
+        lines.extend(["", counts])
+        lines.extend(left_out_section(report.left))
     lines.extend(["", "### Agent summaries"])
+    if report is not None and len(results) > 1:
+        lines.append("_As each reviewer wrote it, before the orchestrator checked and merged the findings._")
     for result in results:
         agent = result.get("agent", "unknown")
+        if agent == orchestrator.ID and report is not None:
+            continue  # its summary opens the body
         summary = str(result.get("summary") or "No summary returned.").strip()
-        removed = (result.get("finding_check") or {}).get("removed")
-        if removed:
-            # The agent wrote it before the check: it may still argue for what did not hold.
-            summary += f" _(Written before the check: {removed} of its P0/P1 did not hold.)_"
         lines.append(f"- **{agent}**: {summary}")
     lines.append("")
 
@@ -5717,18 +5529,14 @@ def build_review_body(
         for result in results
         if result.get("overall_correctness")
     ]
-    after_check = {str(result.get("agent")) for result in results if result.get("finding_check")}
     if verdicts:
         lines.append("### Correctness verdicts")
         for agent, verdict, explanation, written in verdicts:
             suffix = f": {explanation}" if explanation else ""
             # A verdict settle_verdict rewrote says why and what the agent wrote.
             if written:
-                reason = "a P0/P1 finding" if verdict == "patch is incorrect" else (
-                    "no P0/P1 finding left after the check" if agent in after_check else "no P0/P1 finding")
+                reason = "a P0/P1 finding" if verdict == "patch is incorrect" else "no P0/P1 finding"
                 verdict = f'{verdict} ({reason}; the agent wrote "{written}")'
-                if agent in after_check and suffix and verdict.startswith("patch is correct"):
-                    suffix = ""  # it explains the verdict that no longer stands
             lines.append(f"- **{agent}**: {verdict}{suffix}")
         lines.append("")
 
@@ -5752,13 +5560,12 @@ def build_review_body(
         head = ["### Files this review did not read"]
         if partial:
             head.append(
-                "**Partial review:** the agents did not read every file this review covers "
-                "(past the diff budget, or GitHub sent no patch). Problems in those files went unseen."
+                "**Partial review:** nobody opened the whole diff of some files this review covers. "
+                "Problems in those files went unseen."
             )
             if diff_limit is not None:
-                head.extend(["", *review_limits.stacked_pr_advice(
-                    [reason for _, reason in not_read if reason in review_scope.PARTIAL_REASONS], *diff_limit
-                )])
+                advice = review_limits.stacked_pr_advice(*diff_limit)
+                head.extend(["", *advice] if advice else [])
         lines.extend(bounded_section(
             head,
             [f"- {code_span(path)} — {review_scope.REASON_TEXT.get(reason, reason)}" for path, reason in not_read],
@@ -6417,7 +6224,7 @@ class ReviewEvidence:
 
     raised: frozenset = frozenset()  # (path, normalized title) of every finding returned, on an added line or not
     succeeded: frozenset | None = None  # the agents that ran to the end on this run's diff
-    seen: frozenset | None = None  # PR files whose whole patch the agents' diff carried
+    seen: dict[str, frozenset] | None = None  # agent -> the PR files whose whole diff it opened
     renamed: tuple = ()  # (previous path, path) of each PR file GitHub reports as renamed
     files: frozenset = frozenset()  # every file name in the pull request now
     head: str | None = None  # the head and base this review read
@@ -6650,7 +6457,8 @@ def plan_thread_lifecycle(
             # (it may have moved) was not re-checked.
             if evidence.succeeded is not None and not (thread.agents and thread.agents <= evidence.succeeded):
                 continue
-            if evidence.seen is not None and evidence.current_path(thread.path) not in evidence.seen:
+            path = evidence.current_path(thread.path)
+            if evidence.seen is not None and not all(path in evidence.seen.get(agent, ()) for agent in thread.agents):
                 continue
             resolve.append(thread)
     feedback: dict[str, list[int]] = {}
@@ -7134,48 +6942,43 @@ def unposted_blockers_section(blockers: list[Finding]) -> list[str]:
     return lines
 
 
-def finding_check_section(outcomes: list[finding_check.Outcome]) -> list[str]:
-    """What the check of the P0/P1 did (run_finding_check), with each one it left out; none without a check.
+def plain_report_text(text: str) -> str:
+    """The orchestrator's sentence in the body: one paragraph, and no markup that could take in the rest."""
+    return orchestrator.plain(" ".join(str(text or "").split()))
 
-    Every finding that is not posted is named with its reason and the lines
-    that decided it, so an author or a reviewer can disagree.
+
+def left_out_section(left: list[orchestrator.Left]) -> list[str]:
+    """Every finding a reviewer raised that the report does not post, collapsed, with the reason; none when empty.
+
+    A P0/P1 also names the lines that decided it, so an author or a reviewer can disagree.
     """
-    if not outcomes:
+    if not left:
         return []
-    lines = ["", "### Blocking findings checked against the repository", finding_check.summary_line(outcomes)]
-    why = finding_check.unsure_reasons(outcomes)
-    if why:
-        lines[-1] += f" Not decided: {html.escape('; '.join(why[:3]), quote=False)}."
-    out = finding_check.dropped(outcomes)
-    if not out:
-        return lines
-    lines.extend([
-        "", "<details>", f"<summary>{len(out)} raised from the diff and not posted: the code decides otherwise</summary>", "",
-    ])
+    ranked = sorted(left, key=lambda item: item.raised.priority if item.raised.priority is not None else 9)
+    noun = "finding" if len(left) == 1 else "findings"
+    lines = ["", "<details>", f"<summary>{len(left)} {noun} raised by a reviewer and not posted</summary>", ""]
     shown = used = 0
-    for item in out[:MAX_CHECKED_OUT_SHOWN]:
-        raw = item.claim.raw
-        priority = extract_priority(raw)
+    for item in ranked[:MAX_LEFT_OUT_SHOWN]:
+        raw = item.raised.raw
         try:
             line = int(extract_finding_line(raw))
         except (TypeError, ValueError, OverflowError):
             line = 0
-        finding = Finding(item.claim.agent, extract_finding_path(raw), line, "high", finding_title(raw), "", 0.0, priority)
-        label = "documented decision" if item.verdict.kind == finding_check.BY_DESIGN else "not true of the code"
+        finding = Finding(item.raised.agent, extract_finding_path(raw), line, "low", finding_title(raw), "", 0.0, item.raised.priority)
         entry = (
             f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
-            f"{html.escape(display_title(finding.title), quote=False)} — _{label}_: "
-            f"{finding_check.plain(item.verdict.reason)} ({finding_check.places(item.verdict.evidence)})"
+            f"{html.escape(display_title(finding.title), quote=False)} — _{orchestrator.WHY[item.why]}_: "
+            f"{orchestrator.plain(item.reason)}"
+            + (f" ({orchestrator.places(item.evidence)})" if item.evidence else "")
         )
-        if used + len(entry) > MAX_CHECKED_OUT_CHARS:
+        if used + len(entry) > MAX_LEFT_OUT_CHARS:
             break
         lines.append(entry)
         used += len(entry)
         shown += 1
-    if len(out) > shown:
-        lines.append(f"- … and {len(out) - shown} more in this run's artifacts")
-    lines.extend(["", "</details>"])
-    return lines
+    if len(left) > shown:
+        lines.append(f"- … and {len(left) - shown} more in this run's artifacts")
+    return [*lines, "", "</details>"]
 
 
 def quoted_finding_body(text: str) -> list[str]:
@@ -7395,7 +7198,9 @@ def settle_verdict(result: dict[str, Any]) -> dict[str, Any]:
     """
     if agent_failed(result):
         return result
-    derived = "patch is incorrect" if raw_results_have_p0_p1([result]) else "patch is correct"
+    # A P0/P1 it raised together with another agent is posted under one of them (orchestrator.results_after).
+    blocked = raw_results_have_p0_p1([result]) or result.get("shares_blocker") is True
+    derived = "patch is incorrect" if blocked else "patch is correct"
     written = str(result.get("overall_correctness") or "")
     if " ".join(written.split()).lower() == derived:
         return result
@@ -7818,8 +7623,12 @@ def review_pr(
     # An alias (sol, astra, grok) becomes the newest id of its family in llmux's
     # catalog, once per attempt: every runner gets that id, and the PR and the
     # dashboard name it. A retry that pins a model ignores the agents' models.
+    lead_settings = resolve_orchestrator(config, recorder.setting(orchestrator.SETTING))
+    wanted_models = {**model_overrides, **({orchestrator.ID: lead_settings["model"]} if lead_settings["model"] else {})}
     policy, resolved_models = resolve_model_aliases(
-        config, policy, model_overrides if policy.get("source") != "request" else {})
+        config, policy, wanted_models if policy.get("source") != "request" else {})
+    lead_settings["model"] = resolved_models.pop(orchestrator.ID, lead_settings["model"])
+    lead_ladder = orchestrator_ladder(policy, lead_settings)
     for agent_id, model in resolved_models.items():
         agent_settings[agent_id]["model"] = model
         model_overrides[agent_id] = model
@@ -7831,6 +7640,7 @@ def review_pr(
         # the PR never claims a model an overridden agent did not start on. A
         # retry that pins a model beats every override (agent_model_ladder).
         policy = {**policy, "agent_models": dict(model_overrides)}
+    policy = {**policy, "orchestrator": {"model": lead_ladder["model"], "effort": lead_ladder.get("effort") or ""}}
     # The PR author's own settings (@review-of-legends comments, mentions.py),
     # read once: the language the outline, the reviewers and the summary write
     # in. A store that cannot be read means the default language (logged by the
@@ -7951,17 +7761,11 @@ def review_pr(
                                     f"{review_scope.describe_repo_config(repo_config, scope_settings)}")
             if repo_config_note:
                 log(f"{client.repo} pr #{number}: {repo_config_note}")
-            diff_text, shown_files = diff_and_shown_files(list(scope.reviewed), max_chars=max_diff_chars)
-            not_read = review_scope.files_not_read(scope, shown_files, unverified)
-            # A file past the budget whose patch GitHub sent short counts only what was sent: the size
-            # is then a floor. A cut-patch, no-patch or unverified reason already makes it one, so no
-            # scan then.
-            past_budget = {path for path, reason in not_read if reason == review_scope.BUDGET}
-            floor = any(reason in (review_scope.CUT_PATCH, review_scope.NO_PATCH, review_scope.UNVERIFIED)
-                        for _, reason in not_read)
-            diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source,
-                          not floor and any(review_scope.patch_incomplete(file_info) for file_info in scope.reviewed
-                                            if str(file_info.get("filename") or "<unknown>") in past_budget))
+            # What the reviewers are asked to open: the files in the scope that have text to read.
+            in_review = [str(item.get("filename")) for item in scope.reviewed if review_scope.has_text_diff(item)]
+            # Where GitHub sent a patch short, the size counts only what it sent.
+            patch_gaps = review_scope.patch_gaps(scope, unverified)
+            diff_limit = (diff_chars_needed(list(scope.reviewed)), max_diff_chars, max_diff_chars_source, bool(patch_gaps))
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue
@@ -7969,35 +7773,20 @@ def review_pr(
             recorder.failed(f"fetch failed: {exc}")
             raise
 
-        # A dashboard retry of a failed attempt: the agents that succeeded there keep
-        # their results (and the models they ran on) when the diff they read is this
-        # one; only the others run below.
+        # A dashboard retry of a failed attempt: what the agents that succeeded there
+        # answered is handed to the orchestrator when the change they read is this one.
         diff_sha = review_diff_fingerprint(list(scope.reviewed))
-        # The reviewed status stays a success (it records review history), and says when the review was
-        # partial: how many files in the scope the agents did not read, of the files in the scope.
-        unread = sum(1 for _, reason in not_read if reason in review_scope.PARTIAL_REASONS)
-        scope_note = f"; partial: {unread} of {len(scope.reviewed)} files in scope not read" if unread else ""
-        if not_read:
-            counts = collections.Counter(reason for _, reason in not_read)
-            log(f"{client.repo} pr #{number}: {len(not_read)} of {len(files)} changed files not read in full "
-                f"({', '.join(f'{reason} {count}' for reason, count in sorted(counts.items()))})"
-                + ("; partial review" if unread else ""))
-        # Every agent prompt names the files left out, so no agent reports on them
-        # or on their absence ("the docs were not updated").
-        scope_kwargs: dict[str, Any] = {"not_read": dict(not_read)} if not_read else {}
-        if scope_settings.exclude_comments:
-            scope_kwargs["comments_excluded"] = True
+        scope_kwargs: dict[str, Any] = {"comments_excluded": True} if scope_settings.exclude_comments else {}
         reused: dict[str, dict[str, Any]] = {}
         if reuse_results is not None:
             reused, why_not = reused_agent_results(
                 reuse_results, agents, str(head_sha), base_sha, diff_sha, language=review_language
             )
             if reused:
-                rerun = [agent["id"] for agent in agents if agent["id"] not in reused]
                 log(f"{client.repo} pr #{number}: reusing results of {', '.join(reused)} from attempt "
-                    f"{reuse_results.get('run_id') or 'unknown'}; running {', '.join(rerun) or 'no agent'}")
+                    f"{reuse_results.get('run_id') or 'unknown'}")
             else:
-                log(f"{client.repo} pr #{number}: not reusing earlier agent results ({why_not}); running every agent")
+                log(f"{client.repo} pr #{number}: not reusing earlier agent results ({why_not})")
 
         service_root = service_root_for_config(config_path)
         work_dir = expand_path(config.get("work_dir", LEGACY_WORK_DIR), service_root)
@@ -8041,6 +7830,7 @@ def review_pr(
         # review, a quorum failure, an exception in any stage — the clone is removed
         # on the way out; only the small review artifacts stay behind.
         ui_diff_job: ui_diff.Job | None = None
+        session: review_session.ReviewSession | None = None
 
         def finish_ui_diff() -> None:
             """Join the UI diff (if one runs) and put its section on the outline comment.
@@ -8080,15 +7870,14 @@ def review_pr(
         try:
             repository_rules = load_repository_rules(source_dir, trusted_ref=base_sha)
             progress_started_at = dt.datetime.now(dt.timezone.utc)
-            progress_entries = make_progress_entries(agents, required=required_ids)
-            for agent_id, result in reused.items():
-                # Done from the start, with the summary and models of the attempt they came from.
-                if isinstance(result.get("llm"), dict):
-                    progress_entries[agent_id].update(result["llm"])
-                progress_entries[agent_id].update(status="done", summary=summarize_progress_result(result), reused=True)
+            # The orchestrator first; a reviewer gets its row when it is called.
+            progress_entries: dict[str, dict[str, Any]] = {orchestrator.ID: {
+                "agent": orchestrator.ID, "focus": "Chooses the reviewers, checks what they say, writes the report",
+                "status": "queued", "summary": "—",
+            }}
+            by_id = {str(agent["id"]): agent for agent in agents}
             summary_meta: dict[str, Any] = {}
             visual_meta: dict[str, Any] = {}
-            check_meta: dict[str, Any] = {}
 
             def progress(phase: str, note: str = "") -> None:
                 try_update_progress_comment(
@@ -8104,18 +7893,95 @@ def review_pr(
                     policy=policy,
                     summary_meta=summary_meta or None,
                     visual_meta=visual_meta or None,
-                    check_meta=check_meta or None,
                 )
 
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
                 if visual_meta:
                     rows.append({"agent": "visual-outline", **visual_meta})
-                if check_meta:
-                    rows.append(check_meta)
                 if summary_meta:
                     rows.append(summary_meta)
                 return llm_record(policy, rows)
+
+            # Every agent runs on this snapshot of its prompt (dashboard override or
+            # file), and the instructions key hashes the same texts: a prompt edited
+            # during the review changes neither. G3 compares titles only between
+            # comments written under the same key.
+            prompt_texts = agent_prompt_texts(agents, agent_settings, config_path.parent)
+            prompt_kwargs = {
+                agent_id: {"prompt_text": text} for agent_id, text in prompt_texts.items() if text is not None
+            }
+            lead_instructions = orchestrator_instructions(lead_settings, config_path.parent)
+            instructions_key = review_instructions_key(
+                {**prompt_texts, orchestrator.ID: lead_instructions}, repository_rules, review_language)
+            lifecycle = finding_lifecycle_settings(config)
+            answered_kwargs: dict[str, Any] = {}  # filled below, before anyone is called
+
+            def call_reviewer(
+                run: review_session.Run, tools: review_session.Connection, seconds: float
+            ) -> dict[str, Any]:
+                return run_agent(
+                    by_id[run.agent], config, config_path.parent, source_dir, repo, pr, repository_rules, run_dir,
+                    # A dashboard model leads this agent's ladder; the outline
+                    # and the summary stay on the attempt's ladder.
+                    policy=agent_model_ladder(ladder, agent_settings[run.agent]["model"]),
+                    **prompt_kwargs.get(run.agent, {}),
+                    **language_kwargs,
+                    **answered_kwargs,
+                    **scope_kwargs,
+                    call=run, tools=tools, seconds=seconds,
+                )
+
+            def show_run(run: review_session.Run) -> None:
+                """The row of one call of a reviewer, as it stands."""
+                entry = progress_entries.get(run.name)
+                if entry is None:
+                    entry = make_progress_entries([by_id[run.agent]], required=required_ids)[run.agent]
+                    entry.update(agent=run.name, status="running")
+                    progress_entries[run.name] = entry
+                if run.result is None:
+                    return
+                entry["status"] = "failed" if agent_failed(run.result) else "done"
+                entry["summary"] = summarize_progress_result(run.result)
+                failure = agent_failure_text(run.result)
+                if failure:
+                    # Dashboard only: the progress comment reads named keys, never this one.
+                    entry["error"] = failure
+                if isinstance(run.result.get("llm"), dict):
+                    entry.update(run.result["llm"])
+                if run.reused:
+                    entry["reused"] = True
+
+            def runs_changed(runs: Iterable[review_session.Run]) -> None:
+                runs = list(runs)
+                started = [run.name for run in runs if run.result is None]
+                for run in runs:
+                    show_run(run)
+                if started:
+                    log(f"{repo} pr #{number}: the orchestrator calls {', '.join(started)}")
+                    log(f"{repo} pr #{number}: running {sum(1 for run in session.runs if not run.reused)} agents")
+                recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
+                progress("Reviewer agents running")
+
+            session = review_session.ReviewSession(
+                open_change(source_dir, base_sha, str(head_sha)),
+                [{"id": agent_id, "about": reviewer_subject(agent, prompt_texts.get(agent_id))} for agent_id, agent in by_id.items()],
+                call_reviewer,
+                in_review=in_review,
+                outside={path: review_scope.REASON_TEXT.get(reason, reason) for path, reason in scope.excluded},
+                priority_of=extract_priority,
+                is_blocking=raw_finding_is_p0_p1,
+                max_diff_chars=max_diff_chars,
+                max_parallel=int(config.get("max_parallel_agents", 3)),
+                max_runs=int(lead_settings["max_reviewer_runs"]),
+                kept=list(reused.values()),
+                on_change=runs_changed,
+                log=lambda message: log(f"{repo} pr #{number}: {message}"),
+                trace=tool_trace(prepare_review_artifact_dir(source_dir, run_dir) / "tools.jsonl"),
+                version=current_version(),
+            )
+            for run in session.runs:
+                show_run(run)
 
             # The visual outline runs before the reviewers so whoever opens the PR sees
             # the shape of the change first. Everything here is best effort: no failure
@@ -8146,19 +8012,20 @@ def review_pr(
                     else:
                         recorder.stage("visual-outline")
                         progress("Drafting visual outline")
+                        outline_tools = session.connect_reader("visual-outline", counted=False)
                         outline = run_visual_outline_agent(
                             config,
                             config_path.parent,
                             source_dir,
                             repo,
                             pr,
-                            files,
-                            diff_text,
                             artifact_root=run_dir,
                             policy=ladder,
                             meta_sink=visual_meta,
+                            tools=outline_tools,
                             **language_kwargs,
                         )
+                        session.disconnect(outline_tools)
                         if outline is None:
                             log(
                                 f"{repo} pr #{number}: visual outline agent produced nothing; continuing without it "
@@ -8205,33 +8072,13 @@ def review_pr(
                     log(f"{repo} pr #{number}: ui-diff could not start; continuing without it: {exc}")
 
             recorder.agents(progress_entries, stage="dispatching")
-            progress("Dispatching reviewer agents")
-
-            # A reused agent's result joins the fresh ones, marked so the review
-            # header does not count its tokens again (build_review_body); it does not run.
-            to_run = [agent for agent in agents if agent["id"] not in reused]
-            if reused:
-                log(f"{repo} pr #{number}: running {len(to_run)} of {len(agents)} agents ({len(reused)} reused)")
-            else:
-                log(f"{repo} pr #{number}: running {len(agents)} agents")
-            # Every agent runs on this snapshot of its prompt (dashboard override or
-            # file), and the instructions key hashes the same texts: a prompt edited
-            # during the review changes neither. G3 compares titles only between
-            # comments written under the same key.
-            prompt_texts = agent_prompt_texts(agents, agent_settings, config_path.parent)
-            prompt_kwargs = {
-                agent_id: {"prompt_text": text} for agent_id, text in prompt_texts.items() if text is not None
-            }
-            instructions_key = review_instructions_key(prompt_texts, repository_rules, review_language)
-            lifecycle = finding_lifecycle_settings(config)
             # The bot's earlier findings people answered go into every agent's
             # prompt, so a finding declined with a reason is not raised again
             # (a production PR). Read before the agents start and best effort: a
             # failed read costs the block, never the review; with no block the
-            # prompt is as before. Nothing is read when no agent runs, or without
-            # a GitHub App (parse_bot_thread claims no thread then).
-            answered_kwargs: dict[str, Any] = {}
-            if lifecycle["skip_open_duplicates"] and to_run and posts_as_app(client):
+            # prompt is as before. Nothing is read without a GitHub App
+            # (parse_bot_thread claims no thread then).
+            if lifecycle["skip_open_duplicates"] and posts_as_app(client):
                 answered_stats: dict[str, int] = {}
                 try:
                     answered_block = answered_findings_section(
@@ -8248,63 +8095,52 @@ def review_pr(
                         f"{answered_stats['current_shown']}/{answered_stats['current']} on current code, "
                         f"{answered_stats['outdated_shown']}/{answered_stats['outdated']} outdated, "
                         f"replies cut at {answered_stats['reply_cut']}")
-                    answered_kwargs = {"answered": answered_block}
-            results: list[dict[str, Any]] = [{**result, "reused": True} for result in reused.values()]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=int(config.get("max_parallel_agents", 3))) as pool:
-                for entry in progress_entries.values():
-                    if not entry.get("reused"):
-                        entry["status"] = "running"
-                recorder.agents(progress_entries, stage="agents")
-                progress("Reviewer agents running")
-                futures = {
-                    pool.submit(
-                        run_agent,
-                        agent,
-                        config,
-                        config_path.parent,
-                        source_dir,
-                        repo,
-                        pr,
-                        files,
-                        diff_text,
-                        repository_rules,
-                        run_dir,
-                        # A dashboard model leads this agent's ladder; the outline
-                        # and the summary stay on the attempt's ladder.
-                        policy=agent_model_ladder(ladder, agent_settings[agent["id"]]["model"]),
-                        **prompt_kwargs.get(agent["id"], {}),
-                        **language_kwargs,
-                        **answered_kwargs,
-                        **scope_kwargs,
-                    ): agent["id"]
-                    for agent in to_run
+                    answered_kwargs["answered"] = answered_block
+            lead_entry = progress_entries[orchestrator.ID]
+            lead_entry["status"] = "running"
+            recorder.agents(progress_entries, stage="agents")
+            progress("The orchestrator reads the change and chooses the reviewers")
+            log(f"{repo} pr #{number}: orchestrator {lead_ladder['model']} effort={lead_ladder.get('effort') or 'default'} "
+                f"source={lead_settings['source']}; it may call {', '.join(by_id)}")
+            try:
+                lead_result = run_orchestrator(
+                    session, config, config_path.parent, source_dir, repo, pr,
+                    with_language(orchestrator.render_prompt(
+                        repo, pr, lead_instructions, effort=str(lead_ladder.get("effort") or ""),
+                        repository_rules=repository_rules, required=required_ids, **answered_kwargs, **scope_kwargs,
+                    ), review_language),
+                    lead_settings, artifact_root=run_dir, policy=lead_ladder,
+                )
+            except Exception as exc:  # noqa: BLE001 - it ends as a review that is not posted, like any failed run
+                lead_result = {
+                    "agent": orchestrator.ID, "summary": f"failed before returning a report: {exc}", "findings": [],
+                    "error": repr(exc),
                 }
-                for future in concurrent.futures.as_completed(futures):
-                    agent_id = futures[future]
-                    try:
-                        result = future.result()
-                    except Exception as exc:
-                        result = {
-                            "agent": agent_id,
-                            "summary": f"agent failed before returning a result: {exc}",
-                            "findings": [],
-                            "error": repr(exc),
-                        }
-                    results.append(result)
-                    progress_entries[agent_id]["status"] = "failed" if agent_failed(result) else "done"
-                    progress_entries[agent_id]["summary"] = summarize_progress_result(result)
-                    failure = agent_failure_text(result)
-                    if failure:
-                        # Dashboard only: the progress comment reads named keys, never this one.
-                        progress_entries[agent_id]["error"] = failure
-                    if isinstance(result.get("llm"), dict):
-                        progress_entries[agent_id].update(result["llm"])
-                    recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
-                    progress("Reviewer agents running")
+            session.close()
+            lead_entry["status"] = "failed" if agent_failed(lead_result) else "done"
+            lead_entry["summary"] = summarize_progress_result(lead_result)
+            if agent_failed(lead_result):
+                lead_entry["error"] = agent_failure_text(lead_result)
+            if isinstance(lead_result.get("llm"), dict):
+                lead_entry.update(lead_result["llm"])
+            recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
 
-            results.sort(key=lambda item: str(item.get("agent", "")))
+            results = sorted(session.results(), key=lambda item: str(item.get("agent", "")))
             successful_agents = [result for result in results if not agent_failed(result)]
-            min_successful = int(config.get("min_successful_agents", len(agents)))
+            # Only who was called counts: which reviewers run is the orchestrator's decision.
+            called = [agent_id for agent_id in by_id if any(result.get("agent") == agent_id for result in results)]
+            answered_by = {str(result.get("agent")) for result in successful_agents}
+            min_successful = min(int(config.get("min_successful_agents", len(agents))), len(called))
+            # Which files somebody opened to the end. A partial review says how many in the scope nobody did;
+            # the reviewed status stays a success (it records review history) and says so too.
+            not_read = review_scope.files_not_read(scope, session.coverage.read())
+            unread = sum(1 for _, reason in not_read if reason in review_scope.PARTIAL_REASONS)
+            scope_note = f"; partial: {unread} of {len(scope.reviewed)} files in scope not read" if unread else ""
+            if not_read:
+                counts = collections.Counter(reason for _, reason in not_read)
+                log(f"{repo} pr #{number}: {len(not_read)} of {len(files)} changed files not read in full "
+                    f"({', '.join(f'{reason} {count}' for reason, count in sorted(counts.items()))})"
+                    + ("; partial review" if unread else ""))
 
             def not_posted(stage: str, error: str, note: str, status: str) -> bool:
                 """End the attempt as a final failure: no review is posted."""
@@ -8314,9 +8150,10 @@ def review_pr(
                 # retry on the same head, base, diff and language runs only the rest;
                 # a result over the store's caps is not kept.
                 stamp = {REVIEWED_BASE_KEY: base_sha, REVIEWED_DIFF_KEY: diff_sha, REVIEWED_LANGUAGE_KEY: review_language}
-                kept = dashboard_execution.bounded_agent_results([{**result, **stamp} for result in successful_agents])
+                kept = dashboard_execution.bounded_agent_results(
+                    [{**result, **stamp} for result in orchestrator.merge_runs(successful_agents)])
                 kept_ids = {item["agent"] for item in kept}
-                left_out = [str(result.get("agent")) for result in successful_agents if result.get("agent") not in kept_ids]
+                left_out = sorted(answered_by - kept_ids)
                 if left_out:
                     log(f"{repo} pr #{number}: not keeping the results of {', '.join(left_out)} for a retry "
                         "(over the store's size limits); a retry runs them again")
@@ -8324,8 +8161,8 @@ def review_pr(
                     error,
                     stage=stage,
                     agents=dashboard_execution.normalize_agent_rows(progress_entries),
-                    successful_agents=len(successful_agents),
-                    total_agents=len(agents),
+                    successful_agents=len(answered_by),
+                    total_agents=len(called),
                     llm=attempt_llm(),
                     agent_results=kept,
                 )
@@ -8353,59 +8190,63 @@ def review_pr(
                     log(f"{repo} pr #{number}: preserving run dir for inspection: {run_dir}")
                 return False
 
-            # A required agent that did not finish fails the attempt even when the
-            # quorum holds: the review would be posted without the one lens the
-            # repository asked for.
-            failed_required = [
-                result for result in results
-                if agent_failed(result) and agent_settings.get(str(result.get("agent")), {}).get("required")
-            ]
+            # A required agent that was called and did not finish, however often it
+            # was tried, fails the attempt even when the quorum holds: the review
+            # would be posted without the one lens the repository asked for.
+            failed_required = {
+                str(result.get("agent")): " ".join(summarize_progress_result(result).split()) for result in results
+                if agent_failed(result) and str(result.get("agent")) not in answered_by
+                and agent_settings.get(str(result.get("agent")), {}).get("required")
+            }
             if failed_required:
-                failed_ids = [str(result.get("agent")) for result in failed_required]
-                log(f"{repo} pr #{number}: required agent(s) failed: {', '.join(failed_ids)}; not posting review")
+                log(f"{repo} pr #{number}: required agent(s) failed: {', '.join(failed_required)}; not posting review")
                 # One line each: the reason lands in a Markdown note and a log-like error field.
-                reasons = {str(result.get("agent")): " ".join(summarize_progress_result(result).split()) for result in failed_required}
                 return not_posted(
                     "required",
-                    "required agent(s) failed: " + "; ".join(f"{agent_id} — {reason}" for agent_id, reason in reasons.items()),
+                    "required agent(s) failed: " + "; ".join(f"{agent_id} — {reason}" for agent_id, reason in failed_required.items()),
                     " ".join(
-                        f"Required agent {agent_id} failed: {reason.rstrip('.')}." for agent_id, reason in reasons.items()
+                        f"Required agent {agent_id} failed: {reason.rstrip('.')}." for agent_id, reason in failed_required.items()
                     ) + " The review is not posted when a required agent fails.",
-                    f"{', '.join(reasons)} did not complete; retry from the dashboard",
+                    f"{', '.join(failed_required)} did not complete; retry from the dashboard",
                 )
-            if len(successful_agents) < min_successful:
+            if len(answered_by) < min_successful:
                 log(
-                    f"{repo} pr #{number}: only {len(successful_agents)}/{len(agents)} agents succeeded; "
+                    f"{repo} pr #{number}: only {len(answered_by)}/{len(called)} agents succeeded; "
                     "not posting review"
                 )
                 return not_posted(
                     "quorum",
-                    f"only {len(successful_agents)}/{len(agents)} agents succeeded; minimum is {min_successful}",
-                    f"Only {len(successful_agents)}/{len(agents)} agents succeeded; minimum is {min_successful}.",
-                    f"review not posted: only {len(successful_agents)}/{len(agents)} agents succeeded; retry from the dashboard",
+                    f"only {len(answered_by)}/{len(called)} agents succeeded; minimum is {min_successful}",
+                    f"Only {len(answered_by)}/{len(called)} agents succeeded; minimum is {min_successful}.",
+                    f"review not posted: only {len(answered_by)}/{len(called)} agents succeeded; retry from the dashboard",
+                )
+            report = session.report
+            if report is None:
+                reason = str(lead_result.get("summary") or "").rstrip(".")
+                log(f"{repo} pr #{number}: the orchestrator handed in no report; not posting review")
+                return not_posted(
+                    "orchestrator", f"the orchestrator handed in no report: {agent_failure_text(lead_result) or reason}",
+                    f"The orchestrator handed in no report ({reason}).",
+                    "review not posted: the orchestrator handed in no report; retry from the dashboard",
                 )
 
-            # What the reviewers raised, before the check below takes anything away:
-            # thread evidence and approval go on reading this.
+            # What the reviewers raised, before the report merges it, lowers it or leaves
+            # it out: thread evidence and approval go on reading this.
             raised_agents = successful_agents
-            # Reviewers read the diff alone, so each P0/P1 is checked in the whole
-            # repository before it can fail the merge check or reach the author.
-            check_outcomes: list[finding_check.Outcome] = []
-            if raw_results_have_p0_p1(successful_agents) and finding_check_runs(config, ladder):
-                recorder.agents(progress_entries, stage="checking-findings", llm=attempt_llm())
-                progress("Checking P0/P1 findings against the repository")
-                results, check_outcomes = run_finding_check(
-                    config, config_path.parent, source_dir, repo, pr, list(scope.reviewed), results,
-                    artifact_root=run_dir, policy=ladder, meta_sink=check_meta, **language_kwargs,
-                )
-                check_note = finding_check.summary_line(check_outcomes)
-                log(f"{repo} pr #{number}: {check_note}")
-                for result in results:
-                    entry = progress_entries.get(str(result.get("agent")))
-                    if entry is not None and result.get("finding_check"):
-                        entry["summary"] = f"{summarize_progress_result(result)} (after the check)"
-            else:
-                check_note = ""
+            raised = session.raised()
+            # A P0/P1 of the report fails the merge check when a required agent raised it, or
+            # the orchestrator itself. When it did not call every required one, every P0/P1
+            # does: the lens the repository asked for is then somewhere else in the report.
+            gate_ids = set(required_ids) | {orchestrator.ID}
+            if not set(required_ids) <= answered_by:
+                gate_ids |= set(by_id)
+            own = sum(1 for item in report.findings if not item.get("sources"))
+            report_note = orchestrator.counts_line(report, len(raised), own)
+            log(f"{repo} pr #{number}: {report_note}")
+            results = [
+                {**result, "llm": lead_result["llm"]} if result["agent"] == orchestrator.ID and lead_result.get("llm") else result
+                for result in orchestrator.results_after(report, results, raised, required_ids)
+            ]
 
             # Every finished result carries the verdict its findings give from here
             # on: the required verdict, the summary and the review body all read it.
@@ -8415,7 +8256,7 @@ def review_pr(
             successful_agents = [result for result in results if not agent_failed(result)]
             # A required agent that finished can still fail the review on its own
             # verdict: the review is posted as usual and the required status fails.
-            verdict_failures = required_verdict_failures(results, required_ids)
+            verdict_failures = required_verdict_failures(results, gate_ids) if required_ids else []
             required_note = (
                 "Required review failed: " + "; ".join(f"{item['agent']} {item['sentence']}" for item in verdict_failures)
                 if verdict_failures else ""
@@ -8462,7 +8303,7 @@ def review_pr(
                 succeeded=frozenset(
                     str(result.get("agent")) for result in successful_agents if result.get("reused") is not True
                 ),
-                seen=shown_files,
+                seen=session.read_by(),
                 renamed=renamed,
                 files=frozenset(str(item.get("filename")) for item in files if item.get("filename")),
                 head=str(head_sha),
@@ -8489,7 +8330,7 @@ def review_pr(
                 )
                 for group in comment_groups
             ]
-            all_agents_succeeded = len(successful_agents) == len(agents)
+            all_agents_succeeded = len(answered_by) == len(called)
             can_approve = approval_enabled(config) and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
@@ -8519,7 +8360,7 @@ def review_pr(
                     meta_sink=summary_meta,
                     # Only when there are some, like the language: the call stays as it was otherwise.
                     **({"unposted_blockers": unposted} if unposted else {}),
-                    **({"checked_out": finding_check.dropped(check_outcomes)} if finding_check.dropped(check_outcomes) else {}),
+                    **({"left_out": report.left} if report.left else {}),
                     **language_kwargs,
                 )
                 summary_body = build_executive_summary_body(
@@ -8533,7 +8374,7 @@ def review_pr(
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
-                check_outcomes=check_outcomes, check_meta=check_meta or None,
+                report=report, counts=report_note, called=reviewers_line(session.runs, by_id),
             )
 
             if dry_run:
@@ -8606,7 +8447,7 @@ def review_pr(
                             "line_comments": len(comments),
                             "review_event": review_event,
                             "version": version,
-                            "agents": [agent["id"] for agent in agents],
+                            "agents": called,
                             "post_outcome_unknown": True,
                             "post_error": str(exc)[:500],
                         }
@@ -8641,7 +8482,7 @@ def review_pr(
                     "line_comments": len(comments),
                     "review_event": review_event,
                     "version": version,
-                    "agents": [agent["id"] for agent in agents],
+                    "agents": called,
                 }
                 if isinstance(state.get("failed"), dict):
                     state["failed"].pop(str(number), None)
@@ -8656,14 +8497,17 @@ def review_pr(
                 review_url=review_url,
                 stage="posted",
                 agents=dashboard_execution.normalize_agent_rows(progress_entries),
-                successful_agents=len(successful_agents),
-                total_agents=len(agents),
+                successful_agents=len(answered_by),
+                total_agents=len(called),
                 llm=attempt_llm(),
             )
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
-                required_status("success", f"required reviewers passed: {', '.join(required_ids)}")
+                skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
+                required_status("success", (
+                    f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
+                    else f"required reviewers passed: {', '.join(required_ids)}"))
             reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
             # G3 runs only here, after a confirmed POST: the review body that names these
             # threads is on the PR. A failed or unknown POST raised above and resolves nothing.
@@ -8692,12 +8536,13 @@ def review_pr(
                 reasons=approver.blockers(
                     all_agents_succeeded=all_agents_succeeded,
                     blocking_findings=has_p0_p1_findings(findings) or raw_results_have_p0_p1(successful_agents),
-                    softened_findings=finding_check.softened(check_outcomes),
+                    softened_findings=report.softened(),
                     required_failed=bool(verdict_failures),
-                    # Only a pull request whose every changed file the agents read in
-                    # full is approved: a file cut for size, sent without a patch or
-                    # left out by the scope blocks it.
+                    # Only a pull request whose every changed file somebody read in
+                    # full is approved: a file nobody opened or one left out by the
+                    # scope blocks it.
                     not_read=not_read,
+                    patch_gaps=len(patch_gaps),
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
                 ),
@@ -8721,7 +8566,7 @@ def review_pr(
             # lifecycle, the approval and any status trouble.
             posted_notes = " ".join(
                 ([f"{required_note}."] if required_note else [])
-                + [note for note in (check_note, threads_note, resolved_note, stale_note, approval_note) if note]
+                + [note for note in (report_note, threads_note, resolved_note, stale_note, approval_note) if note]
                 + status_notes
             )
             if summary_body:
@@ -8757,6 +8602,8 @@ def review_pr(
                 # the UI diff below is joined (minutes); the outer finally then
                 # finds nothing open.
                 required_status("error", "review did not finish; check the dashboard")
+            if session is not None:
+                session.close()
             finish_ui_diff()
             cleanup_review_run_dir(run_dir, config)
     finally:
@@ -9215,11 +9062,9 @@ def run_doctor(args: argparse.Namespace) -> int:
     else:
         print("contributor gate: off")
     print_auto_approve(config, config_path.parent)
-    check_policy = config_model_policy(config)
-    print("finding check: " + (
-        "on (P0/P1 findings are checked against the repository before they are posted)" if finding_check_runs(config, check_policy)
-        else "off (finding_check.enabled is false)" if not finding_check.settings(config)["enabled"]
-        else "off (the agent runner is not llm_runner)"))
+    lead = resolve_orchestrator(config)
+    print(f"orchestrator: {lead['model'] or 'the model policy' + chr(39) + 's model'}, effort {lead['effort'] or 'proxy default'} "
+          f"({lead['source']}; the dashboard Settings page can change both); the agents above may be called, it decides which")
 
     runner = config.get("agent_runner", {})
     command = runner.get("command") or []
@@ -9228,6 +9073,13 @@ def run_doctor(args: argparse.Namespace) -> int:
         runner_path = shutil.which(str(command[0]))
         runner_ok = bool(runner_path)
         print(f"agent runner: {command[0]} -> {runner_path or 'not found'}")
+        try:
+            review_tool_args(command, "")
+        except ServiceError as exc:
+            runner_ok = False
+            print(f"agent runner tools: FAILED ({exc})")
+        else:
+            print("agent runner tools: ok (diff, read, search and list over MCP)")
     endpoint_ok = True
     if "--base-url" in command:
         base_url = str(command[command.index("--base-url") + 1])
