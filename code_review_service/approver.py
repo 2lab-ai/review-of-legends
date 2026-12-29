@@ -453,7 +453,7 @@ def diff_identity(files: List[Dict[str, Any]]) -> str:
 
 def blockers(
     *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]],
-    filled: int = 0,
+    filled: int = 0, softened_findings: bool = False,
 ) -> List[str]:
     """Why this review does not pass; [] when it does.
 
@@ -461,12 +461,16 @@ def blockers(
     agents did not read in full: cut by the diff budget or by GitHub, sent
     without a patch, binary, out of scope, or an unverified fill. Any entry
     blocks approval, as does any recovery counted by ``filled``.
+    ``softened_findings``: a reviewer raised a P0/P1 that the check against the
+    repository lowered or left out; a person decides on such a head.
     """
     reasons = []
     if not all_agents_succeeded:
         reasons.append("not every agent finished")
     if blocking_findings:
         reasons.append("a P0/P1 finding")
+    elif softened_findings:
+        reasons.append("a P0/P1 finding was raised that did not hold when checked against the repository")
     if required_failed:
         reasons.append("a required reviewer failed")
     if not_read:

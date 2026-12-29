@@ -4,6 +4,7 @@ import argparse
 import base64
 import collections
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime as dt
 import email.utils
@@ -34,9 +35,11 @@ from . import anchors
 from . import approver
 from . import contributors
 from . import dashboard_execution
+from . import finding_check
 from . import gate
 from . import mentions
 from . import pr_diff
+from . import repo_tools
 from . import review_limits
 from . import review_scope
 from . import ui_diff
@@ -207,6 +210,11 @@ MAX_UNPOSTED_BLOCKERS_SHOWN = 10
 # P2/P3 findings with no place on the diff, listed in a collapsed section of the body.
 MAX_UNPLACED_SHOWN = 20
 UNPOSTED_BLOCKER_BODY_CHARS = 600
+# P0/P1 the check against the repository left out, listed in the body with the reason.
+MAX_CHECKED_OUT_SHOWN = 24
+MAX_CHECKED_OUT_CHARS = 15000
+# A run with less time than this left would only be cut off: its findings stay as raised.
+MIN_FINDING_CHECK_SECONDS = 30
 MAX_FINDING_PATH_CHARS = 300
 MAX_FINDING_LINE = 10**7
 # A merged comment carries at most this many findings, so its header, entry and
@@ -389,6 +397,7 @@ def load_config(path: Path) -> dict[str, Any]:
         review_limits.config_max_diff_chars(config)
         ui_diff.validate(config)
         approver.validate(config)
+        finding_check.validate(config, MODEL_EFFORTS)
     except ValueError as exc:
         raise ServiceError(str(exc)) from None
     dashboard = config.get("dashboard")
@@ -1615,9 +1624,9 @@ def llm_totals(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        model = entry.get("model")
-        if isinstance(model, str) and model and model not in models:
-            models.append(model)
+        for model in entry.get("models") or [entry.get("model")]:
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
         if entry.get("reused") is True:
             # A result kept from the previous attempt: its tokens were spent and
             # counted there, so adding them here would count them twice.
@@ -1685,12 +1694,15 @@ def build_llm_details(
     policy: dict[str, Any] | None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    check_meta: dict[str, Any] | None = None,
 ) -> list[str]:
     """A collapsible block with every recorded model/usage field per agent."""
     rows = [entry for entry in entries if isinstance(entry, dict)]
     # The visual outline runs before the reviewers, so it leads the rows.
     if visual_meta:
         rows.insert(0, {"agent": "visual-outline", **visual_meta})
+    if check_meta:
+        rows.append({"agent": "finding-check", **check_meta})
     if summary_meta:
         rows.append({"agent": "executive-summary", **summary_meta})
     if not any(entry.get("model") or entry.get("route") for entry in rows):
@@ -1703,7 +1715,7 @@ def build_llm_details(
         agent = progress_table_cell(entry.get("agent") or entry.get("id") or "?")
         bits: list[str] = []
         if entry.get("model"):
-            bits.append(f"model `{entry['model']}`")
+            bits.append("model " + ", ".join(f"`{model}`" for model in entry.get("models") or [entry["model"]]))
         if entry.get("response_model") and entry.get("response_model") != entry.get("model"):
             bits.append(f"upstream `{entry['response_model']}`")
         if entry.get("effort"):
@@ -4160,6 +4172,7 @@ Repository rules from ./rules/**/*.md:
       "priority": 2,
       "title": "short finding title",
       "body": "actionable review comment",
+      "assumes": "what the finding takes for granted about code that is not shown here, or empty",
       "confidence": 0.0
     }}
   ]
@@ -4173,6 +4186,13 @@ Review standard:
 - The issue must be newly introduced by this diff and directly supported by changed lines.
 - Do not flag pre-existing code, speculative downstream breakage, subjective style, or broad refactors.
 - Identify the exact scenario, input, environment, or invariant that makes the issue real.
+- You see the changed lines and about three lines around each change. The rest of these files, files
+  this pull request does not change, configuration and libraries exist but are not shown. Code you do
+  not see is not missing code. When a finding depends on what such code does, name that in "assumes";
+  leave "assumes" empty when the diff alone shows the failure.
+- A comment beside the code that gives the reason for a behaviour records a decision. Report that
+  behaviour only when the reason is wrong, and say why it is; a security hole, lost data or corrupted
+  data is reported whatever a comment says.
 - Use the shortest useful line location on the new side of the diff, preferably an added line.
 - Set existing_code to the code the finding is about, copied character for character from the new
   side of the diff (one to a few lines, without the leading "+"). The service places the comment by
@@ -4227,6 +4247,7 @@ def render_summary_prompt(
     summary_prompt: str,
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
+    checked_out: list[finding_check.Outcome] | None = None,
 ) -> str:
     files_payload = [
         {
@@ -4253,6 +4274,18 @@ def render_summary_prompt(
         for finding in findings[:100]
     ]
     blockers_payload = [dataclasses.asdict(finding) for finding in list(unposted_blockers or [])[:100]]
+    checked_block = ""
+    if checked_out:
+        # The agents' own summaries above still speak of these: without this the summary would too.
+        checked_payload = [
+            {"title": str(item.claim.raw.get("title") or ""), "why_not": item.verdict.reason} for item in checked_out[:100]
+        ]
+        checked_block = f"""
+Findings that did not hold, JSON (raised from the diff, then checked against the whole repository and
+not posted; the agent review results above may still mention them. They are not issues of this pull
+request: do not list them as open):
+{json.dumps(checked_payload, ensure_ascii=False, indent=2)}
+"""
     title = pr.get("title", "")
     body = pr.get("body") or ""
     number = pr.get("number")
@@ -4283,7 +4316,7 @@ Blocking findings not on an added line JSON (P0/P1 findings that have no line co
 block approval, and one from a required agent fails the required status. List them with the issues and
 never write that no P0/P1 findings remain while this list is not empty):
 {json.dumps(blockers_payload, ensure_ascii=False, indent=2)}
-
+{checked_block}
 Return only valid JSON:
 {{
   "body": "GitHub-flavored Markdown executive summary comment body",
@@ -4311,6 +4344,7 @@ def run_executive_summary_agent(
     meta_sink: dict[str, Any] | None = None,
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
+    checked_out: list[finding_check.Outcome] | None = None,
 ) -> str | None:
     summary_config = config.get("executive_summary") or {}
     if not summary_config.get("enabled", False):
@@ -4319,7 +4353,8 @@ def run_executive_summary_agent(
     prompt_path = expand_path(summary_config.get("prompt_path", "../agents/executive-summary.md"), config_dir)
     summary_prompt = prompt_path.read_text(encoding="utf-8")
     prompt = render_summary_prompt(
-        repo, pr, files, results, findings, summary_prompt, language=language, unposted_blockers=unposted_blockers
+        repo, pr, files, results, findings, summary_prompt, language=language, unposted_blockers=unposted_blockers,
+        checked_out=checked_out,
     )
     artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
     try:
@@ -4824,6 +4859,224 @@ def run_agent(
     return parsed
 
 
+# ---------------------------------------------------------------- finding check
+def finding_check_runs(config: dict[str, Any], policy: dict[str, Any] | None) -> bool:
+    """Whether this deployment can check findings: the switch is on and its runner is llm_runner.
+
+    Another runner's argv (the Codex CLI rollback) does not take ``--repo-dir``:
+    its findings are posted as raised, as before the check existed.
+    """
+    command = (config.get("agent_runner") or {}).get("command")
+    args = command if isinstance(command, (list, tuple)) else []
+    return (
+        bool(finding_check.settings(config)["enabled"])
+        and any(posixpath.basename(str(arg)) == "llm_runner.py" for arg in args)
+        and policy_applies(command, policy)
+    )
+
+
+def run_finding_check(
+    config: dict[str, Any],
+    config_dir: Path,
+    source_dir: Path,
+    repo: str,
+    pr: dict[str, Any],
+    files: list[dict[str, Any]],
+    results: list[dict[str, Any]],
+    artifact_root: Path | None = None,
+    policy: dict[str, Any] | None = None,
+    meta_sink: dict[str, Any] | None = None,
+    language: str = "",
+) -> tuple[list[dict[str, Any]], list[finding_check.Outcome]]:
+    """Check the raised P0/P1 against the clone; ``(results after the check, outcomes)``.
+
+    A finding is left out only when two models find on their own that it does not
+    hold. Under a policy with one model it is lowered to a P2 instead.
+
+    Never raises and never costs a finding: whatever goes wrong with a run, its
+    findings come back as they were raised (finding_check.UNSURE, with why).
+    """
+    claims = finding_check.collect(results, raw_finding_is_p0_p1)
+    if not claims:
+        return results, []
+    settings = finding_check.settings(config)
+    # P0 first, so the limit never leaves the worst ones out.
+    ranked = sorted(claims, key=lambda claim: (0 if extract_priority(claim.raw) == 0 else 1, claim.id))
+    chosen = ranked[: int(settings["max_findings"])]
+    verdicts = {
+        claim.id: finding_check.Verdict(finding_check.UNSURE, f"more than {settings['max_findings']} P0/P1 findings")
+        for claim in ranked[int(settings["max_findings"]):]
+    }
+    metas: list[dict[str, Any]] = []
+    # Claim id -> the model that answered, as (name in the policy, name the upstream reported), one entry per round.
+    answered_by: dict[int, list[tuple[str, str]]] = {}
+    seconds = int(settings["timeout_seconds"])  # for both rounds together
+    started = time.monotonic()
+    ladder = {**(policy or {}), **({"effort": settings["effort"]} if settings["effort"] else {})}
+    try:
+        tools = repo_tools.RepoTools(source_dir, str((pr.get("head") or {}).get("sha") or ""))
+
+        def check(round_name: str, asked: list[finding_check.Claim], models: dict[str, Any],
+                  deadline: float) -> dict[int, finding_check.Verdict]:
+            found: dict[int, finding_check.Verdict] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(config.get("max_parallel_agents", 3)))) as pool:
+                for done in [
+                    pool.submit(
+                        _check_batch, f"finding-check-{round_name}{index}", group, config, config_dir, source_dir, repo, pr,
+                        files, tools, artifact_root, models, deadline, language, metas, answered_by,
+                    )
+                    for index, group in enumerate(finding_check.batches(asked), start=1)
+                ]:
+                    found.update(done.result())
+            return found
+
+        first = check("", chosen, ladder, started + seconds * finding_check.FIRST_ROUND_SHARE)
+        # Until the second round agrees, a finding the first would leave out counts as raised.
+        verdicts.update({key: verdict for key, verdict in first.items() if verdict.kind not in finding_check.DROPPING})
+        doubted = [claim for claim in chosen if first[claim.id].kind in finding_check.DROPPING]
+        # By the model that answered, not the one that was asked: a fallback may have stood in.
+        for number, model in enumerate(sorted({answered_by[claim.id][0][0] for claim in doubted}), start=1):
+            asked = [claim for claim in doubted if answered_by[claim.id][0][0] == model]
+            others = second_opinion_ladder(ladder, model)
+            if others is None:
+                verdicts.update({claim.id: finding_check.lowered_instead(first[claim.id]) for claim in asked})
+                continue
+            second = check(f"second-{number}-", asked, others, started + seconds)
+            for claim in asked:
+                verdict = finding_check.second_opinion(first[claim.id], second[claim.id])
+                upstream = [served for _, served in answered_by[claim.id] if served]
+                if verdict.kind in finding_check.DROPPING and len(upstream) == 2 and upstream[0] == upstream[1]:
+                    # Two names in the policy, one model behind them: its agreement is no second opinion.
+                    verdict = finding_check.lowered_instead(verdict)
+                verdicts[claim.id] = verdict
+    except Exception as exc:  # noqa: BLE001 - the check must never cost the review or a finding
+        log(f"{repo} pr #{pr.get('number')}: WARNING checking the P0/P1 findings failed; they stay as raised: "
+            f"{_redacted_detail(str(exc))}")
+    if meta_sink is not None:
+        meta_sink.update(merged_llm_fields("finding-check", metas))
+    for claim in claims:
+        verdicts.setdefault(claim.id, finding_check.Verdict(finding_check.UNSURE, "the check did not run"))
+    return finding_check.apply(results, claims, verdicts, strip_priority_prefix)
+
+
+def second_opinion_ladder(policy: dict[str, Any], answered: str) -> dict[str, Any] | None:
+    """The policy's models but ``answered``, the one that gave the first verdict, fallbacks first; None without one.
+
+    No model confirms itself: asked again in a new conversation, the first model
+    repeated each of the 3 mistakes another model caught.
+    """
+    def name(model: Any) -> str:
+        return re.sub(r"\[[^\]]*\]$", "", str(model))  # "m[1m]" is m with a larger context
+
+    others = [
+        str(model) for model in [*(policy.get("fallback_models") or []), policy.get("model")]
+        if model and name(model) != name(answered)
+    ]
+    if not others:
+        return None
+    return {**policy, "model": others[0], "fallback_models": others[1:]}
+
+
+def _check_batch(
+    name: str, claims: list[finding_check.Claim], config: dict[str, Any], config_dir: Path, source_dir: Path, repo: str,
+    pr: dict[str, Any], files: list[dict[str, Any]], tools: repo_tools.RepoTools, artifact_root: Path | None,
+    policy: dict[str, Any], deadline: float, language: str, metas: list[dict[str, Any]],
+    answered_by: dict[int, list[tuple[str, str]]],
+) -> dict[int, finding_check.Verdict]:
+    """One model run over ``claims``. A run that fails, or opened nothing, leaves every one of them UNSURE.
+
+    ``answered_by`` gets the model that answered, appended for each claim.
+    """
+    def undecided(why: str) -> dict[int, finding_check.Verdict]:
+        log(f"{repo} pr #{pr.get('number')}: {name}: {why}; its findings stay as raised")
+        return {claim.id: finding_check.Verdict(finding_check.UNSURE, why) for claim in claims}
+
+    timeout = int(deadline - time.monotonic())
+    if timeout < MIN_FINDING_CHECK_SECONDS:
+        return undecided("no time was left to check")
+    try:
+        prompt = with_language(finding_check.render_prompt(repo, pr, claims, files), language)
+        artifact_dir = prepare_review_artifact_dir(source_dir, artifact_root)
+        paths = {key: artifact_dir / f"{name}.{suffix}" for key, suffix in (
+            ("prompt", "prompt.md"), ("response", "response.json"), ("meta", "meta.json"))}
+        for stale in (paths["response"], paths["meta"]):
+            with contextlib.suppress(OSError):
+                stale.unlink()
+        write_private_text(paths["prompt"], prompt)
+        runner = config.get("agent_runner") or {}
+        values = {
+            "agent_id": name,
+            "output_contract": "json",
+            "prompt": prompt,
+            "prompt_file": str(paths["prompt"]),
+            "response_file": str(paths["response"]),
+            "meta_file": str(paths["meta"]),
+            "run_dir": str(source_dir),
+            "work_dir": str(source_dir),
+            "service_root": str(service_root_for_config_dir(Path(config_dir))),
+            "artifact_dir": str(artifact_dir),
+            "repo": repo,
+            "pr_number": str(pr.get("number")),
+            "head_sha": tools.commit,
+        }
+        # The last of a repeated flag wins: the check's own time replaces the reviewers'.
+        budget = max(timeout - 30, 1)
+        args = render_runner_command(runner["command"], values, policy) + [
+            "--repo-dir", str(source_dir), "--repo-commit", tools.commit,
+            "--json-key", "verdicts", "--timeout", str(budget), "--total-budget", str(budget),
+        ]
+        proc = run_command(args, timeout=timeout, cwd=source_dir, env=build_agent_environ(runner, artifact_dir, config_dir))
+        write_private_text(artifact_dir / f"{name}.stderr.txt", proc.stderr)
+        meta = read_runner_meta(paths["meta"])
+        metas.append(llm_fields_from_meta(meta))
+        if proc.returncode != 0:
+            return undecided("the check did not finish")
+        if not (meta or {}).get("tool_reads"):
+            # An answer from the diff alone is what the reviewer already gave. A list of
+            # files, or a call that was refused, showed no code either.
+            return undecided("the check read no code")
+        for claim in claims:
+            answered_by.setdefault(claim.id, []).append(
+                (str(meta.get("model") or policy.get("model")), str(meta.get("response_model") or "")))
+        answer = parse_agent_json(paths["response"].read_text(encoding="utf-8") if paths["response"].exists() else proc.stdout)
+    except subprocess.TimeoutExpired:
+        return undecided("the check ran out of time")
+    except Exception as exc:  # noqa: BLE001 - see run_finding_check
+        log(f"{repo} pr #{pr.get('number')}: {name} failed: {_redacted_detail(str(exc))}")
+        return undecided("the check failed")
+
+    def file_text(path: str) -> str | None:
+        if time.monotonic() > deadline:
+            return None  # evidence not looked up in time is no evidence
+        try:
+            return tools.file_text(path)
+        except (repo_tools.ToolError, OSError):
+            return None
+
+    return finding_check.read_verdicts(answer, claims, file_text)
+
+
+def merged_llm_fields(agent: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """One LLM row for several runs of ``agent``: tokens added up, the longest time, every model that answered (``models``)."""
+    rows = [row for row in rows if row]
+    if not rows:
+        return {}
+    merged: dict[str, Any] = {"agent": agent}
+    for key in ("model", "response_model", "effort", "ladder", "outcome"):
+        value = next((row[key] for row in rows if row.get(key)), None)
+        if value:
+            merged[key] = value
+    merged["models"] = list(dict.fromkeys(row["model"] for row in rows if row.get("model")))
+    for key in LLM_TOTAL_KEYS:
+        values = [row[key] for row in rows if _meta_int(row.get(key)) is not None]
+        if values:
+            merged[key] = sum(values)
+    elapsed = [row["elapsed_seconds"] for row in rows if isinstance(row.get("elapsed_seconds"), (int, float))]
+    if elapsed:
+        merged["elapsed_seconds"] = max(elapsed)
+    return merged
+
+
 def agent_focus(agent: dict[str, Any]) -> str:
     custom_focus = str(agent.get("focus", "")).strip()
     if custom_focus:
@@ -4901,6 +5154,7 @@ def build_progress_comment_body(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    check_meta: dict[str, Any] | None = None,
 ) -> str:
     marker = config.get("progress_marker", PROGRESS_MARKER)
     completed = sum(1 for entry in entries.values() if entry.get("status") in {"done", "failed", "skipped"})
@@ -4942,7 +5196,7 @@ def build_progress_comment_body(
     if reused:
         # A dashboard retry of a failed attempt kept these agents' results.
         lines.extend(["", f"Reused from the previous attempt (not run again): {progress_table_cell(', '.join(reused))}."])
-    extra_rows = ([visual_meta] if visual_meta else []) + ([summary_meta] if summary_meta else [])
+    extra_rows = [row for row in (visual_meta, check_meta, summary_meta) if row]
     totals = llm_totals(list(entries.values()) + extra_rows)
     if totals["agents_with_usage"]:
         models = ", ".join(f"`{model}`" for model in totals["models_used"]) or "—"
@@ -4953,7 +5207,7 @@ def build_progress_comment_body(
                 f"({totals['agents_with_usage']} agent(s) reported usage) · **Models used:** {models}",
             ]
         )
-    lines.extend(build_llm_details(list(entries.values()), policy, summary_meta, visual_meta=visual_meta))
+    lines.extend(build_llm_details(list(entries.values()), policy, summary_meta, visual_meta=visual_meta, check_meta=check_meta))
     lines.extend(
         [
             "",
@@ -4985,6 +5239,7 @@ def update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    check_meta: dict[str, Any] | None = None,
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -4997,6 +5252,7 @@ def update_progress_comment(
         policy=policy,
         summary_meta=summary_meta,
         visual_meta=visual_meta,
+        check_meta=check_meta,
     )
     client.upsert_issue_comment(int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body)
 
@@ -5014,6 +5270,7 @@ def try_update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    check_meta: dict[str, Any] | None = None,
 ) -> None:
     if dry_run or not progress_comment_enabled(config):
         return
@@ -5030,6 +5287,7 @@ def try_update_progress_comment(
             policy=policy,
             summary_meta=summary_meta,
             visual_meta=visual_meta,
+            check_meta=check_meta,
         )
     except ServiceError as exc:
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
@@ -5352,6 +5610,8 @@ def build_review_body(
     diff_limit: tuple[int, int, str, bool] | None = None,
     repository_config: str = "",
     filled_from_diff: int = 0,
+    check_outcomes: list[finding_check.Outcome] | None = None,
+    check_meta: dict[str, Any] | None = None,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5367,7 +5627,9 @@ def build_review_body(
     ``repository_config`` is the line about the repository's ``.github/rol.config``
     (read_repository_config); empty leaves the header as it was. ``filled_from_diff``
     counts the files recovered from the pull request's diff because GitHub sent
-    no patch for them; such a review gets a line saying it is not auto-approved."""
+    no patch for them; such a review gets a line saying it is not auto-approved.
+    ``check_outcomes`` (run_finding_check) says what the check of the P0/P1 did,
+    with every finding it lowered or left out; ``check_meta`` is its LLM row."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -5397,8 +5659,9 @@ def build_review_body(
     ]
     # The executive summary is a runner invocation too; it runs before this
     # header is built so its model and tokens are counted here.
-    invocations = sum(1 for result in results if result.get("reused") is not True) + (1 if summary_meta else 0)
-    totals = llm_totals(llm_rows + ([summary_meta] if summary_meta else []))
+    extra_rows = [row for row in (check_meta, summary_meta) if row]
+    invocations = sum(1 for result in results if result.get("reused") is not True) + len(extra_rows)
+    totals = llm_totals(llm_rows + extra_rows)
     if policy:
         lines[-1] += "  "
         lines.append(f"Model policy: {describe_model_policy(policy)}")
@@ -5409,7 +5672,8 @@ def build_review_body(
     if totals["agents_with_usage"]:
         lines[-1] += "  "
         models = ", ".join(f"`{model}`" for model in totals["models_used"]) or "—"
-        scope = "reviewer agents + executive summary" if summary_meta else "reviewer agents only"
+        extras = [name for name, row in (("finding check", check_meta), ("executive summary", summary_meta)) if row]
+        scope = " + ".join(["reviewer agents", *extras]) if extras else "reviewer agents only"
         lines.append(f"Models used: {models}  ")
         lines.append(
             f"Tokens ({scope}): {format_token_pair(totals)} "
@@ -5431,10 +5695,15 @@ def build_review_body(
     if required_note:
         lines.extend(["", f"**{required_note}**"])
     lines.extend(unposted_blockers_section(list(unposted_blockers or [])))
+    lines.extend(finding_check_section(list(check_outcomes or [])))
     lines.extend(["", "### Agent summaries"])
     for result in results:
         agent = result.get("agent", "unknown")
         summary = str(result.get("summary") or "No summary returned.").strip()
+        removed = (result.get("finding_check") or {}).get("removed")
+        if removed:
+            # The agent wrote it before the check: it may still argue for what did not hold.
+            summary += f" _(Written before the check: {removed} of its P0/P1 did not hold.)_"
         lines.append(f"- **{agent}**: {summary}")
     lines.append("")
 
@@ -5448,14 +5717,18 @@ def build_review_body(
         for result in results
         if result.get("overall_correctness")
     ]
+    after_check = {str(result.get("agent")) for result in results if result.get("finding_check")}
     if verdicts:
         lines.append("### Correctness verdicts")
         for agent, verdict, explanation, written in verdicts:
             suffix = f": {explanation}" if explanation else ""
             # A verdict settle_verdict rewrote says why and what the agent wrote.
             if written:
-                reason = "a P0/P1 finding" if verdict == "patch is incorrect" else "no P0/P1 finding"
+                reason = "a P0/P1 finding" if verdict == "patch is incorrect" else (
+                    "no P0/P1 finding left after the check" if agent in after_check else "no P0/P1 finding")
                 verdict = f'{verdict} ({reason}; the agent wrote "{written}")'
+                if agent in after_check and suffix and verdict.startswith("patch is correct"):
+                    suffix = ""  # it explains the verdict that no longer stands
             lines.append(f"- **{agent}**: {verdict}{suffix}")
         lines.append("")
 
@@ -6861,6 +7134,50 @@ def unposted_blockers_section(blockers: list[Finding]) -> list[str]:
     return lines
 
 
+def finding_check_section(outcomes: list[finding_check.Outcome]) -> list[str]:
+    """What the check of the P0/P1 did (run_finding_check), with each one it left out; none without a check.
+
+    Every finding that is not posted is named with its reason and the lines
+    that decided it, so an author or a reviewer can disagree.
+    """
+    if not outcomes:
+        return []
+    lines = ["", "### Blocking findings checked against the repository", finding_check.summary_line(outcomes)]
+    why = finding_check.unsure_reasons(outcomes)
+    if why:
+        lines[-1] += f" Not decided: {html.escape('; '.join(why[:3]), quote=False)}."
+    out = finding_check.dropped(outcomes)
+    if not out:
+        return lines
+    lines.extend([
+        "", "<details>", f"<summary>{len(out)} raised from the diff and not posted: the code decides otherwise</summary>", "",
+    ])
+    shown = used = 0
+    for item in out[:MAX_CHECKED_OUT_SHOWN]:
+        raw = item.claim.raw
+        priority = extract_priority(raw)
+        try:
+            line = int(extract_finding_line(raw))
+        except (TypeError, ValueError, OverflowError):
+            line = 0
+        finding = Finding(item.claim.agent, extract_finding_path(raw), line, "high", finding_title(raw), "", 0.0, priority)
+        label = "documented decision" if item.verdict.kind == finding_check.BY_DESIGN else "not true of the code"
+        entry = (
+            f"- **{priority_label(finding)}** `{finding_location(finding)}` ({finding.agent}): "
+            f"{html.escape(display_title(finding.title), quote=False)} — _{label}_: "
+            f"{finding_check.plain(item.verdict.reason)} ({finding_check.places(item.verdict.evidence)})"
+        )
+        if used + len(entry) > MAX_CHECKED_OUT_CHARS:
+            break
+        lines.append(entry)
+        used += len(entry)
+        shown += 1
+    if len(out) > shown:
+        lines.append(f"- … and {len(out) - shown} more in this run's artifacts")
+    lines.extend(["", "</details>"])
+    return lines
+
+
 def quoted_finding_body(text: str) -> list[str]:
     """A finding body the review body quotes under its entry, one ``  > `` line each.
 
@@ -7771,6 +8088,7 @@ def review_pr(
                 progress_entries[agent_id].update(status="done", summary=summarize_progress_result(result), reused=True)
             summary_meta: dict[str, Any] = {}
             visual_meta: dict[str, Any] = {}
+            check_meta: dict[str, Any] = {}
 
             def progress(phase: str, note: str = "") -> None:
                 try_update_progress_comment(
@@ -7786,12 +8104,15 @@ def review_pr(
                     policy=policy,
                     summary_meta=summary_meta or None,
                     visual_meta=visual_meta or None,
+                    check_meta=check_meta or None,
                 )
 
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
                 if visual_meta:
                     rows.append({"agent": "visual-outline", **visual_meta})
+                if check_meta:
+                    rows.append(check_meta)
                 if summary_meta:
                     rows.append(summary_meta)
                 return llm_record(policy, rows)
@@ -8064,10 +8385,32 @@ def review_pr(
                     f"review not posted: only {len(successful_agents)}/{len(agents)} agents succeeded; retry from the dashboard",
                 )
 
+            # What the reviewers raised, before the check below takes anything away:
+            # thread evidence and approval go on reading this.
+            raised_agents = successful_agents
+            # Reviewers read the diff alone, so each P0/P1 is checked in the whole
+            # repository before it can fail the merge check or reach the author.
+            check_outcomes: list[finding_check.Outcome] = []
+            if raw_results_have_p0_p1(successful_agents) and finding_check_runs(config, ladder):
+                recorder.agents(progress_entries, stage="checking-findings", llm=attempt_llm())
+                progress("Checking P0/P1 findings against the repository")
+                results, check_outcomes = run_finding_check(
+                    config, config_path.parent, source_dir, repo, pr, list(scope.reviewed), results,
+                    artifact_root=run_dir, policy=ladder, meta_sink=check_meta, **language_kwargs,
+                )
+                check_note = finding_check.summary_line(check_outcomes)
+                log(f"{repo} pr #{number}: {check_note}")
+                for result in results:
+                    entry = progress_entries.get(str(result.get("agent")))
+                    if entry is not None and result.get("finding_check"):
+                        entry["summary"] = f"{summarize_progress_result(result)} (after the check)"
+            else:
+                check_note = ""
+
             # Every finished result carries the verdict its findings give from here
-            # on: the required verdict, the summary, the review body and approval
-            # all read it. Not earlier: a not-posted attempt above keeps what the
-            # agents returned, for a retry to reuse.
+            # on: the required verdict, the summary and the review body all read it.
+            # Not earlier: a not-posted attempt above keeps what the agents returned,
+            # for a retry to reuse.
             results = [settle_verdict(result) for result in results]
             successful_agents = [result for result in results if not agent_failed(result)]
             # A required agent that finished can still fail the review on its own
@@ -8106,8 +8449,9 @@ def review_pr(
                 if item.get("previous_filename") and item.get("filename")
             )
             evidence = ReviewEvidence(
+                # As raised: a finding the check left out is not fixed, so it resolves no thread.
                 raised=raised_finding_keys(
-                    successful_agents,
+                    raised_agents,
                     [str(item.get("filename")) for item in files] + [old for old, _ in renamed],
                     # The agents ran in the clone; an absolute path names a file under it.
                     roots=(str(source_dir), os.path.realpath(source_dir)),
@@ -8149,7 +8493,9 @@ def review_pr(
             can_approve = approval_enabled(config) and can_approve_pr(client, config, pr)
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
-            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(successful_agents)
+            # As raised, before the check: a model's word that a blocker does not hold is
+            # enough to stop failing the merge check, not to approve without a person.
+            blocked_by_raw_p0_p1 = raw_results_have_p0_p1(raised_agents)
             # A failed required verdict never approves (only reachable with approval on).
             review_event = review_event_for_findings(
                 findings, all_agents_succeeded, can_approve, blocked_by_raw_p0_p1 or bool(verdict_failures)
@@ -8173,6 +8519,7 @@ def review_pr(
                     meta_sink=summary_meta,
                     # Only when there are some, like the language: the call stays as it was otherwise.
                     **({"unposted_blockers": unposted} if unposted else {}),
+                    **({"checked_out": finding_check.dropped(check_outcomes)} if finding_check.dropped(check_outcomes) else {}),
                     **language_kwargs,
                 )
                 summary_body = build_executive_summary_body(
@@ -8186,6 +8533,7 @@ def review_pr(
                 language=review_language, language_login=author_login, thread_plan=thread_plan,
                 unposted_blockers=unposted, unplaced=unplaced, files_total=len(files), not_read=not_read,
                 diff_limit=diff_limit, repository_config=repo_config_note, filled_from_diff=len(filled),
+                check_outcomes=check_outcomes, check_meta=check_meta or None,
             )
 
             if dry_run:
@@ -8343,7 +8691,8 @@ def review_pr(
                 pr_author=str((pr.get("user") or {}).get("login", "") or ""),
                 reasons=approver.blockers(
                     all_agents_succeeded=all_agents_succeeded,
-                    blocking_findings=has_p0_p1_findings(findings) or blocked_by_raw_p0_p1,
+                    blocking_findings=has_p0_p1_findings(findings) or raw_results_have_p0_p1(successful_agents),
+                    softened_findings=finding_check.softened(check_outcomes),
                     required_failed=bool(verdict_failures),
                     # Only a pull request whose every changed file the agents read in
                     # full is approved: a file cut for size, sent without a patch or
@@ -8372,7 +8721,7 @@ def review_pr(
             # lifecycle, the approval and any status trouble.
             posted_notes = " ".join(
                 ([f"{required_note}."] if required_note else [])
-                + [note for note in (threads_note, resolved_note, stale_note, approval_note) if note]
+                + [note for note in (check_note, threads_note, resolved_note, stale_note, approval_note) if note]
                 + status_notes
             )
             if summary_body:
@@ -8866,6 +9215,11 @@ def run_doctor(args: argparse.Namespace) -> int:
     else:
         print("contributor gate: off")
     print_auto_approve(config, config_path.parent)
+    check_policy = config_model_policy(config)
+    print("finding check: " + (
+        "on (P0/P1 findings are checked against the repository before they are posted)" if finding_check_runs(config, check_policy)
+        else "off (finding_check.enabled is false)" if not finding_check.settings(config)["enabled"]
+        else "off (the agent runner is not llm_runner)"))
 
     runner = config.get("agent_runner", {})
     command = runner.get("command") or []

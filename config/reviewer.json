@@ -26,6 +26,10 @@
     "feedback_tally": true
   },
   "_mentions_comment": "PR authors talk to the bot with @review-of-legends comments (lang <code>, lang off, settings, or feedback); the daemon reads PR comments after each listing because GitHub never notifies an App's bot. default_reply_language (ko or en) is the language of replies and of the one-time welcome comment for an author who has not set one.",
+  "_finding_check_comment": "each P0/P1 is checked against the whole repository before it is posted; false posts them as the agents raised them",
+  "finding_check": {
+    "enabled": true
+  },
   "mentions": {
     "default_reply_language": "en"
   },

@@ -15,6 +15,10 @@ shows that text.
 The request body carries nothing but the model, the token budget, the prompt,
 and the optional effort: no vendor client-identity or account metadata.
 
+With ``--repo-dir`` (the finding check; no reviewer has it) the model also gets
+read-only tools over one commit of that clone (repo_tools), and the request
+carries its calls and their results until it answers.
+
 Fail-closed by construction:
 - ``--base-url`` must point at a proxy. Direct vendor endpoints
   (api.anthropic.com and friends) are rejected before any request is sent,
@@ -158,36 +162,56 @@ JSON_NUDGE = (
 )
 
 
-def has_json_object(text: str) -> bool:
+# The same nudge in a conversation that had tools (--repo-dir): the model could open files.
+TOOLS_JSON_NUDGE = (
+    "Your previous reply was not the JSON object asked for. Reply now, without any more tool calls, with exactly "
+    "one JSON object of the shape given at the end of the first message, and nothing else."
+)
+TOOLS_SPENT = "No more tool calls are possible: answer now, from what you have read, in the format asked for."
+# Turns a model gets to answer once its tool calls are refused.
+TOOL_CLOSING_TURNS = 2
+# The share of a conversation's time after which tool calls are refused, so an answer still fits.
+TOOL_TIME_SHARE = 0.75
+
+
+def has_json_object(text: str, key: str = "") -> bool:
     """The same test the service applies: fence-stripped, a JSON *object* parses.
 
     A brace pair inside prose (``if (!ok) { return; }`` in a model's plan) is
     not an object; declaring it one would skip the nudge exactly when it helps.
+    With ``key`` (--json-key) the object must also have that top-level key.
     """
+    def fits(value: object) -> bool:
+        return isinstance(value, dict) and (not key or key in value)
+
     candidate = text.strip()
     if candidate.startswith("```"):
         candidate = re.sub(r"^```(?:json)?\s*", "", candidate)
         candidate = re.sub(r"\s*```$", "", candidate)
     try:
         # Whole text parses: the service accepts it only if it is an object.
-        return isinstance(json.loads(candidate), dict)
+        return fits(json.loads(candidate))
     except json.JSONDecodeError:
         pass
     start, end = candidate.find("{"), candidate.rfind("}")
     if start < 0 or end <= start:
         return False
     try:
-        return isinstance(json.loads(candidate[start : end + 1]), dict)
+        return fits(json.loads(candidate[start : end + 1]))
     except json.JSONDecodeError:
         return False
 
 
-def build_payload(model: str, prompt: str, max_tokens: int, effort: str, messages: list | None = None) -> bytes:
+def build_payload(
+    model: str, prompt: str, max_tokens: int, effort: str, messages: list | None = None, tools: list | None = None
+) -> bytes:
     payload: dict = {
         "model": model,
         "max_tokens": max_tokens,
         "messages": messages or [{"role": "user", "content": prompt}],
     }
+    if tools:
+        payload["tools"] = tools
     if effort:
         # Passed through to the upstream when the proxy has no server-side
         # override configured (llmux codex.reasoning_effort bypass semantics).
@@ -309,11 +333,17 @@ def call_messages(
     api_key: str,
     quota_skip: float = 0.0,
     messages: list | None = None,
+    tools: list | None = None,
+    turn: dict | None = None,
 ) -> tuple[str, dict]:
-    """POST once. Returns ``(text, response_meta)`` or raises a RunnerError."""
+    """POST once. Returns ``(text, response_meta)`` or raises a RunnerError.
+
+    With ``tools`` the reply may be tool calls instead of an answer: its content
+    blocks are put in ``turn["content"]`` and the text is "" then.
+    """
     request = urllib.request.Request(
         base_url.rstrip("/") + "/v1/messages",
-        data=build_payload(model, prompt, max_tokens, effort, messages=messages),
+        data=build_payload(model, prompt, max_tokens, effort, messages=messages, tools=tools),
         headers={
             "content-type": "application/json",
             "anthropic-version": "2023-06-01",
@@ -359,7 +389,11 @@ def call_messages(
             raise RunnerError(f"non-JSON response: {raw[:500]}") from exc
         if not isinstance(body, dict):
             raise RunnerError(f"non-object JSON response: {raw[:500]}")
-        text = extract_text(body, quota_skip=quota_skip)
+        if tools and turn is not None and tool_uses(body):
+            turn["content"] = body["content"]
+            text = ""
+        else:
+            text = extract_text(body, quota_skip=quota_skip)
     except RunnerError as error:
         # A 2xx that still failed (error envelope, empty, truncated) says so.
         raise _with_status(error, http_status)
@@ -372,6 +406,61 @@ def call_messages(
         "response_headers": response_headers,
     }
     return text, meta
+
+
+def tool_uses(body: dict) -> list:
+    """The tool calls of a complete reply; none in an error or in one cut by max_tokens."""
+    content = body.get("content")
+    if body.get("stop_reason") != "tool_use" or not isinstance(content, list):
+        return []
+    return [block for block in content if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id")]
+
+
+def _add_usage(total: dict, usage: dict | None) -> dict:
+    for key, value in (usage or {}).items():
+        total[key] = int(total.get(key) or 0) + int(value or 0)
+    return total
+
+
+def converse(
+    args: argparse.Namespace, repo, model: str, effort: str, timeout: float, messages: list,
+    quota_skip: float = 0.0, on_request=None,
+) -> tuple[str, dict]:
+    """The model's answer after as many read-only tool calls as it needs.
+
+    ``messages`` is extended with every turn, so a nudge can go on from it. The
+    whole conversation gets ``timeout`` seconds. Past ``--max-tool-turns``, or
+    past TOOL_TIME_SHARE of the time, a call gets TOOLS_SPENT instead of a
+    result; a model that still does not answer fails this attempt.
+    """
+    started = time.monotonic()
+    usage: dict = {}
+    for number in range(args.max_tool_turns + TOOL_CLOSING_TURNS):
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 1:
+            raise RunnerError(f"no answer within the {timeout:.0f}s of this attempt")
+        if on_request is not None:
+            on_request()
+        turn: dict = {}
+        text, response_meta = call_messages(
+            args.base_url, model, "", args.max_tokens, effort, remaining, args.api_key,
+            quota_skip=quota_skip, messages=messages, tools=repo.definitions, turn=turn,
+        )
+        _add_usage(usage, response_meta.get("usage"))
+        if "content" not in turn:
+            response_meta.update(usage=usage, tool_calls=repo.calls, tool_reads=repo.reads)
+            return text, response_meta
+        spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
+        results = []
+        for use in tool_uses({"stop_reason": "tool_use", "content": turn["content"]}):
+            result, failed = (TOOLS_SPENT, True) if spent else repo.call(use.get("name"), use.get("input"))
+            block = {"type": "tool_result", "tool_use_id": use["id"], "content": result}
+            if failed:
+                block["is_error"] = True
+            results.append(block)
+        messages.append({"role": "assistant", "content": turn["content"]})
+        messages.append({"role": "user", "content": results})
+    raise RunnerError(f"no answer after {args.max_tool_turns} turns of tool calls")
 
 
 def _now_iso() -> str:
@@ -422,6 +511,9 @@ class RunMeta:
         self.record["model"] = model
         for key in ("response_model", "response_id", "stop_reason", "usage", "response_headers"):
             self.record[key] = response_meta.get(key)
+        for key in ("tool_calls", "tool_reads"):
+            if key in response_meta:
+                self.record[key] = response_meta[key]
 
     def failed(self, error: str) -> None:
         self.record["outcome"] = "failed"
@@ -433,6 +525,22 @@ class RunMeta:
         return self.record
 
 
+def open_repo(args: argparse.Namespace):
+    """The read-only tools over ``--repo-dir``, or None without it (every reviewer: prompt only)."""
+    if not getattr(args, "repo_dir", ""):
+        return None
+    # This file runs as a script: its own directory is on sys.path, the package's parent is not.
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from code_review_service import repo_tools
+
+    try:
+        return repo_tools.RepoTools(args.repo_dir, args.repo_commit)
+    except ValueError as exc:
+        raise RunnerError(f"--repo-commit: {exc}") from exc
+
+
 def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> str:
     check_base_url(args.base_url)
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
@@ -442,9 +550,26 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     errors: list[str] = []
     quota_skip = float(args.quota_skip_seconds)
     expect_json = getattr(args, "output_contract", "text") == "json"
+    json_key = getattr(args, "json_key", "")
     # Start of the HTTP request in flight: a transient error from the JSON
     # nudge must be timed from the nudge, not from the reply before it.
     request_started = [0.0]
+    repo = open_repo(args)
+    # The conversation of the attempt in flight (tools only), for its nudge.
+    talk: list = []
+
+    def mark_request() -> None:
+        request_started[0] = time.monotonic()
+
+    def ask(model: str, effort: str, timeout: float) -> tuple[str, dict]:
+        if repo is None:
+            return call_messages(
+                args.base_url, model, prompt, args.max_tokens, effort, timeout, args.api_key, quota_skip=quota_skip,
+            )
+        talk[:] = [{"role": "user", "content": prompt}]
+        # Every attempt reads for itself: a failed one must not leave the next without a budget.
+        repo.reset()
+        return converse(args, repo, model, effort, timeout, talk, quota_skip=quota_skip, on_request=mark_request)
 
     def deliver(model: str, attempt: int, text: str, response_meta: dict, effort: str, started: float, fallback_pending: bool, success_outcome: str = "succeeded") -> str | None:
         """Accept the answer, or nudge once when the contract is JSON and none came.
@@ -454,7 +579,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         same model turns that into the object. Still no object → this model is
         done, the ladder moves on (None).
         """
-        if not expect_json or has_json_object(text):
+        if not expect_json or has_json_object(text, json_key):
             meta.attempt(model, attempt, success_outcome, started, http_status=response_meta.get("http_status"))
             meta.succeeded(model, response_meta)
             return text
@@ -478,16 +603,21 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
         errors.append(f"{model} attempt {attempt}: no JSON object in the reply; nudging once")
         nudge_started = time.monotonic()
         request_started[0] = nudge_started
-        history = [
-            {"role": "user", "content": prompt},
+        history = (talk or [{"role": "user", "content": prompt}]) + [
             {"role": "assistant", "content": text},
-            {"role": "user", "content": JSON_NUDGE},
+            {"role": "user", "content": (JSON_NUDGE if repo is None else TOOLS_JSON_NUDGE)
+             + (f' Its top-level key is "{json_key}".' if json_key else "")},
         ]
         try:
-            text2, meta2 = call_messages(
-                args.base_url, model, prompt, args.max_tokens, effort, nudge_timeout, args.api_key,
-                quota_skip=quota_skip, messages=history,
-            )
+            if repo is None:
+                text2, meta2 = call_messages(
+                    args.base_url, model, prompt, args.max_tokens, effort, nudge_timeout, args.api_key,
+                    quota_skip=quota_skip, messages=history,
+                )
+            else:
+                text2, meta2 = converse(
+                    args, repo, model, effort, nudge_timeout, history, quota_skip=quota_skip, on_request=mark_request,
+                )
         except TransientError:
             # Quota (skip / wait out the window) and paced retries are the
             # outer handlers' business; they keep the window on record.
@@ -497,11 +627,9 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
             meta.attempt(model, attempt, "nudge_failed", nudge_started, http_status=exc.http_status, error=_clip_error(exc))
             return None
         merged = dict(meta2)
-        usage = {}
-        for key in set((response_meta.get("usage") or {}).keys()) | set((meta2.get("usage") or {}).keys()):
-            usage[key] = int((response_meta.get("usage") or {}).get(key) or 0) + int((meta2.get("usage") or {}).get(key) or 0)
+        usage = _add_usage(_add_usage({}, response_meta.get("usage")), meta2.get("usage"))
         merged["usage"] = usage
-        if has_json_object(text2):
+        if has_json_object(text2, json_key):
             meta.attempt(model, attempt, "succeeded_after_nudge", nudge_started, http_status=meta2.get("http_status"))
             meta.succeeded(model, merged)
             meta.record["nudged"] = True
@@ -552,16 +680,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
             started = time.monotonic()
             request_started[0] = started
             try:
-                text, response_meta = call_messages(
-                    args.base_url,
-                    model,
-                    prompt,
-                    args.max_tokens,
-                    args.effort,
-                    attempt_timeout,
-                    args.api_key,
-                    quota_skip=quota_skip,
-                )
+                text, response_meta = ask(model, args.effort, attempt_timeout)
                 text = deliver(model, attempt, text, response_meta, args.effort, started, fallback_pending)
                 if text is None:
                     break
@@ -614,10 +733,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
                     meta.attempt(model, attempt, "effort_rejected", started, http_status=exc.http_status, error=_clip_error(exc))
                     retry_started = time.monotonic()
                     try:
-                        text, response_meta = call_messages(
-                            args.base_url, model, prompt, args.max_tokens, "",
-                            attempt_timeout, args.api_key, quota_skip=quota_skip,
-                        )
+                        text, response_meta = ask(model, "", attempt_timeout)
                         text = deliver(
                             model, attempt, text, response_meta, "", retry_started, fallback_pending,
                             success_outcome="succeeded_without_effort",
@@ -678,6 +794,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="text",
         help="json: a reply without a JSON object is nudged once on the same model before moving on",
     )
+    parser.add_argument(
+        "--repo-dir",
+        default="",
+        help="give the model read-only tools (read_file, search, list_files) over this git clone; without it the model has none",
+    )
+    parser.add_argument("--json-key", default="", help="with --output-contract json: a top-level key the object must have")
+    parser.add_argument("--repo-commit", default="", help="the commit those tools read (full object id)")
+    parser.add_argument("--max-tool-turns", type=int, default=40, help="turns of tool calls before the model must answer")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per HTTP attempt")
     parser.add_argument("--attempts", type=int, default=2, help="attempts per model on transient errors")
     parser.add_argument("--retry-delay", type=float, default=5, help="base backoff seconds between attempts")
