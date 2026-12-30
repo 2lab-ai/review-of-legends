@@ -161,7 +161,7 @@ class UsualTest(unittest.TestCase):
         self.assertLess(timing.usual(self.past(*small, *large), "o/r", 5_000).high, 320)
 
     def test_the_same_repository_comes_first(self) -> None:
-        rows = [("o/r", 600, 10_000)] * 15 + [("o/other", 6000, 10_000)] * 15
+        rows = [("o/other", 6000, 10_000)] * 15 + [("o/r", 600, 10_000)] * 15
         self.assertEqual(timing.usual(self.past(*rows), "O/R", 10_000).high, 600)
 
     def test_the_fastest_and_the_slowest_fifth_say_nothing(self) -> None:
@@ -301,12 +301,35 @@ class InTheReviewTest(Review):
         self.assertEqual(answers, ["the report has been accepted: call submit_report once more to end the review"])
         self.assertNotIn("security", {row["id"] for row in self.run_row["agents"]})
 
-    def test_the_question_about_the_time_is_among_the_first_of_many(self) -> None:
+    def test_what_is_wrong_with_the_report_comes_first_and_the_time_once_it_stands(self) -> None:
         answers = []
-        with mock.patch.object(orc, "MAX_PROBLEMS_SHOWN", 1):
-            self.long([report([{**KEEP, "line": "x", "title": ""}])],
-                      lambda request: (answers.append(request["messages"][-1]["content"][0]["content"]), [report([KEEP], **self.TIME)])[1])
-        self.assertIn("time_explained is missing", answers[0])
+
+        def then(*step):
+            return lambda request: (answers.append(request["messages"][-1]["content"][0]["content"]), list(step))[1]
+
+        self.assertTrue(self.long([report([{**KEEP, "title": ""}])], then(report([KEEP])), then(report([], **self.TIME))))
+        self.assertNotIn("time_explained", answers[0])
+        self.assertIn("time_explained is missing", answers[1])
+        self.assertIn("The one reviewer followed", self.body)
+
+    def test_words_and_causes_may_come_one_after_the_other(self) -> None:
+        self.assertTrue(self.long([report([KEEP], time_explained=self.TIME["time_explained"])], [report([], time_causes=self.TIME["time_causes"])]))
+        kept = self.run_row["timing"]
+        self.assertEqual((kept["explained"], kept["causes"]), (self.TIME["time_explained"], self.TIME["time_causes"]))
+
+    def test_a_tool_connection_that_breaks_after_the_report_costs_only_the_words(self) -> None:
+        connect, gone = review_session.ReviewSession.connect_orchestrator, []
+
+        def remembered(session, seconds):
+            connection = connect(session, seconds)
+            gone.append(lambda: session.disconnect(connection))
+            return connection
+
+        with mock.patch.object(review_session.ReviewSession, "connect_orchestrator", remembered):
+            self.assertTrue(self.long([report([KEEP])], lambda request: (gone[0](), [report([], **self.TIME)])[1]))
+        self.assertIn("P1 - Address rules are lost on save", self.comments[0]["body"])
+        self.assertNotIn("The one reviewer followed", self.body)
+        self.assertEqual(len(self.lead_requests), 4, "no model starts over")
 
     def test_the_account_is_complete_before_github_is_asked_to_take_the_review(self) -> None:
         self.lead = [[("diff", {})], [call("correctness")], [report([KEEP], **self.TIME)]]
@@ -412,7 +435,7 @@ class InTheReviewTest(Review):
         free = svc.MAX_REVIEW_BODY_CHARS - len(body(""))
         without_table = body("x" * (free + table // 2))
         self.assertIn("### How long this took", without_table)
-        self.assertNotIn("Every participant", without_table)
+        self.assertNotIn("The participants: time", without_table)
         full = body("x" * (free + table + section // 2))
         self.assertNotIn("### How long this took", full)
         for text in (without_table, full):

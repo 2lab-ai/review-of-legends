@@ -385,12 +385,12 @@ async function loadRun(runId, { silent = false } = {}) {
       if (run && model.loaded && findRun(model.runs, runId)) model.runs = upsertRun(model.runs, run);
     }
   } catch (error) {
-    if (state.detail.runId !== runId) return;
+    if (state.detail.runId !== runId || read !== detailReads) return;
     handleError(error, (described) => {
       state.detail.error = described;
     });
   } finally {
-    if (state.detail.runId === runId) state.detail.loading = false;
+    if (state.detail.runId === runId && read === detailReads) state.detail.loading = false;
     render();
   }
 }

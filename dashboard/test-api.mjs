@@ -284,14 +284,21 @@ describe('coalescing', () => {
         return new Promise((r) => { resolve = r; });
       },
     });
-    const a = api.runs({ status: 'failed' });
-    const b = api.runs({ status: 'failed' });
+    const a = api.usage();
+    const b = api.usage();
     assert.equal(calls, 1);
-    resolve(jsonResponse(200, { runs: [], next_offset: null }));
+    resolve(jsonResponse(200, {}));
     await Promise.all([a, b]);
     // Once settled the entry is released, so a later refresh really refetches.
-    api.runs({ status: 'failed' });
+    api.usage();
     assert.equal(calls, 2);
+  });
+
+  it('reads the attempts anew for each caller: an answer on its way may be older than the event the read is for', async () => {
+    const { calls, fetchImpl } = recorder(() => jsonResponse(200, { runs: [], next_offset: null }));
+    const api = new ApiClient({ fetchImpl });
+    await Promise.all([api.runs({ status: 'failed' }), api.runs({ status: 'failed' }), api.run('r1'), api.run('r1')]);
+    assert.equal(calls.length, 4);
   });
 
   it('does not share different URLs', async () => {

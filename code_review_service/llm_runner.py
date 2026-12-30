@@ -613,7 +613,12 @@ def converse(
             elif spent and use.get("name") != final:
                 result, failed = (FINAL_TOOL_ONLY.format(name=final) if final else TOOLS_SPENT), True
             else:
-                result, failed = tools.call(use.get("name"), use.get("input"), left())
+                try:
+                    result, failed = tools.call(use.get("name"), use.get("input"), left())
+                except RunnerError:
+                    if kept is None:
+                        raise
+                    return kept[:2]  # the report stands: nobody writes it anew for a word about its time
                 if final and use.get("name") == final and not failed:
                     response_meta["tool_calls"] = tools.calls
                     return result, response_meta

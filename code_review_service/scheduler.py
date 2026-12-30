@@ -75,6 +75,8 @@ RETRY = "retry"
 RATE_LIMIT_FLOOR = 300
 # A pull request that waits this long gets a comment with its place in the queue.
 QUEUE_NOTE_AFTER_SECONDS = 45.0
+# Such comments written with one watch; the others follow with the next ones.
+QUEUE_NOTES_PER_WATCH = 5
 # How often the outbox of notifications is looked at.
 NOTICE_POLL_SECONDS = 10.0
 # How often an idle thread re-checks the pause sentinel and a busy lock.
@@ -1622,14 +1624,15 @@ class ReviewScheduler:
             if self._paused or self._stopping or self._noting or not self._in_flight:
                 return
             queue = sorted((job for job in self._queue.values() if self._waits_locked(job)), key=Job.rank)
-            waiting = [(ahead, job) for ahead, job in enumerate(queue)
+            waiting = [(ahead, job, job.head) for ahead, job in enumerate(queue)
                        if now - job.queued_at >= QUEUE_NOTE_AFTER_SECONDS and self._queue_noted.get(job.key) != job.head]
-            if not waiting:
+            waiting = waiting[:QUEUE_NOTES_PER_WATCH]
+            if not waiting or self._monotonic() < self._mentions_resume_at:  # GitHub said to write less
                 return
             running = list(self._in_flight.items())
             self._noting = True
-            for _, job in waiting:
-                self._queue_noted[job.key] = job.head  # also when it fails: best effort, and never twice
+            for _, job, head in waiting:
+                self._queue_noted[job.key] = head  # also when it fails: best effort, and never twice
         try:
             threading.Thread(
                 target=self._write_queue_notes, args=(queue, running, waiting, now), name="queue-notes", daemon=True).start()
@@ -1641,28 +1644,34 @@ class ReviewScheduler:
         """Whether ``job`` still waits for its review: a job may outlive its reason, as when a retry of the head was posted."""
         return self._queue.get(job.key) is job and job.key not in self._in_flight and not self._stale_reason(job)
 
-    def _waits(self, job: Job) -> bool:
+    def _waits(self, job: Job, head: str) -> bool:
         with self._cond:
-            return self._waits_locked(job)
+            return job.head == head and self._waits_locked(job) and svc.progress_comment_enabled(self.config)
 
-    def _write_queue_notes(self, queue: List[Job], running: List[Tuple[Key, str]], waiting: List[Tuple[int, Job]], now: float) -> None:
+    def _write_queue_notes(self, queue: List[Job], running: List[Tuple[Key, str]], waiting: List[Tuple[int, Job, str]], now: float) -> None:
         marker = self.config.get("progress_marker", svc.PROGRESS_MARKER)
         where = timing.zone(self.config.get("display_time_zone"))
         written_at = dt.datetime.fromtimestamp(now, dt.timezone.utc)
         try:
             begins = self._expected_starts(queue, running, now)
-            for ahead, job in waiting:
+            for number, (ahead, job, head) in enumerate(waiting):
                 try:
                     client = self._client_factory(job.repo)
                     current = client.get_pr(job.number)
-                    if current.get("state") != "open" or (current.get("head") or {}).get("sha") != job.head:
+                    if current.get("state") != "open" or svc.is_draft(current) or (current.get("head") or {}).get("sha") != head:
                         continue  # the queue does not know yet: this comment may be about a newer commit already
                     lines = timing.queue_lines(self._language_of(job.pr), written_at, ahead, len(running), begins.get(job.key), where)
-                    client.upsert_issue_comment(
-                        job.number, marker, "\n".join([marker, "", "## Auto Review Queued", "", *lines]), unless=lambda: not self._waits(job))
+                    with svc.comment_turn(job.repo, job.number):  # a review that starts now writes after this, and finds it
+                        client.upsert_issue_comment(
+                            job.number, marker, "\n".join([marker, "", "## Auto Review Queued", "", *lines]),
+                            unless=lambda: not self._waits(job, head))
                 except Exception as exc:  # noqa: BLE001 - only a comment
                     _log("%s pr #%d: WARNING writing its place in the queue failed: %s" % (job.repo, job.number, exc))
                     if _rate_limit_refusal(exc):
+                        self._mentions_resume_at = self._monotonic() + self.slow_interval
+                        with self._cond:
+                            for _, left, _ in waiting[number + 1:]:
+                                self._queue_noted.pop(left.key, None)  # not tried: with a later watch
                         return
         except Exception as exc:  # noqa: BLE001 - see above
             _log("WARNING telling the pull requests that wait failed: %s" % (exc,))

@@ -272,6 +272,15 @@ describe('events applied to runs', () => {
     assert.equal(lastEventId([]), 0);
   });
 
+  it('an event from before the end does not start an attempt again, however late it comes', () => {
+    const ended = { id: 'r1', status: 'succeeded', updated_at: '2026-12-30T10:00:05+00:00', timing: { total: 900 } };
+    const late = { id: 7, run_id: 'r1', kind: 'run_updated', created_at: '2026-12-30T10:00:04+00:00', payload: { status: 'running', timing: { total: 880, running: true } } };
+    assert.deepEqual(applyEventsSince(ended, [late], 0), ended);
+    assert.deepEqual(applyRunChange([ended], 'history', runChangeFromEvent(late)).runs, [ended]);
+    const words = { ...late, payload: { status: 'succeeded', timing: { total: 901 } } };
+    assert.equal(applyEventsSince(ended, [words], 0).timing.total, 901);
+  });
+
   it('carries the kept agent ids on run_updated so the retry buttons switch live', () => {
     const change = runChangeFromEvent({
       id: 13,

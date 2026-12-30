@@ -214,6 +214,28 @@ class QueueNotesTest(SchedulerTestCase):
         self.refuse[2] = 429
         self.assertEqual(self.told(tick=True), [])
         self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1, "nobody else is tried")
+        self.now += 30
+        self.assertEqual(self.told(tick=True), [], "GitHub said to write less")
+        self.now += self.scheduler.slow_interval
+        self.assertEqual(self.told(tick=True), [3], "and who was not tried is not forgotten")
+
+    def test_a_long_queue_is_told_in_parts(self) -> None:
+        self.waiting(*range(2, 9))
+        self.assertEqual(self.told(tick=True), [2, 3, 4, 5, 6])
+        self.assertEqual(self.told(tick=True), [2, 3, 4, 5, 6, 7, 8])
+
+    def test_what_changed_while_the_comments_were_read_stops_the_note(self) -> None:
+        self.waiting(2, 3, 4)
+        turns = []
+
+        def push() -> None:
+            turns.append(svc.comment_turn(REPO, 2).locked())
+            self.scheduler._queue[(REPO, 2)].head = "e" * 40
+
+        self.before[2] = push
+        self.before[4] = lambda: self.scheduler.config.update(progress_comment={"enabled": False})
+        self.assertEqual(self.told(tick=True), [3])
+        self.assertEqual(turns, [True], "a review that starts now waits until this is written, and finds the comment")
 
     def test_nothing_is_written_after_github_refused_a_command(self) -> None:
         self.waiting(2)
@@ -231,9 +253,10 @@ class QueueNotesTest(SchedulerTestCase):
 
     def test_a_comment_about_another_commit_is_left_alone(self) -> None:
         """The author went back to a commit that was reviewed: the queue learns of it later."""
-        self.waiting(2, 3)
+        self.waiting(2, 3, 4)
         self.listing.live[(REPO, 2)] = pr(2, "e" * 40)
         self.listing.live[(REPO, 3)] = {**pr(3, "%040d" % 3), "state": "closed"}
+        self.listing.live[(REPO, 4)] = pr(4, "%040d" % 4, draft=True)
         self.scheduler._note_waiting()
         self.assertEqual(self.told(), [])
 
@@ -345,6 +368,40 @@ class InTheReviewTest(Review):
         with mock.patch.object(svc, "update_progress_comment", side_effect=TimeoutError("The read operation timed out")):
             self.assertTrue(self.review())
         self.assertEqual(self.run_row["status"], "succeeded")
+
+    def test_the_last_word_is_said_again_when_github_did_not_take_it(self) -> None:
+        self.lead_once()
+        original, failed = svc.update_progress_comment, []
+
+        def fails_once(client, config, pr, head, entries, phase, *args, **kwargs):
+            if phase == "Complete" and not failed:
+                failed.append(phase)
+                raise svc.ServiceError("502")
+            original(client, config, pr, head, entries, phase, *args, **kwargs)
+
+        with mock.patch.object(svc, "update_progress_comment", fails_once), mock.patch.object(svc, "LAST_WORD_RETRY_SECONDS", 0):
+            self.assertTrue(self.review())
+        self.assertEqual(failed, ["Complete"])
+        self.assertIn("**Phase:** Complete", self.client.progress_bodies[-1])
+
+    def test_a_review_is_posted_while_a_comment_hangs(self) -> None:
+        self.known(0.2)
+        self.lead = [[("diff", {})], [call("correctness")], lambda request: (reading.wait(10), [report([KEEP])])[1]]
+        reading, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        original = svc.try_update_progress_comment
+
+        def hangs(*args, unless=None, **kwargs):
+            if unless is None:
+                return original(*args, **kwargs)
+            reading.set()  # the overdue note, on a connection that hardly moves
+            return go_on.wait(20)
+
+        with mock.patch.object(svc, "try_update_progress_comment", hangs), mock.patch.object(svc, "COMMENT_WAIT_SECONDS", 0.1):
+            self.assertTrue(self.review(mentions={"default_reply_language": "en"}))
+        self.assertFalse(go_on.is_set())
+        self.assertTrue(any("left out: Posting PR review" in line for line in self.logged))
+        self.assertIn("**Phase:** Complete", self.client.progress_bodies[-1], "its last word is written all the same")
 
     def test_the_end_does_not_wait_for_a_comment_that_never_ends(self) -> None:
         self.known(0.2)

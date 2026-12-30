@@ -249,6 +249,15 @@ STATE_LOCK = threading.RLock()
 OVERDUE_NOTE_SECONDS = 180.0
 #: How long the end of an attempt waits for a comment that is being written.
 COMMENT_WAIT_SECONDS = 60.0
+#: Before the second try to write how an attempt ended: nothing corrects that comment later.
+LAST_WORD_RETRY_SECONDS = 5.0
+_comment_turns: dict[tuple[str, int], threading.Lock] = {}
+
+
+def comment_turn(repo: str, number: int) -> threading.Lock:
+    """Who holds it writes the live comment of this pull request: two that find none at the same time would post two."""
+    with STATE_LOCK:
+        return _comment_turns.setdefault((repo.lower(), int(number)), threading.Lock())
 
 #: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
 RUNNING = timing.Running()
@@ -5282,9 +5291,10 @@ def try_update_progress_comment(
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
     unless: Callable[[], bool] | None = None,
-) -> None:
+) -> bool:
+    """Whether the comment says it now, or needs not."""
     if dry_run or not progress_comment_enabled(config):
-        return
+        return True
     try:
         update_progress_comment(
             client,
@@ -5301,8 +5311,10 @@ def try_update_progress_comment(
             schedule=schedule,
             unless=unless,
         )
+        return True
     except Exception as exc:  # noqa: BLE001 - only a comment: whatever breaks here must not count as a failed attempt
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
+        return False
 
 
 def parse_agent_json(raw: str) -> dict[str, Any]:
@@ -8006,7 +8018,8 @@ def review_pr(
     }}
     summary_meta: dict[str, Any] = {}
     visual_meta: dict[str, Any] = {}
-    progress_lock = threading.Lock()  # the reviewers' threads, this one and the overdue one all write the comment
+    # The reviewers' threads, this one, the overdue one and the queue's all write the comment.
+    progress_lock = comment_turn(client.repo, number)
     shown = {"phase": "", "note": ""}
     alone: dict[str, float] = {}  # who works while no reviewer does, and since when
     ended = threading.Event()  # nothing writes the comment any more
@@ -8016,16 +8029,26 @@ def review_pr(
         if over:
             ended.set()  # first: an overdue note on its way is not written any more, and the lock comes free
             recorder.open_comment = None
-        with progress_lock:
+        # Not for longer: one writer on a connection that hardly moves must not hold up the review. Only its last word is
+        # written all the same.
+        turn = progress_lock.acquire(timeout=COMMENT_WAIT_SECONDS)
+        try:
             shown.update(phase=phase, note=note)
-            show_progress(phase, note, over)
+            if not turn and not over:
+                log(f"{client.repo} pr #{number}: the progress comment is still being written; left out: {phase}")
+            elif not show_progress(phase, note, over) and over:
+                time.sleep(LAST_WORD_RETRY_SECONDS)
+                show_progress(phase, note, over)
+        finally:
+            if turn:
+                progress_lock.release()
 
-    def show_progress(phase: str, note: str, over: bool, unless: Callable[[], bool] | None = None) -> None:
+    def show_progress(phase: str, note: str, over: bool, unless: Callable[[], bool] | None = None) -> bool:
         now = dt.datetime.now(dt.timezone.utc)
         # The orchestrator waits for the reviewers it called: it is at work only without them.
         working = (session.at_work() if session is not None else []) or [
             (name, time.monotonic() - since) for name, since in list(alone.items())]
-        try_update_progress_comment(
+        return try_update_progress_comment(
             client,
             config,
             pr,
@@ -8135,8 +8158,11 @@ def review_pr(
                     required_status("pending", f"done about {done}; required reviewers running: {', '.join(required_ids)}")
                 progress("Fetching the change")
                 if recorder.open_comment is not None:
-                    threading.Thread(target=still_running, args=(max(usual_time.high - timeline.total(), 0.0) + 1,), daemon=True,
-                                     name=f"overdue-{number}").start()
+                    try:
+                        threading.Thread(target=still_running, args=(max(usual_time.high - timeline.total(), 0.0) + 1,), daemon=True,
+                                         name=f"overdue-{number}").start()
+                    except RuntimeError as exc:  # no thread left: the review goes on without that note
+                        log(f"{client.repo} pr #{number}: WARNING nobody will say when it takes longer than usual: {exc}")
             recorder.timing(time_account())  # so far: the dashboard shows when it should be done
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
@@ -8363,6 +8389,8 @@ def review_pr(
                 started = [run.name for run in runs if run.result is None]
                 for run in runs:
                     show_run(run)
+                if orchestrator.ID in alone and not session.at_work():
+                    alone[orchestrator.ID] = time.monotonic()  # it goes on now: while they worked, it waited
                 if started:
                     log(f"{repo} pr #{number}: the orchestrator calls {', '.join(started)}")
                     log(f"{repo} pr #{number}: running {sum(1 for run in session.runs if not run.reused)} agents")

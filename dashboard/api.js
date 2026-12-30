@@ -3,7 +3,7 @@
  * Two coalescing mechanisms, because the event stream can fire far faster than
  * the API should be polled:
  *   - identical in-flight GETs share one promise (a burst of events that all want
- *     the same page produces one request),
+ *     the same page produces one request), except those of the attempts, see `run`,
  *   - `createCoalescer` collapses a burst of refresh requests into one trailing
  *     call and never runs two overlapping refreshes.
  *
@@ -150,7 +150,8 @@ export class ApiClient {
     if (repo) params.set('repo', repo);
     params.set('limit', String(Math.min(Math.max(1, limit), MAX_PAGE)));
     params.set('offset', String(Math.max(0, offset)));
-    return this.get(`/api/runs?${params.toString()}`);
+    // Not deduplicated either (see `run`): who reads knows which events came before its own read.
+    return this.request(`/api/runs?${params.toString()}`);
   }
 
   /** Not deduplicated: an answer that is on its way already may be older than the event this read is for. */

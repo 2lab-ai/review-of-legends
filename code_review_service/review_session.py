@@ -153,7 +153,6 @@ class ReviewSession:
         self._batches = 0
         self._told_unread = False
         self._told_failed = False
-        self._told_time = False
         self._asks_time = False  # the report stands; one more call may say where its time went
         self._closed = False
         self.timeline = timeline or timing.Timeline()
@@ -604,22 +603,17 @@ class ReviewSession:
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
                     "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
                     "not finish"]
-            explained, unclear = timing.check(args, self.measured())
-            if explained.text or explained.causes:
-                self.explained = explained
+            unclear = self._take_explanation(args)
             # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
             if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):
                 self.repairs += 1
-                if unclear and not self._told_time:
-                    self._told_time = True
-                    problems = unclear + problems  # first: only so many are shown
                 return orchestrator.repair_message(problems), True
             if problems:
                 self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])
             self.report = report
-            if unclear and not self._told_time:
+            if unclear:
                 # The report stands from here on, whatever becomes of this question.
-                self._told_time = self._asks_time = True
+                self._asks_time = True
                 return (
                     "The report is accepted and does not change any more. One thing before you end: say where its time went. "
                     f"Call {orchestrator.SUBMIT_REPORT} once more with time_explained and time_causes; everything else in that "
@@ -631,10 +625,14 @@ class ReviewSession:
         """A call after the accepted report: at most the words about its time are taken from it."""
         if self._asks_time:
             self._asks_time = False
-            explained, _ = timing.check(args, self.measured())
-            if explained.text or explained.causes:
-                self.explained = explained
+            self._take_explanation(args)
         return "accepted", False
+
+    def _take_explanation(self, args: Dict[str, Any]) -> List[str]:
+        """Keep what these arguments say about the time, beside what an earlier call said; what is still missing."""
+        found, unclear = timing.check(args, self.measured())
+        self.explained = timing.Explanation(found.text or self.explained.text, found.causes or self.explained.causes)
+        return unclear
 
     def _opened(self) -> bool:
         return self._own_reader.opened > 0 or any(run.opened for run in self.runs)

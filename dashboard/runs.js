@@ -227,6 +227,12 @@ export function isRetryEvent(event) {
   );
 }
 
+/** An attempt that has ended never runs again: an event that says so left before the end, however late it comes. */
+function patched(run, patch) {
+  const late = patch.status === 'running' && typeof run.status === 'string' && run.status !== 'running';
+  return late ? run : { ...run, ...patch };
+}
+
 /** Apply a run change to a list, keeping bucket membership honest: an attempt
  *  that leaves a bucket (running -> failed) is dropped from it instead of
  *  lingering as a stale row. */
@@ -240,7 +246,7 @@ export function applyRunChange(runs, bucket, change) {
     return { runs: upsertRun(runs, { ...(current || {}), ...change.run }), missing: false };
   }
   if (!current) return { runs: runs || [], missing: true };
-  const updated = { ...current, ...change.patch };
+  const updated = patched(current, change.patch);
   if (!bucketAccepts(bucket, updated)) {
     return { runs: removeRun(runs, change.runId), missing: false };
   }
@@ -259,7 +265,7 @@ export function applyEventsSince(run, buffer, seen) {
   return eventsForRun(buffer, run.id)
     .filter((event) => event.id > seen)
     .map(runChangeFromEvent)
-    .reduce((row, change) => (change && change.kind === 'patch' ? { ...row, ...change.patch } : row), run);
+    .reduce((row, change) => (change && change.kind === 'patch' ? patched(row, change.patch) : row), run);
 }
 
 /** Bounded ring buffer for the live trail. Duplicate ids (a replay after
