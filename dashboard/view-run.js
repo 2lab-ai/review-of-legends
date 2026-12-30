@@ -13,12 +13,14 @@
  *     the attempt status and the agent fractions are separate lines.
  */
 
-import { cell, domId, el, field, headerCell, statusChip } from './dom.js';
+import { cell, domId, el, field, headerCell, statusChip, ticking } from './dom.js';
 import { failureDetail, hopFacts, omittedNote } from './attempts.js';
 import {
   agentProgress,
   agentStatusLabel,
   durationBetween,
+  expectedFinish,
+  formatDurationSeconds,
   formatTimestamp,
   prLabel,
   relativeTime,
@@ -332,6 +334,73 @@ function failureDetails(agent, runId) {
   ]);
 }
 
+/** Every model that worked on the attempt, the longest first after the orchestrator: how long it was with the
+ *  model, opened code, or waited for a slot or for the reviewers it had called. */
+function participantsTable(people, unlisted = 0) {
+  if (!Array.isArray(people) || people.length === 0) return null;
+  const time = (label, seconds) => cell(label, [
+    el('span', { class: 'mono', text: seconds > 0 ? formatDurationSeconds(seconds) : '—' }),
+  ], { mono: true });
+  return el('details', { class: 'why', id: 'time-participants' }, [
+    el('summary', { text: unlisted > 0 ? `The ${people.length} participants that took the longest, of ${people.length + unlisted}` : `Every participant (${people.length})` }),
+    el('div', { class: 'tablewrap', tabindex: '0', role: 'region', 'aria-label': 'Time per participant' }, [
+      el('table', { class: 'table' }, [
+        el('caption', { class: 'sr-only', text: 'Time per participant' }),
+        el('thead', {}, [el('tr', {}, [
+          headerCell('Who'), ...['Time', 'With the model', 'Opening code', 'Waited for reviewers', 'Waited for a slot', 'Tool calls', 'Tokens']
+            .map((label) => headerCell(label, { mono: true })),
+        ])]),
+        el('tbody', {}, people.map((person) => el('tr', { class: 'row' }, [
+          cell('Who', [el('span', { text: person.name })]),
+          time('Time', person.seconds),
+          time('With the model', person.model_seconds),
+          time('Opening code', person.tools),
+          time('Waited for reviewers', person.others),
+          time('Waited for a slot', person.waited),
+          cell('Tool calls', [el('span', { class: 'mono', text: String(person.calls) })], { mono: true }),
+          cell('Tokens', [el('span', { class: 'mono', text: formatTokens(person) || '—' })], { mono: true }),
+        ]))),
+      ]),
+    ]),
+  ]);
+}
+
+/** Where the time of the attempt went: the orchestrator's words, one bar per phase and the participants; for a
+ *  running one, when it should be done. Attempts from before the time account have none. */
+export function timeSection(run) {
+  const timing = run && run.timing && typeof run.timing === 'object' ? run.timing : null;
+  if (!timing || typeof timing.total !== 'number') return null;
+  const phases = Array.isArray(timing.phases) ? timing.phases : [];
+  const most = Math.max(...phases.map((phase) => phase.seconds), 1);
+  const usual = timing.usual ? `usually ${formatDurationSeconds(timing.usual.low)} to ${formatDurationSeconds(timing.usual.high)}` : null;
+  return el('section', { class: 'panel__section', 'aria-labelledby': 'time-heading' }, [
+    el('h2', { class: 'section__heading', id: 'time-heading', text: 'Where the time went' }),
+    el('p', { class: 'tablenote' }, [
+      run.status === 'running'
+        ? ticking(() => expectedFinish(run) || 'still running')
+        : el('span', { text: timing.running ? 'ended before its time was measured' : `took ${formatDurationSeconds(timing.total)}` }),
+      usual ? el('span', { text: usual }) : null,
+      typeof timing.queued === 'number' ? el('span', { text: `waited ${formatDurationSeconds(timing.queued)} before it started` }) : null,
+    ]),
+    timing.explained ? el('p', { text: timing.explained }) : null,
+    (timing.causes || []).length > 0
+      ? el('ul', {}, timing.causes.map((cause) => el('li', { text: `${cause.who}: ${cause.why}` })))
+      : null,
+    el('div', { class: 'tablewrap' }, [
+      el('table', { class: 'table' }, [
+        el('caption', { class: 'sr-only', text: 'Time per phase' }),
+        el('thead', {}, [el('tr', {}, [headerCell('Phase'), headerCell('Time', { mono: true }), headerCell('Share')])]),
+        el('tbody', {}, phases.map((phase) => el('tr', { class: 'row' }, [
+          cell('Phase', [el('span', { text: phase.label })]),
+          cell('Time', [el('span', { class: 'mono', text: formatDurationSeconds(phase.seconds) })], { mono: true }),
+          cell('Share', [el('progress', { max: String(most), value: String(phase.seconds), 'aria-label': `${phase.label}, share of the longest phase` })], { wide: true }),
+        ]))),
+      ]),
+    ]),
+    participantsTable(timing.participants, timing.unlisted),
+  ]);
+}
+
 function agentsTable(run) {
   const agents = Array.isArray(run.agents) ? run.agents : [];
   const progress = agentProgress(run);
@@ -466,6 +535,7 @@ export function renderRunDetail({
         el('button', { class: 'button', type: 'button', text: 'Reload attempt', on: { click: onReload } }),
       ])
       : null,
+    timeSection(run),
     agentsTable(run),
     eventTrail({ events, sessionStartedAt, streamPhase }),
     loading ? el('p', { class: 'loading', role: 'status', text: 'Refreshing attempt...' }) : null,

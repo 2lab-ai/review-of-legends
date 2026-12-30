@@ -63,11 +63,15 @@ from starlette.routing import Route
 
 from . import approver
 from . import contributors
+from . import made_reviewers
 from . import dashboard_auth
 from . import mentions
+from . import notify
 from . import orchestrator
+from . import repo_memory
 from . import review_limits
 from . import service as svc
+from . import timing
 from . import ui_diff
 from .dashboard_store import (
     ADMINS_SETTING,
@@ -148,6 +152,8 @@ RUN_FIELDS = (
     # Ids of the agents whose results a failed attempt kept: what a "failed
     # agents" retry reuses. The results themselves never reach the browser.
     "reusable_agents",
+    # Where the time of the attempt went (timing.record), numbers and the orchestrator's words.
+    "timing",
 )
 RUN_TEXT_FIELDS = ("title", "stage", "error")
 RUN_INT_FIELDS = ("pr", "successful_agents", "total_agents")
@@ -289,6 +295,8 @@ EVENT_PAYLOAD_FIELDS = (
     "scope",
     "kind",
     "reusable_agents",
+    "timing",
+    "updated_at",
     # author_updated / feedback_added (PR authors' own settings): who, never what.
     "login",
     "feedback_id",
@@ -465,6 +473,44 @@ def project_agents(entries: Any) -> List[Dict[str, Any]]:
     return projected
 
 
+def _seconds(value: Any) -> Optional[float]:
+    number = _finite_number(value)
+    return None if number is None or number < 0 else round(float(number), 1)
+
+
+def project_timing(value: Any) -> Optional[Dict[str, Any]]:
+    """The time account of an attempt: known phases and scalars only; None for an attempt without one."""
+    if not isinstance(value, dict) or _seconds(value.get("total")) is None:
+        return None
+    phases = value.get("phases") if isinstance(value.get("phases"), dict) else {}
+    expected = value.get("usual") if isinstance(value.get("usual"), dict) else {}
+    people = [item for item in value.get("participants") or [] if isinstance(item, dict)][: timing.MAX_PARTICIPANTS]
+    causes = [item for item in value.get("causes") or [] if isinstance(item, dict)][: timing.MAX_CAUSES]
+    return {
+        "total": _seconds(value.get("total")),
+        "running": value.get("running") is True,  # measured while it ran: the total is not how long it took
+        "queued": _seconds(value.get("queued")),
+        "usual": {key: _seconds(expected.get(key)) for key in ("low", "middle", "high")} if expected else None,
+        "phases": [
+            {"id": phase, "label": label, "seconds": _seconds(phases[phase])}
+            for phase, label in timing.PHASES.items() if _seconds(phases.get(phase)) is not None
+        ],
+        "participants": [{
+            "name": sanitize_text(item.get("name", ""), 64),
+            **{key: _seconds(item.get(key)) or 0.0 for key in ("seconds", "waited", "tools", "others", "model_seconds")},
+            "calls": sum(count for count in (item.get("calls") or {}).values() if isinstance(count, int)),
+            **{key: _optional_int(item.get(key)) for key in timing.TOKENS},
+        } for item in people],
+        "unlisted": _optional_int(value.get("unlisted")) or 0,
+        "cut": value.get("cut") is True,  # an event without the participants: the attempt itself has them
+        "explained": sanitize_text(value.get("explained") or "", timing.MAX_EXPLAINED_CHARS),
+        "causes": [{
+            "who": timing.PHASES.get(str(item.get("who")), sanitize_text(item.get("who", ""), 64)),
+            "why": sanitize_text(item.get("why", ""), timing.MAX_CAUSE_CHARS),
+        } for item in causes],
+    }
+
+
 def project_agent_ids(value: Any) -> List[str]:
     """A bounded list of agent ids (the agents a retry can reuse); anything else is dropped."""
     if not isinstance(value, list):
@@ -583,6 +629,8 @@ def project_run(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             projected[field] = project_llm(value)
         elif field == "reusable_agents":
             projected[field] = project_agent_ids(value)
+        elif field == "timing":
+            projected[field] = project_timing(value)
         elif field in RUN_TEXT_FIELDS:
             projected[field] = sanitize_text(value)
         elif field in RUN_INT_FIELDS:
@@ -643,6 +691,8 @@ def project_event(row: Dict[str, Any]) -> Dict[str, Any]:
                 projected_payload[field] = project_retry_kind(value)
             elif field == "reusable_agents":
                 projected_payload[field] = project_agent_ids(value)
+            elif field == "timing":
+                projected_payload[field] = project_timing(value)
             elif field in ("pr", "successful_agents", "total_agents", "feedback_id"):
                 projected_payload[field] = _optional_int(value)
             else:
@@ -2963,6 +3013,147 @@ def create_app(
         )
         return _json({"code": code, "expires_at": expires_at, "github_login": github_login})
 
+    # ---------------------------------------------------------- notifications
+    # How people are told about their reviews (notify.py). Everybody chooses for the GitHub
+    # accounts that belong to the address they signed in with, and for nobody else. Where a
+    # message goes is said by the config or proved with a code; an admin only looks at it here.
+    # An account is named by its number: a login can be somebody else's tomorrow.
+
+    async def _notifications() -> Tuple[Dict[str, Any], Dict[int, notify.Person], bool]:
+        """The config, everybody known, and whether Slack is set up."""
+        try:
+            config = await current_config()
+            known = await run_in_threadpool(notify.everyone, config, require_store())
+        except (svc.ServiceError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail=sanitize_text(f"the notification settings cannot be read: {exc}", 300)) from None
+        return config, known, await run_in_threadpool(notify.slack_ready, config, paths["config_path"].parent)
+
+    async def get_notifications(request: Request) -> Response:
+        session = await require_session(request)
+        config, known, ready = await _notifications()
+        last = await run_in_threadpool(require_store().last_notices)
+        address = str(session.get("email") or "").strip().lower()
+
+        def row(person: notify.Person) -> Dict[str, Any]:
+            sent = last.get(person.user_id)
+            return {
+                "id": person.user_id,
+                "login": person.login,  # checked where it came in (notify.LOGIN, the store): nothing in it to hide
+                "channels": None if person.channels is None else list(person.channels),
+                "events": list(notify.DEFAULT_EVENTS if person.events is None else person.events),
+                "reached_on": list(person.reached_on(ready)),
+                "slack_by": "member id" if person.slack_id else "address" if person.emails else None,
+                "last": None if sent is None else {
+                    **{key: sanitize_text(sent[key], 300) for key in ("event", "channel", "status", "error", "repo", "updated_at")},
+                    "pr": _optional_int(sent["pr"])},
+            }
+
+        people = sorted(known.values(), key=lambda person: person.login.lower())
+        return _json({
+            # Without a store of its own the daemon sends nothing, whatever is put into this one.
+            "enabled": notify.settings(config)["enabled"] and dashboard_execution.dashboard_configured(config), "slack_ready": ready,
+            "mine": [row(person) for person in people if address in person.emails],
+            "people": [row(person) for person in people] if session.get("role") == dashboard_auth.ADMIN_ROLE else None,
+        })
+
+    async def _own_account(request: Request) -> Tuple[Dict[str, Any], notify.Person, bool]:
+        """The config, the person of the path and whether Slack is set up; 403 for an account that is not theirs."""
+        session = await require_session(request)
+        require_mutation_guards(request, session)
+        config, known, ready = await _notifications()
+        person = known.get(request.path_params["user_id"])
+        if person is None or str(session.get("email") or "").strip().lower() not in person.emails:
+            raise HTTPException(status_code=403, detail="this GitHub account is not linked to the address you signed in with")
+        return config, person, ready
+
+    # Both answer only that it is done; the page reads again what applies now. A read that fails must not
+    # look like a change that was refused.
+
+    async def put_notifications(request: Request) -> Response:
+        _, person, _ = await _own_account(request)
+        try:
+            fields = notify.check_choice(await _read_json_object(request))
+            saved = await run_in_threadpool(lambda: require_store().set_notify_choice(person.user_id, person.login, fields))
+        except ValueError as exc:
+            raise _bad_request(sanitize_text(str(exc), 300)) from None
+        if not saved:
+            raise HTTPException(status_code=409, detail="a newer choice of yours already applies")
+        return _json({"saved": True})
+
+    async def test_notification(request: Request) -> Response:
+        """Queue a test message to one's own Slack account; the daemon sends it like any other."""
+        config, person, ready = await _own_account(request)
+        if not notify.settings(config)["enabled"] or not dashboard_execution.dashboard_configured(config):
+            raise HTTPException(status_code=409, detail="notifications are switched off in the service config")
+        if not ready:
+            raise HTTPException(status_code=409, detail="Slack is not connected to this service yet")
+        store = require_store()
+        row = await run_in_threadpool(store.get_pr_author, person.login) or {}
+        language = mentions.welcome_language(mentions.stored_language(row.get("lang")), config)
+        text = notify.message(notify.TEST, notify.SLACK, language, {})
+        if not await run_in_threadpool(store.add_test_notice, person.user_id, person.login, notify.SLACK, text, notify.TEST_PAUSE_SECONDS):
+            raise HTTPException(status_code=429, detail="a test message is on its way or was sent within the last minute")
+        return _json({"queued": True}, status_code=202)
+
+    # --------------------------------------------------- memory per repository
+    # What the orchestrator keeps about each repository: pages (repo_memory.py)
+    # and reviewers it made (made_reviewers.py). Everybody who may sign in reads
+    # it; an admin takes something out. Nobody writes a text here: what people
+    # want to tell the orchestrator goes into the repository's .rol folder, where
+    # it is reviewed. The texts were checked when they were written and are
+    # rendered as text, so they go out as they are, except one that the check of
+    # today would refuse.
+
+    async def list_memory(request: Request) -> Response:
+        await require_session(request)
+        found = await run_in_threadpool(require_store().repo_note_counts)
+        return _json({"repositories": [
+            {"repo_id": row["repo_id"], "repo": row["repo"], "pages": row["page"], "reviewers": row["reviewer"]} for row in found]})
+
+    async def _memory_payload(repo_id: int, session: Mapping[str, Any]) -> Dict[str, Any]:
+        active_store = require_store()
+        admin = session.get("role") == dashboard_auth.ADMIN_ROLE
+
+        def shown(row: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+            by = row["updated_by"]
+            # Which admin it was is for admins.
+            return {**{key: "[withheld: it looks like a credential]" if key in ("hook", "text", "why") and repo_memory.credential_in(row[key]) else row[key]
+                       for key in ("kind", "name", "pr", "updated_at", *keys)},
+                    "updated_by": by if admin or by == "orchestrator" else "an admin"}
+
+        notes = await run_in_threadpool(active_store.repo_notes, repo_id)
+        log = await run_in_threadpool(active_store.repo_notes_log, repo_id)
+        return {
+            "repo_id": repo_id,
+            "notes": [shown(row, "hook", "text", "enabled", "revision", "uses", "last_used_at") for row in notes],
+            # What a change replaced stays on the server; the page says who changed what and why.
+            "log": [shown(row, "action", "why") for row in log],
+            "limits": {"pages": repo_memory.MAX_PAGES, "reviewers": made_reviewers.MAX_KEPT},
+        }
+
+    async def get_memory(request: Request) -> Response:
+        session = await require_session(request)
+        return _json(await _memory_payload(request.path_params["repo_id"], session))
+
+    async def change_memory(request: Request) -> Response:
+        """``{"change": "delete" | "switch on" | "switch off", "revision": n}``; only a reviewer can be switched."""
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        body = await _read_json_object(request)
+        kind, repo_id = request.path_params["kind"], request.path_params["repo_id"]
+        changes = {"delete": {"delete": True}, **({"switch on": {"enabled": True}, "switch off": {"enabled": False}} if kind == made_reviewers.KIND else {})}
+        revision = body.get("revision")
+        if kind not in (repo_memory.KIND, made_reviewers.KIND) or set(body) != {"change", "revision"} or body["change"] not in list(changes) \
+                or not isinstance(revision, int) or isinstance(revision, bool):
+            raise _bad_request(f"send a change ({', '.join(changes)}) and the revision you saw")
+        edit = {"kind": kind, "name": str(request.path_params["name"]), "revision": revision, "why": "on the dashboard", **changes[body["change"]]}
+        (problem,) = await run_in_threadpool(
+            require_store().write_repo_notes, repo_id, [edit], session["email"],
+            {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT})
+        if problem:
+            raise HTTPException(status_code=409, detail=f"{problem}; read it again before you change it")
+        return _json(await _memory_payload(repo_id, session))
+
     async def add_admin(request: Request) -> Response:
         session = await require_owner(request)
         require_mutation_guards(request, session)
@@ -3461,6 +3652,12 @@ def create_app(
         # part may legally carry a "/".
         Route("/api/settings/admins/{email:path}", remove_admin, methods=["DELETE"]),
         Route("/api/contributor/code", contributor_code, methods=["POST"]),
+        Route("/api/memory", list_memory, methods=["GET"]),
+        Route("/api/memory/{repo_id:int}", get_memory, methods=["GET"]),
+        Route("/api/memory/{repo_id:int}/{kind}/{name}", change_memory, methods=["PUT"]),
+        Route("/api/notifications", get_notifications, methods=["GET"]),
+        Route("/api/notifications/{user_id:int}", put_notifications, methods=["PUT"]),
+        Route("/api/notifications/{user_id:int}/test", test_notification, methods=["POST"]),
         Route("/api/authors", list_authors, methods=["GET"]),
         Route("/api/feedback", list_feedback, methods=["GET"]),
         Route("/api/events", events, methods=["GET"]),

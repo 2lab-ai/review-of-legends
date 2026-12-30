@@ -51,6 +51,20 @@ export function createRenderScheduler(render, { requestFrame, cancelFrame } = {}
   };
 }
 
+/** A label that changes with time alone: `text()` now, and again at every `refreshTicking`. */
+export function ticking(text) {
+  const node = el('span', { class: 'ticking', text: text() });
+  node.tick = text;
+  return node;
+}
+
+export function refreshTicking(root) {
+  for (const node of root.querySelectorAll('.ticking')) {
+    const text = node.tick ? node.tick() : null;
+    if (typeof text === 'string' && text !== node.textContent) node.textContent = text;
+  }
+}
+
 /** Defers work until the pointer gesture in progress (if any) is over.
  *
  *  Re-rendering on blur is safe for keyboard focus moves, but a mouse or touch

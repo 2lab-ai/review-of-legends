@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from . import contributors as c
 from . import mentions
+from . import notify
 
 TRUSTED_TTL = 600.0
 UNTRUSTED_TTL = 120.0
@@ -132,13 +133,14 @@ class Gatekeeper:
         self, client: Any, config: Dict[str, Any], repo: str, pr: Dict[str, Any], login: str, store: Any
     ) -> c.Decision:
         settings = c.gate_settings(config)
-        bot = str(client.bot_login() or "") if hasattr(client, "bot_login") else ""
-        if bot and login.lower() == bot.lower():
-            return c.Decision(True, "this bot")
+        # What the config says first: it needs no answer from GitHub.
         if login.lower() in settings["trusted_bots"]:
             return c.Decision(True, "trusted bot")
         if login.lower() in settings["approved_logins"]:
             return c.Decision(True, "approved by the deployment")
+        bot = str(client.bot_login() or "") if hasattr(client, "bot_login") else ""
+        if bot and login.lower() == bot.lower():
+            return c.Decision(True, "this bot")
         approved, _ = self.lists(client, repo, default_branch(pr))
         if login.lower() in approved.logins:
             return c.Decision(True, "approved list")
@@ -434,11 +436,20 @@ class Gatekeeper:
         lang = mentions.stored_language(row.get("lang")) if isinstance(row, dict) else None
         language = mentions.reply_language(lang, config)
         texts = _TEXTS[language]
-        if not self.applies(config, repo):
-            return mentions._reply(request, texts["off"])
         kind = request.command.kind
+        if not self.applies(config, repo):
+            if kind == mentions.VERIFY_INVALID and notify.settings(config)["enabled"]:
+                return mentions.reply(request, texts["verify_usage"])
+            if kind == mentions.VERIFY and notify.settings(config)["enabled"]:
+                # The proof that this account is theirs also tells where their notifications go.
+                email = store.consume_contributor_code(
+                    c.code_hash(request.command.value), request.login, request.url, user_id=request.user_id)
+                if email:  # a repository with a gate may trust the address this account had before
+                    self.forget(request.login)
+                return mentions.reply(request, texts["linked" if email else "verify_unknown"])
+            return mentions.reply(request, texts["off"])
         if kind == mentions.VERIFY_INVALID:
-            return mentions._reply(request, texts["verify_usage"])
+            return mentions.reply(request, texts["verify_usage"])
         if kind == mentions.VERIFY:
             return self._verify(client, store, config, repo, request, texts)
         return self._pledge(client, store, config, repo, request, texts)
@@ -452,48 +463,48 @@ class Gatekeeper:
             c.code_hash(request.command.value), request.login, request.url, user_id=request.user_id,
         )
         if not email:
-            return mentions._reply(request, texts["verify_unknown"])
+            return mentions.reply(request, texts["verify_unknown"])
         self.forget(request.login)
         domain = c.email_domain(email) or "?"
         trusted = set(approved.domains) | set(c.gate_settings(config)["trusted_email_domains"])
         message = texts["verified_ok" if domain in trusted else "verified_untrusted"] % {"domain": domain}
-        return mentions._reply(request, message)
+        return mentions.reply(request, message)
 
     def _pledge(self, client: Any, store: Any, config: Dict[str, Any], repo: str, request: mentions.Request, texts: Dict[str, str]) -> str:
         pr = client.get_pr(request.number)
         author, _ = mentions.pr_author(pr)
         if author.lower() != request.login.lower():
-            return mentions._reply(request, texts["pledge_author"])
+            return mentions.reply(request, texts["pledge_author"])
         branch = default_branch(pr)
         self.forget_lists(repo)
         self.forget(request.login)
         approved, pledge_sha = self.lists(client, repo, branch)
         if not pledge_sha:
-            return mentions._reply(request, texts["pledge_none"])
+            return mentions.reply(request, texts["pledge_none"])
         if request.login.lower() in approved.logins:
-            return mentions._reply(request, texts["pledge_listed"])
+            return mentions.reply(request, texts["pledge_listed"])
         signature = store.record_pledge(
             repo, request.number, request.login, request.user_id, request.url, pledge_sha,
             source_key=mentions.source_key(repo, request),
         )
         if signature.get("pull_url"):
-            return mentions._reply(request, texts["pledge_pr"] % {"url": signature["pull_url"]})
+            return mentions.reply(request, texts["pledge_pr"] % {"url": signature["pull_url"]})
         if not c.gate_settings(config)["open_pledge_pull_request"]:
-            return mentions._reply(request, texts["pledge_recorded_manual"] % {"login": request.login})
+            return mentions.reply(request, texts["pledge_recorded_manual"] % {"login": request.login})
         try:
             url = self._open_pledge_pull(client, repo, branch, request, signature)
         except ValueError:
             # add_login refused: the default branch lists the signer already (listed since the read above).
             self.forget_lists(repo)
-            return mentions._reply(request, texts["pledge_listed"])
+            return mentions.reply(request, texts["pledge_listed"])
         except Exception as exc:  # noqa: BLE001 - recorded; a maintainer can add the line by hand
             if _status(exc) in (403, 404, 422):
                 self._log("%s pr #%d: WARNING could not open the pledge pull request for %s (the App needs Contents: read and write): %s"
                           % (repo, request.number, request.login, exc))
-                return mentions._reply(request, texts["pledge_recorded_manual"] % {"login": request.login})
+                return mentions.reply(request, texts["pledge_recorded_manual"] % {"login": request.login})
             raise
         store.set_pledge_pull(int(signature["id"]), url)
-        return mentions._reply(request, texts["pledge_pr"] % {"url": url})
+        return mentions.reply(request, texts["pledge_pr"] % {"url": url})
 
     def _open_pledge_pull(self, client: Any, repo: str, base: str, request: mentions.Request, signature: Dict[str, Any]) -> str:
         """Open (or refresh) the pull request that adds the signer to the approved list.
@@ -540,6 +551,7 @@ class Gatekeeper:
 _TEXTS: Dict[str, Dict[str, str]] = {
     "en": {
         "off": "This repository has no contributor gate; nothing to do.",
+        "linked": "Linked: this GitHub account is yours, and notifications about its reviews can reach you. `@review-of-legends notify` shows how.",
         "verify_usage": "Usage: `@review-of-legends verify <code>`, with the code the dashboard's Contributor page shows.",
         "verify_unknown": "That code is unknown, already used or expired (codes live one hour). Get a new one on the dashboard's Contributor page.",
         "verified_ok": "Verified: your GitHub account is bound to your email at `%(domain)s`. Your pull requests here are now reviewed.",
@@ -552,6 +564,7 @@ _TEXTS: Dict[str, Dict[str, str]] = {
     },
     "ko": {
         "off": "이 저장소에는 기여자 게이트가 없습니다. 처리할 것이 없습니다.",
+        "linked": "연결했습니다. 이제 이 GitHub 계정의 리뷰 알림을 받을 수 있습니다. 받는 방법은 `@review-of-legends notify`로 확인하세요.",
         "verify_usage": "사용법: `@review-of-legends verify <코드>` (대시보드 Contributor 화면의 코드).",
         "verify_unknown": "알 수 없거나 이미 쓰였거나 만료된 코드입니다(유효 1시간). 대시보드 Contributor 화면에서 새로 받으세요.",
         "verified_ok": "인증 완료: GitHub 계정이 `%(domain)s` 이메일에 연결됐습니다. 이제 이 저장소의 PR이 리뷰됩니다.",

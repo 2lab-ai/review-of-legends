@@ -88,6 +88,8 @@ def everyone_reviews() -> None:
     _patches.append((
         mock.patch.object(svc, "open_change", lambda *args: NoChange()),
         mock.patch.object(svc, "run_orchestrator", call_everyone),
+        # A clone that is no git repository brings no notes of its own (test_repo_memory.py reads real ones).
+        mock.patch.object(svc, "load_rol_files", lambda *args: {}),
         # There is no clone to compare GitHub's list with.
         mock.patch.object(review_tools, "differing", lambda *args: frozenset()),
         # Their pull request never changes, and most of these clients cannot read it a second time.

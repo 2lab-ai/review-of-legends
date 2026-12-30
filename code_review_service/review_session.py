@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import orchestrator, review_mcp, review_tools
+from . import made_reviewers, orchestrator, repo_memory, review_mcp, review_tools, timing
 
 #: Kept for the orchestrator to check the answers and write the report once the reviewers are done.
 REPORT_RESERVE_SECONDS = 600
@@ -45,12 +45,16 @@ class Run:
     instructions: str = ""
     paths: Tuple[str, ...] = ()
     batch: int = 0  #: which run_reviewers call it came with
-    begun: bool = False
+    begun_at: Optional[float] = None  #: time.monotonic() when a worker took it
     done: threading.Event = dataclasses.field(default_factory=threading.Event)
     opened: bool = False  #: it saw at least a part of the change
     result: Optional[Dict[str, Any]] = None
     raised: Tuple[orchestrator.Raised, ...] = ()
     reused: bool = False
+
+    @property
+    def begun(self) -> bool:
+        return self.begun_at is not None
 
     @property
     def failed(self) -> bool:
@@ -71,14 +75,33 @@ class Connection:
     reader: review_tools.Reader
 
 
+#: What these are given may turn out to hold a credential, and a refusal repeats it: the record of tool calls
+#: has the names of their fields and how long each was.
+KEEPING_TOOLS = frozenset({*repo_memory.TOOLS, *made_reviewers.TOOLS})
+_KEEPING_FIELDS = frozenset({"page", "hook", "text", "why", "id", "subject", "instructions", "keep"})
+
+
+def _without_texts(args: Any) -> Any:
+    if not isinstance(args, dict):
+        return type(args).__name__
+    return {key if key in _KEEPING_FIELDS else "another field": value if isinstance(value, bool) else f"{len(str(value))} characters"
+            for key, value in args.items()}
+
+
 class ReviewSession:
     """``run_reviewer(run, connection, seconds)`` answers an agent result; one that raises fails that run only.
 
-    ``agents`` are the reviewers that may be called, as ``{"id", "about"}``.
+    ``agents`` are the configured reviewers that may be called, as ``{"id", "about"}``.
     ``in_review`` are the changed files under review, ``outside`` the others
     with the reason. ``on_change(runs)`` is told when runs start and when one
     ends, one call at a time. ``kept`` are results of an earlier attempt on the
     same commit: they count as runs, and the orchestrator reads them first.
+    ``timeline`` is the clock of the whole attempt, ``size`` the characters of
+    diff under review and ``usual`` how long past reviews of that size took
+    (timing.py). ``memory`` is what the orchestrator knows about the repository
+    and stages for later (repo_memory.py), ``roster`` has the reviewers of this
+    repository beside ``agents`` and makes more (made_reviewers.py); None
+    switches either off.
     """
 
     def __init__(
@@ -99,9 +122,17 @@ class ReviewSession:
         log: Callable[[str], None] = lambda message: None,
         trace: Callable[[Dict[str, Any]], None] = lambda entry: None,
         version: str = "",
+        timeline: Optional[timing.Timeline] = None,
+        size: Optional[int] = None,
+        usual: Optional[timing.Range] = None,
+        memory: Optional[repo_memory.Memory] = None,
+        roster: Optional[made_reviewers.Roster] = None,
     ) -> None:
         self.change = change
-        self.agents = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
+        self._configured = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
+        self.memory = memory
+        self.roster = roster
+        self.agents = self._offered()
         self.coverage = review_tools.Coverage()
         self.runs: List[Run] = []
         self.report: Optional[orchestrator.Report] = None
@@ -122,7 +153,15 @@ class ReviewSession:
         self._batches = 0
         self._told_unread = False
         self._told_failed = False
+        self._asks_time = False  # the report stands; one more call may say where its time went
         self._closed = False
+        self.timeline = timeline or timing.Timeline()
+        self.explained = timing.Explanation()
+        self._size = size
+        self._usual = usual
+        self._meters: Dict[str, timing.Meter] = {}
+        self._beside = {orchestrator.ID}  # those with a meter that are no reviewer
+        self._working = 0  # calls of run_reviewers under way
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel), thread_name_prefix="reviewer")
         self._server = review_mcp.ReviewServer(version=version, log=log)
         for result in kept:
@@ -132,12 +171,19 @@ class ReviewSession:
 
     # --------------------------------------------------------- connections
     def connect_reader(self, who: str, counted: bool = True) -> Connection:
-        """The review tools for one model. ``counted`` False: what it opens is not a review of it (the outline)."""
+        """The review tools for one model. ``counted`` False: what it opens is not a review of it (the outline).
+
+        Such a one is timed from here until ``beside_ended``.
+        """
+        if not counted:
+            self.beside_began(who)
         reader = review_tools.Reader(
             self.change, who, coverage=self.coverage if counted else None, outside=self._outside,
             max_diff_chars=self._max_diff_chars,
         )
-        token = self._server.add(review_mcp.Endpoint(reader.definitions, self._traced(who, reader.call), reader.reset))
+        meter = self._meters.get(who)
+        token = self._server.add(review_mcp.Endpoint(
+            reader.definitions, self._traced(who, reader.call), reader.reset, meter.heard if meter else None))
         return Connection(self._server.client_config(token), token, reader)
 
     def connect_orchestrator(self, seconds: float) -> Connection:
@@ -153,19 +199,38 @@ class ReviewSession:
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
         )
         self._own_reader = reader
-        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents))
-        token = self._server.add(review_mcp.Endpoint(definitions, self._traced(orchestrator.ID, self.call), reader.reset))
+        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents), more=self.roster is not None and self.roster.can_make)
+        if self.roster is not None:
+            definitions = definitions + self.roster.definitions()
+        if self.memory is not None:
+            definitions = definitions + self.memory.definitions()
+        meter = self._meter(orchestrator.ID)
+        meter.began()
+        self.timeline.enter(timing.READING)
+
+        def begins() -> None:
+            """A conversation begins. What the one before it opened counts only for the report it handed in."""
+            if self.report is None:
+                reader.reset()
+
+        token = self._server.add(review_mcp.Endpoint(
+            definitions, self._traced(orchestrator.ID, self.call), begins, meter.heard, accepted=lambda: self.report is not None))
         return Connection(self._server.client_config(token), token, reader)
 
     def _traced(self, who: str, call: Callable[[Any, Any], Tuple[str, bool]]) -> Callable[[Any, Any], Tuple[str, bool]]:
-        """``call`` that also tells ``trace`` who called what: the record of how a review came about."""
+        """``call`` that also tells ``trace`` who called what, the record of how a review came about, and times it."""
+        meter = self._meters.get(who)
+
         def traced(name: Any, args: Any) -> Tuple[str, bool]:
             started = time.monotonic()
             text, failed = call(name, args)
+            if meter is not None:
+                meter.called(str(name)[:40], time.monotonic() - started, waiting=name == orchestrator.RUN_REVIEWERS)
             with contextlib.suppress(Exception):  # the call has done its work: a record that cannot be kept must not undo it
+                keeping = name in KEEPING_TOOLS
                 self._trace({
-                    "who": who, "tool": name, "arguments": args, "failed": failed, "chars": len(text),
-                    "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
+                    "who": who, "tool": name, "arguments": _without_texts(args) if keeping else args, "failed": failed, "chars": len(text),
+                    "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed and not keeping else {}),
                 })
             return text, failed
         return traced
@@ -185,13 +250,41 @@ class ReviewSession:
     def call(self, name: Any, args: Any) -> Tuple[str, bool]:
         """One tool call of the orchestrator."""
         args = args if isinstance(args, dict) else {}
+        if self.report is not None and name != orchestrator.SUBMIT_REPORT:
+            return f"the report has been accepted: call {orchestrator.SUBMIT_REPORT} once more to end the review", True
         if name == orchestrator.REVIEW_STATUS:
             return self.status(), False
+        if name == orchestrator.REVIEW_METRICS:
+            return timing.metrics_text(self.measured()), False
         if name == orchestrator.RUN_REVIEWERS:
             return self._run_reviewers(args)
         if name == orchestrator.SUBMIT_REPORT:
             return self._submit(args)
+        if name in made_reviewers.TOOLS and self.roster is not None:
+            return self._change_roster(name, args)
+        if name in repo_memory.TOOLS and self.memory is not None:
+            with self._lock:
+                if self.report is not None and name != repo_memory.READ:
+                    return "the report has been accepted; the review is over", True
+                return self.memory.call(name, args)
         return self._own_reader.call(name, args)
+
+    def _offered(self) -> Dict[str, str]:
+        """Who can be called now: id -> what the orchestrator reads about it."""
+        return {**self._configured, **({item.id: item.about() for item in self.roster.reviewers} if self.roster else {})}
+
+    def _change_roster(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+        assert self.roster is not None
+        with self._lock:
+            if self.report is not None:
+                return "the report has been accepted; the review is over", True
+            wanted = str(args.get("id") or "").strip()
+            if name == made_reviewers.CREATE and any(run.agent == wanted for run in self.runs):
+                # A later answer makes up for a failed run of the same id (failed_runs): it has to have looked at the same.
+                return f"{wanted} was called in this review already and stays as it is: choose another id", True
+            answer = self.roster.call(name, args)
+            self.agents = self._offered()
+            return answer
 
     def status(self) -> str:
         with self._lock:
@@ -206,8 +299,51 @@ class ReviewSession:
                          f"{self._max_diff_chars // review_tools.CHARS_PER_LINE} lines: split a larger change between them.")
             if self.runs:
                 lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(self._answer, self.runs))]
+            staged = [line for part in (self.memory, self.roster) if part is not None for line in part.staged()]
+            if staged:
+                lines += ["", "What this review changes for later ones once it is posted:", *staged]
             lines += ["", self._unread_note() or "Every file in this review has been opened in full by somebody."]
         return "\n".join(lines)
+
+    # ---------------------------------------------------------------- time
+    def _meter(self, name: str) -> timing.Meter:
+        return self._meters.setdefault(name, timing.Meter(name))
+
+    def _ended(self, name: str, llm: Any) -> None:
+        meter = self._meters.get(name)
+        if meter is not None:
+            meter.closed(llm)
+            meter.ended()
+
+    def beside_began(self, who: str) -> None:
+        """Somebody who is no reviewer (the outline, the summary) goes to work."""
+        with self._lock:
+            self._beside.add(who)
+            self._meter(who).began()
+
+    def beside_ended(self, who: str, llm: Any) -> None:
+        """Their run, or the orchestrator's, is over; ``llm`` is what its runner recorded, if it did."""
+        self._ended(who, llm)
+
+    def at_work(self) -> List[Tuple[str, float]]:
+        """The reviewers that a model is working for now, not those that wait for a slot, and for how many seconds."""
+        now = time.monotonic()
+        with self._lock:
+            return [(run.name, now - run.begun_at) for run in self.runs if run.begun_at is not None and run.result is None]
+
+    def measured(self) -> Dict[str, Any]:
+        """The time account so far."""
+        with self._lock:
+            names = {run.name for run in self.runs if not run.reused}
+            meters = [meter for name, meter in self._meters.items() if name in names or name in self._beside]
+            batches: Dict[int, List[str]] = {}
+            for run in self.runs:
+                if not run.reused:
+                    batches.setdefault(run.batch, []).append(run.name)
+        return timing.record(
+            self.timeline, [meter.record() for meter in meters], batches=list(batches.values()),
+            size=self._size, files=len(self._in_review), expected=self._usual,
+        )
 
     def _answer(self, run: Run) -> Dict[str, Any]:
         """One run as the orchestrator reads it."""
@@ -292,6 +428,7 @@ class ReviewSession:
             orchestrator.Raised(f"{run.name}#{number}", run.agent, raw, self._priority_of(raw), self._is_blocking(raw))
             for number, raw in enumerate((raw for raw in findings if isinstance(raw, dict)), start=1)
         ) if "error" not in result else ()
+        self._ended(run.name, result.get("llm"))  # also one that never got to work: its clock must not run on
         with self._lock:
             run.raised, run.result = raised, result
         run.done.set()
@@ -324,6 +461,9 @@ class ReviewSession:
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
+            gone = [item["agent"] for item in asked if item["agent"] not in self.agents]
+            if gone:  # retired by a call made beside this one
+                return f"there is no reviewer {gone[0]!r} any more; you may call {', '.join(self.agents)}", True
             left = self._calls_left()  # again: another call may have taken them since
             if len(asked) > left:
                 return f"{left} calls are left in this review; you asked for {len(asked)}", True
@@ -335,9 +475,24 @@ class ReviewSession:
                 self._new_run(item["agent"], item["instructions"].strip()[: orchestrator.MAX_INSTRUCTIONS_CHARS], files)
                 for item, files in zip(asked, assigned)
             ]
+            for run in runs:
+                self._meter(run.name)
+            self._working += 1
+            self.timeline.enter(timing.REVIEWERS)
+        try:
+            return self._answers_of(runs)
+        finally:
+            with self._lock:
+                self._working -= 1
+                if not self._working:
+                    self.timeline.enter(timing.CHECKING)
+
+    def _answers_of(self, runs: Sequence[Run]) -> Tuple[str, bool]:
+        """Run them side by side; what they answered, once all have."""
         self._tell(runs)
         futures = {}
         for run in runs:
+            self._meter(run.name).waits()  # for a slot, from now: telling people about it took its own time
             try:
                 futures[self._pool.submit(self._one, run, self._deadline - REPORT_RESERVE_SECONDS)] = run
             except RuntimeError as exc:  # no thread to be had, but the run is in the queue already
@@ -403,7 +558,8 @@ class ReviewSession:
         with self._lock:
             if run.result is not None:
                 return  # given up on before its turn came
-            run.begun = True
+            run.begun_at = time.monotonic()
+        self._meter(run.name).began()
         if end - time.monotonic() < MIN_REVIEWER_SECONDS:  # it waited for the ones before it
             return self._finish(run, _not_run(run, "no time was left when its turn came"))
         connection = None
@@ -424,7 +580,7 @@ class ReviewSession:
     def _submit(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         with self._lock:
             if self.report is not None:
-                return "the report has been accepted already", False
+                return self._explain(args)
             waiting = [run.name for run in self.runs if run.result is None]
             if waiting:
                 return f"{', '.join(waiting)} still at work; read review_status until each has answered", True
@@ -447,6 +603,7 @@ class ReviewSession:
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
                     "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
                     "not finish"]
+            unclear = self._take_explanation(args)
             # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
             if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):
                 self.repairs += 1
@@ -454,7 +611,28 @@ class ReviewSession:
             if problems:
                 self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])
             self.report = report
+            if unclear:
+                # The report stands from here on, whatever becomes of this question.
+                self._asks_time = True
+                return (
+                    "The report is accepted and does not change any more. One thing before you end: say where its time went. "
+                    f"Call {orchestrator.SUBMIT_REPORT} once more with time_explained and time_causes; everything else in that "
+                    "call is ignored.\n" + "\n".join(f"- {problem}" for problem in unclear)
+                    + f"\n\nWhat was measured:\n{timing.metrics_text(self.measured())}"), True
         return "accepted", False
+
+    def _explain(self, args: Dict[str, Any]) -> Tuple[str, bool]:
+        """A call after the accepted report: at most the words about its time are taken from it."""
+        if self._asks_time:
+            self._asks_time = False
+            self._take_explanation(args)
+        return "accepted", False
+
+    def _take_explanation(self, args: Dict[str, Any]) -> List[str]:
+        """Keep what these arguments say about the time, beside what an earlier call said; what is still missing."""
+        found, unclear = timing.check(args, self.measured())
+        self.explained = timing.Explanation(found.text or self.explained.text, found.causes or self.explained.causes)
+        return unclear
 
     def _opened(self) -> bool:
         return self._own_reader.opened > 0 or any(run.opened for run in self.runs)

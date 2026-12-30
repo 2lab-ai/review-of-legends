@@ -177,6 +177,8 @@ FINAL_TOOL_NUDGE = (
 )
 # Turns a model gets to answer once its tool calls are refused; a report sent back for repair takes a few.
 TOOL_CLOSING_TURNS = 6
+#: How long an answer that was accepted waits for the addition its tool server asked for.
+ADDITION_SECONDS = 120.0
 # How often a model that answers in words is told to call the final tool.
 FINAL_TOOL_NUDGES = 2
 # A turn that failed on a passing error is sent again as it was: the conversation so far is worth keeping.
@@ -351,11 +353,13 @@ def call_messages(
     messages: list | None = None,
     tools: list | None = None,
     turn: dict | None = None,
+    spent: dict | None = None,
 ) -> tuple[str, dict]:
     """POST once. Returns ``(text, response_meta)`` or raises a RunnerError.
 
     With ``tools`` the reply may be tool calls instead of an answer: its content
-    blocks are put in ``turn["content"]`` and the text is "" then.
+    blocks are put in ``turn["content"]`` and the text is "" then. The tokens of
+    the reply are added to ``spent``, also those of one that is refused here.
     """
     request = urllib.request.Request(
         base_url.rstrip("/") + "/v1/messages",
@@ -405,6 +409,8 @@ def call_messages(
             raise RunnerError(f"non-JSON response: {raw[:500]}") from exc
         if not isinstance(body, dict):
             raise RunnerError(f"non-object JSON response: {raw[:500]}")
+        if spent is not None:
+            _add_usage(spent, _usage_record(body))
         if tools and turn is not None and tool_uses(body):
             turn["content"] = body["content"]
             text = ""
@@ -464,6 +470,12 @@ class McpTools:
         self.definitions: list = []
         self._ids = 0
         self.calls = 0
+        #: Sent with every call (``_meta``): the model and ``spent``, for the time account of the review.
+        self.told: dict = {}
+        #: The tokens of every conversation of this run, those of a model that failed among them.
+        self.spent: dict = {}
+        #: The server has what this run is for: nothing that goes wrong now takes it back.
+        self.accepted = False
 
     def _post(self, message: dict, timeout: float) -> dict:
         request = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
@@ -507,12 +519,15 @@ class McpTools:
         self.calls += 1
         if not any(tool["name"] == name for tool in self.definitions):
             return f"there is no tool {str(name)[:60]!r}", True
-        answer = self._request("tools/call", {"name": name, "arguments": arguments or {}}, timeout)
+        answer = self._request("tools/call", {
+            "name": name, "arguments": arguments or {}, **({"_meta": self.told} if self.told else {}),
+        }, timeout)
         if "error" in answer:
             return str((answer["error"] or {}).get("message") or "the tool failed"), True
         result = answer.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("content"), list):
             return "the tool server gave no result", True  # never the answer that ends the conversation
+        self.accepted = isinstance(result.get("_meta"), dict) and result["_meta"].get("accepted") is True
         blocks = result["content"]
         text = "\n".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
         return text or "(empty)", result.get("isError") is True
@@ -531,15 +546,19 @@ def converse(
 
     With ``--final-tool`` the conversation ends when that tool accepts a call
     (its result is the answer): it is never refused for lack of turns or time,
-    and a model that answers in words instead is told to call it.
+    and a model that answers in words instead is told to call it. The tool may
+    accept a call and still ask for an addition (McpTools.accepted): that gets
+    ADDITION_SECONDS, and whatever comes of it the answer stands.
     """
     started = time.monotonic()
     usage: dict = {}
     final = args.final_tool
     nudges = 0
+    ends = started + timeout
+    kept: tuple | None = None  # the answer that stands
 
     def left() -> float:
-        return timeout - (time.monotonic() - started)
+        return ends - time.monotonic()
 
     def ask(turn: dict) -> tuple[str, dict]:
         for attempt in range(TURN_RETRIES + 1):
@@ -551,7 +570,7 @@ def converse(
             try:
                 return call_messages(
                     args.base_url, model, "", args.max_tokens, effort, left(), args.api_key,
-                    quota_skip=quota_skip, messages=messages, tools=tools.definitions, turn=turn,
+                    quota_skip=quota_skip, messages=messages, tools=tools.definitions, turn=turn, spent=tools.spent,
                 )
             except QuotaExhaustedError:
                 raise
@@ -565,12 +584,20 @@ def converse(
 
     for number in range(args.max_tool_turns + TOOL_CLOSING_TURNS):
         turn: dict = {}
-        text, response_meta = ask(turn)
+        try:
+            text, response_meta = ask(turn)
+        except RunnerError:
+            if kept is None:
+                raise
+            return kept[:2]
         _add_usage(usage, response_meta.get("usage"))
         response_meta.update(usage=usage, tool_calls=tools.calls)
+        tools.told = {"model": model, "usage": dict(tools.spent)}
         if "content" not in turn:
             if not final:
                 return text, response_meta
+            if kept is not None:
+                return kept[0], response_meta
             nudges += 1
             if nudges > FINAL_TOOL_NUDGES:
                 raise RunnerError(f"the model ended without a {final} call that was accepted: {text[:300]}")
@@ -581,19 +608,31 @@ def converse(
         for use in tool_uses({"stop_reason": "tool_use", "content": turn["content"]}):
             # Asked again before each call: the ones before it may have taken long.
             spent = number + 1 >= args.max_tool_turns or time.monotonic() - started > timeout * TOOL_TIME_SHARE
-            if spent and use.get("name") != final:
+            if kept is not None and kept[2] == number:
+                result, failed = "not called: the call before it was the last one", True
+            elif spent and use.get("name") != final:
                 result, failed = (FINAL_TOOL_ONLY.format(name=final) if final else TOOLS_SPENT), True
             else:
-                result, failed = tools.call(use.get("name"), use.get("input"), left())
+                try:
+                    result, failed = tools.call(use.get("name"), use.get("input"), left())
+                except RunnerError:
+                    if kept is None:
+                        raise
+                    return kept[:2]  # the report stands: nobody writes it anew for a word about its time
                 if final and use.get("name") == final and not failed:
                     response_meta["tool_calls"] = tools.calls
                     return result, response_meta
+                if final and tools.accepted and kept is None:
+                    kept = (result, response_meta, number)
+                    ends = min(ends, time.monotonic() + ADDITION_SECONDS)
             block = {"type": "tool_result", "tool_use_id": use["id"], "content": result}
             if failed:
                 block["is_error"] = True
             results.append(block)
         messages.append({"role": "assistant", "content": turn["content"]})
         messages.append({"role": "user", "content": results})
+    if kept is not None:
+        return kept[:2]
     raise RunnerError(f"no answer after {args.max_tool_turns} turns of tool calls")
 
 
@@ -610,6 +649,8 @@ class RunMeta:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.started = time.monotonic()
+        #: What the run used over all its attempts (with tools: McpTools.spent).
+        self.spent: dict = {}
         self.record: dict = {
             "schema": META_SCHEMA,
             "runner": "llm_runner",
@@ -653,6 +694,8 @@ class RunMeta:
         self.record["error"] = error[:2000]
 
     def finish(self) -> dict:
+        if self.spent:
+            self.record["usage"] = dict(self.spent)
         self.record["finished_at"] = _now_iso()
         self.record["elapsed_seconds"] = round(time.monotonic() - self.started, 3)
         return self.record
@@ -674,6 +717,8 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     tools = McpTools(args.mcp_config) if getattr(args, "mcp_config", "") else None
     if tools is not None and not tools.url:
         tools = None
+    if tools is not None:
+        meta.spent = tools.spent
     # The conversation of the attempt in flight (tools only), for its nudge.
     talk: list = []
 
@@ -683,7 +728,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     def ask(model: str, effort: str, timeout: float) -> tuple[str, dict]:
         if tools is None:
             return call_messages(
-                args.base_url, model, prompt, args.max_tokens, effort, timeout, args.api_key, quota_skip=quota_skip,
+                args.base_url, model, prompt, args.max_tokens, effort, timeout, args.api_key, quota_skip=quota_skip, spent=meta.spent,
             )
         talk[:] = [{"role": "user", "content": prompt}]
         # Every attempt reads for itself: a failed one must not leave the next without a budget.
@@ -731,7 +776,7 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
             if tools is None:
                 text2, meta2 = call_messages(
                     args.base_url, model, prompt, args.max_tokens, effort, nudge_timeout, args.api_key,
-                    quota_skip=quota_skip, messages=history,
+                    quota_skip=quota_skip, messages=history, spent=meta.spent,
                 )
             else:
                 text2, meta2 = converse(

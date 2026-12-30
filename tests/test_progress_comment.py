@@ -44,7 +44,9 @@ class _FakeClient:
             raise svc.ServiceError("review POST failed")
         return {"id": 100}
 
-    def upsert_issue_comment(self, number, marker, body):
+    def upsert_issue_comment(self, number, marker, body, unless=None):
+        if unless is not None and unless():
+            return None
         if marker == svc.PROGRESS_MARKER:
             self.progress_bodies.append(body)
         return {"id": 101}
@@ -215,7 +217,8 @@ class ProgressCommentTest(unittest.TestCase):
             self.assertEqual(client.review_calls, 1)
             self.assertEqual(client.review_events, ["APPROVE"])
             self.assertGreaterEqual(len(client.progress_bodies), 4)
-            self.assertIn("The orchestrator reads the change and chooses the reviewers", client.progress_bodies[0])
+            self.assertIn("**Phase:** Fetching the change", client.progress_bodies[0])
+            self.assertIn("The orchestrator reads the change and chooses the reviewers", client.progress_bodies[1])
             self.assertIn("**진행 상황: 2 / 2 완료**", client.progress_bodies[-1])
             self.assertIn("**Phase:** Complete", client.progress_bodies[-1])
             self.assertIn("APPROVE review posted with 0 inline comments.", client.progress_bodies[-1])

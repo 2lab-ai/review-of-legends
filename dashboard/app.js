@@ -7,12 +7,13 @@
  */
 
 import { ApiClient, createCoalescer } from './api.js';
-import { captureOpenDetails, clear, createGestureGate, createRenderScheduler, replace, restoreOpenDetails } from './dom.js';
+import { captureOpenDetails, clear, createGestureGate, createRenderScheduler, refreshTicking, replace, restoreOpenDetails } from './dom.js';
 import { describeApiError } from './errors.js';
 import { footerText, formatCount, relativeFromEpochMillis } from './format.js';
 import {
   BUCKETS,
   applyRetryUpdates,
+  applyEventsSince,
   applyRunChange,
   applySourcePage,
   bucketAccepts,
@@ -25,6 +26,7 @@ import {
   latestRetryFor,
   mergeRuns,
   pendingSources,
+  lastEventId,
   pushEvent,
   retryAttemptFor,
   activeRetryFor,
@@ -89,12 +91,16 @@ import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
 import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
 import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
+import { MEMORY_EVENT_KIND, createMemoryHandlers, emptyMemoryModel } from './memory.js';
+import { createNotificationsHandlers, emptyNotificationsModel } from './notifications.js';
 import { createOrchestratorHandlers, emptyOrchestratorModel as emptyOrchestrator } from './orchestrator.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
 import { renderRetrigger } from './view-retrigger.js';
 import { renderContributor } from './view-contributor.js';
+import { renderMemory } from './view-memory.js';
+import { renderNotifications } from './view-notifications.js';
 import {
   acknowledgeRefusal,
   beginRetriggerLoad,
@@ -136,6 +142,8 @@ const dom = {
     history: document.getElementById('nav-history'),
     accounts: document.getElementById('nav-accounts'),
     agents: document.getElementById('nav-agents'),
+    memory: document.getElementById('nav-memory'),
+    notifications: document.getElementById('nav-notifications'),
     settings: document.getElementById('nav-settings'),
   },
 };
@@ -202,6 +210,8 @@ const state = {
   settings: { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false },
   agents: emptyAgents(),
   orchestrator: emptyOrchestrator(),
+  notifications: emptyNotificationsModel(),
+  memory: emptyMemoryModel(),
   limits: emptyLimits(),
   repositories: emptyRepositories(),
   admins: emptyAdmins(),
@@ -239,6 +249,8 @@ function toSignIn(reason) {
   state.settings = { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false };
   state.agents = emptyAgents();
   state.orchestrator = emptyOrchestrator();
+  state.notifications = emptyNotificationsModel();
+  state.memory = emptyMemoryModel();
   state.limits = emptyLimits();
   state.repositories = emptyRepositories();
   state.admins = emptyAdmins();
@@ -275,6 +287,7 @@ async function loadBucketPage(bucket, { more = false } = {}) {
   model.loading = true;
   model.error = null;
   render();
+  const seen = lastEventId(state.events);
   try {
     const pages = await Promise.all(sources.map((source) => api.runs({
       status: source.status,
@@ -284,11 +297,12 @@ async function loadBucketPage(bucket, { more = false } = {}) {
     let runs = more ? model.runs : [];
     sources.forEach((source, index) => {
       const page = pages[index] || {};
-      const rows = Array.isArray(page.runs) ? page.runs : [];
+      const rows = (Array.isArray(page.runs) ? page.runs : []).map((run) => applyEventsSince(run, state.events, seen));
       runs = mergeRuns(runs, rows);
       model.sources = applySourcePage(model.sources, source.status, page.next_offset);
     });
-    model.runs = runs;
+    // An attempt may have left this bucket while the page was read.
+    model.runs = runs.filter((run) => bucketAccepts(bucket, run));
     model.loaded = true;
   } catch (error) {
     handleError(error, (described) => {
@@ -305,13 +319,14 @@ async function loadBucketPage(bucket, { more = false } = {}) {
 async function refreshBucket(bucket) {
   const model = state.buckets[bucket];
   if (!model.loaded || model.loading) return;
+  const seen = lastEventId(state.events);
   try {
     const pages = await Promise.all(
       bucketStatuses(bucket).map((status) => api.runs({ status, limit: PAGE_SIZE, offset: 0 })),
     );
     let runs = model.runs;
     pages.forEach((page) => {
-      const rows = Array.isArray(page && page.runs) ? page.runs : [];
+      const rows = (Array.isArray(page && page.runs) ? page.runs : []).map((run) => applyEventsSince(run, state.events, seen));
       runs = mergeRuns(runs, rows);
     });
     // Drop rows that no longer belong to this bucket (running -> failed).
@@ -344,6 +359,9 @@ async function loadRetries() {
   }
 }
 
+/** Counts the reads of the open attempt: the newest one decides what the page shows. */
+let detailReads = 0;
+
 async function loadRun(runId, { silent = false } = {}) {
   if (state.detail.runId !== runId) {
     state.detail = { runId, run: findRun(knownRuns(), runId), loading: true, error: null, local: null };
@@ -351,10 +369,13 @@ async function loadRun(runId, { silent = false } = {}) {
     state.detail.loading = true;
   }
   if (!silent) render();
+  const seen = lastEventId(state.events);
+  detailReads += 1;
+  const read = detailReads;
   try {
     const data = await api.run(runId);
-    const run = data && data.run ? data.run : null;
-    if (state.detail.runId !== runId) return;
+    const run = applyEventsSince(data && data.run ? data.run : null, state.events, seen);
+    if (state.detail.runId !== runId || read !== detailReads) return;
     state.detail.run = run;
     state.detail.error = run ? null : describeApiError({ status: 404 });
     // Judge the retry combobox's catalog need on the run that actually loaded.
@@ -364,12 +385,12 @@ async function loadRun(runId, { silent = false } = {}) {
       if (run && model.loaded && findRun(model.runs, runId)) model.runs = upsertRun(model.runs, run);
     }
   } catch (error) {
-    if (state.detail.runId !== runId) return;
+    if (state.detail.runId !== runId || read !== detailReads) return;
     handleError(error, (described) => {
       state.detail.error = described;
     });
   } finally {
-    if (state.detail.runId === runId) state.detail.loading = false;
+    if (state.detail.runId === runId && read === detailReads) state.detail.loading = false;
     render();
   }
 }
@@ -405,11 +426,18 @@ const {
 const { loadOrchestrator, editOrchestrator, saveOrchestrator, resetOrchestrator } = createOrchestratorHandlers({
   getModel: () => state.orchestrator, getCatalog: () => state.settings.catalog, api, render, handleError,
 });
+const memoryHandlers = createMemoryHandlers({
+  getModel: () => state.memory, api, render, handleError,
+});
+const notificationHandlers = createNotificationsHandlers({
+  getModel: () => state.notifications, api, render, handleError,
+});
 
 const refreshers = {
   active: createCoalescer(() => refreshBucket('active')),
   attention: createCoalescer(() => refreshBucket('attention')),
   history: createCoalescer(() => refreshBucket('history')),
+  memory: createCoalescer(() => memoryHandlers.loadMemory()),
   retries: createCoalescer(() => loadRetries()),
   detail: createCoalescer(() => (state.detail.runId ? loadRun(state.detail.runId, { silent: true }) : null)),
   retrigger: createCoalescer(() => (retriggerRefreshWanted(state.route, state.retrigger) ? loadRetrigger(state.retrigger.target, { silent: true }) : null)),
@@ -541,7 +569,12 @@ async function refreshIdentity() {
     if (state.phase !== 'signed-in') return;
     const before = state.identity;
     state.identity = identity;
-    if (!before || before.role !== identity.role || before.owner !== identity.owner) onRouteChange();
+    if (!before || before.role !== identity.role || before.owner !== identity.owner) {
+      // What the other role was shown (who changed what) goes, whether the next read succeeds or not.
+      state.memory = emptyMemoryModel();
+      state.notifications = emptyNotificationsModel();
+      onRouteChange();
+    }
   } catch (error) {
     handleError(error);
   }
@@ -1023,6 +1056,19 @@ function renderMain() {
     })]);
     return;
   }
+  if (route.view === 'memory') {
+    replace(dom.main, [renderMemory({ model: state.memory, readOnly: !canAct(state.identity), handlers: memoryHandlers })]);
+    return;
+  }
+  if (route.view === 'notifications') {
+    replace(dom.main, [renderNotifications({
+      model: state.notifications,
+      email: state.identity ? state.identity.email : null,
+      admin: canAct(state.identity),
+      handlers: notificationHandlers,
+    })]);
+    return;
+  }
   if (route.view === 'accounts') {
     replace(dom.main, [renderAccounts({
       usage: state.usage.data,
@@ -1304,6 +1350,12 @@ function onRouteChange() {
     }
     // The dispatch state comes from the queue, so the card can link the new attempt.
     if (!state.retries.loaded) loadRetries();
+  } else if (route.view === 'memory') {
+    // Read again on every visit: reviews write it.
+    memoryHandlers.loadMemory();
+  } else if (route.view === 'notifications') {
+    // Read again on every visit: linking an account happens on a pull request, not here.
+    notificationHandlers.loadNotifications();
   } else if (route.view === 'contributor') {
     // Nothing to load: the code is requested by the button.
     render();
@@ -1339,6 +1391,8 @@ function onStreamEvent(event) {
     if (state.detail.runId && change.runId === state.detail.runId) {
       if (change.kind === 'patch' && state.detail.run) {
         state.detail.run = { ...state.detail.run, ...change.patch };
+        // Too large for an event: the attempt itself has the participants.
+        if (change.patch.timing && change.patch.timing.cut) refreshers.detail.schedule();
         // A run open in the tab can fail live; the retry panel then needs the catalog.
         if (shouldLoadCatalog(state.settings, isRetryable(state.detail.run))) loadSettings({ keepDraft: true });
       } else {
@@ -1377,6 +1431,8 @@ function onStreamEvent(event) {
   if (isAdminsEvent(event)) refreshers.identity.schedule();
   // An author set a language, got the welcome comment, or sent feedback.
   if (isAuthorEvent(event)) refreshers.authors.schedule();
+  // A review has written what it keeps, or another tab took something out.
+  if (event && event.kind === MEMORY_EVENT_KIND && state.route.view === 'memory') refreshers.memory.schedule();
 
   // Batched: a replay burst must not rebuild <main> once per event.
   renderScheduler.schedule();
@@ -1414,6 +1470,7 @@ function resyncFromDurableData() {
   if (state.detail.runId) refreshers.detail.schedule();
   if (retriggerRefreshWanted(state.route, state.retrigger)) refreshers.retrigger.schedule();
   if (state.route.view === 'accounts') refreshers.usage.schedule();
+  if (state.route.view === 'memory') refreshers.memory.schedule();
   refreshers.settings.schedule();
   refreshers.agents.schedule();
   refreshers.orchestrator.schedule();
@@ -1479,9 +1536,12 @@ async function boot() {
 
   connectStream();
   // The indicator ages ("last event 3m ago", heartbeat overdue) without any new
-  // event arriving, so the chrome is re-rendered on a slow tick.
+  // event arriving, so the chrome is re-rendered on a slow tick; so does the time a
+  // running attempt is expected at, once that time is over.
   window.setInterval(() => {
-    if (state.phase === 'signed-in') renderShellChrome();
+    if (state.phase !== 'signed-in') return;
+    renderShellChrome();
+    refreshTicking(dom.main);
   }, 10000);
   onRouteChange();
 }

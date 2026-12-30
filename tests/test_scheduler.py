@@ -2048,7 +2048,7 @@ class StoreReopenTest(SchedulerTestCase):
             return offered["store"]
 
         scheduler = self.started(self.make(store=None, store_opener=opener, monotonic=lambda: clock["t"]))
-        self.assertEqual([thread.name for thread in scheduler._threads], ["dispatch"])
+        self.assertEqual([thread.name for thread in scheduler._threads], ["dispatch", "notices"])
         self.listing.prs[REPO] = []
         scheduler.tick()
         self.assertEqual(offered["calls"], 0, "re-opened before poll_interval_seconds")
@@ -2404,6 +2404,24 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
         self.assertIn("last review %s" % self.OLD[:12], self.listing.statuses[0][3])
         self.assertEqual(self.saved()["reviewed_status"], {"1": "main@" + self.NEW})
         self.jobs.release(1)
+
+    def test_a_required_check_that_never_left_is_sent_by_the_next_watch(self) -> None:
+        required = "review-of-legends/required/main"
+        check = {"context": required, "state": "failure", "description": "correctness: P1"}
+        unsent = {"1": {**check, "head": self.OLD}, "2": {**check, "head": self.OLD}, "3": {**check, "head": self.OLD}}
+        state = self.reviewed_state({"1": "main@" + self.OLD}, **{svc.UNSENT_CHECKS: unsent})
+        scheduler = self.started(self.make(state=state))
+        self.listing.prs[REPO] = [pr(1, self.OLD), pr(2, self.NEW, draft=True)]
+        self.listing.status_error = OSError("still no network")
+        scheduler.tick()
+        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], unsent, "with the watch after it")
+        self.listing.status_error = None
+        self.listing.statuses.clear()
+        scheduler.tick()
+        self.assertEqual(self.posts(), [(REPO, self.OLD, "failure", required)], "not on another commit, nor on a closed pull request")
+        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], {})
+        scheduler.tick()
+        self.assertEqual(len(self.listing.statuses), 1)
 
     def test_a_retargeted_pr_gets_the_new_bases_context(self) -> None:
         scheduler = self.started(self.make(state=self.reviewed_state({"1": "main@" + self.OLD})))

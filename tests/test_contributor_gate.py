@@ -217,6 +217,14 @@ class DecideTest(GateTestCase):
         self.assertEqual(c.Decision(True, "approved by the deployment"), self.decide("grace"))
         self.assertEqual([], self.gh.permission_reads)
 
+    def test_whom_the_deployment_names_needs_no_answer_from_github(self) -> None:
+        self.config = dict(GATE, contributor_gate={"enabled": True, "approved_logins": ["Grace"]})
+        with mock.patch.object(self.gh, "bot_login", side_effect=status_error(502)):
+            self.assertTrue(self.decide("grace").trusted)
+            self.assertTrue(self.decide("dependabot[bot]").trusted)
+            with self.assertRaises(svc.ServiceError):
+                self.decide("alice")
+
     def test_this_bot_and_trusted_bots(self) -> None:
         self.assertEqual("this bot", self.decide(BOT).reason)
         self.assertEqual("trusted bot", self.decide("dependabot[bot]").reason)

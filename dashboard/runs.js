@@ -164,6 +164,8 @@ const RUN_PATCH_FIELDS = [
   // The agents a failed attempt kept results for: the open attempt's retry
   // buttons switch to "Retry and reuse N results" the moment it fails.
   'reusable_agents',
+  // When it should be done, and at the end where its time went.
+  'timing',
 ];
 
 /** Translate one SSE event into a run-shaped change.
@@ -200,7 +202,8 @@ export function runChangeFromEvent(event) {
     };
   }
   if (event.kind === 'run_updated' && typeof event.run_id === 'string') {
-    const patch = { updated_at: event.created_at };
+    // An event about the time account names the attempt's own last change, which it is not.
+    const patch = { updated_at: typeof payload.updated_at === 'string' ? payload.updated_at : event.created_at };
     for (const field of RUN_PATCH_FIELDS) {
       if (field in payload) patch[field] = payload[field];
     }
@@ -224,6 +227,12 @@ export function isRetryEvent(event) {
   );
 }
 
+/** An attempt that has ended never runs again: an event that says so left before the end, however late it comes. */
+function patched(run, patch) {
+  const late = patch.status === 'running' && typeof run.status === 'string' && run.status !== 'running';
+  return late ? run : { ...run, ...patch };
+}
+
 /** Apply a run change to a list, keeping bucket membership honest: an attempt
  *  that leaves a bucket (running -> failed) is dropped from it instead of
  *  lingering as a stale row. */
@@ -237,11 +246,26 @@ export function applyRunChange(runs, bucket, change) {
     return { runs: upsertRun(runs, { ...(current || {}), ...change.run }), missing: false };
   }
   if (!current) return { runs: runs || [], missing: true };
-  const updated = { ...current, ...change.patch };
+  const updated = patched(current, change.patch);
   if (!bucketAccepts(bucket, updated)) {
     return { runs: removeRun(runs, change.runId), missing: false };
   }
   return { runs: upsertRun(runs, updated), missing: false };
+}
+
+/** The newest event id a page has seen; with `applyEventsSince` it makes a read and the stream agree. */
+export function lastEventId(buffer) {
+  return (buffer || []).reduce((newest, event) => Math.max(newest, event.id), 0);
+}
+
+/** A row as the server answered it, brought up to date with what the stream said while the answer was on its way:
+ *  a read that began before an event must not undo it. */
+export function applyEventsSince(run, buffer, seen) {
+  if (!run) return run;
+  return eventsForRun(buffer, run.id)
+    .filter((event) => event.id > seen)
+    .map(runChangeFromEvent)
+    .reduce((row, change) => (change && change.kind === 'patch' ? patched(row, change.patch) : row), run);
 }
 
 /** Bounded ring buffer for the live trail. Duplicate ids (a replay after

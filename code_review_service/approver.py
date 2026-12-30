@@ -876,12 +876,6 @@ def _settle(
         # The dashboard may have switched this repository off; unknown is not on.
         log(f"{prefix}: not approved: the dashboard's auto-approve choices could not be read")
         return "Not approved: the dashboard's auto-approve choices could not be read."
-    try:
-        reviewer = str(reviewer_login() or "")
-    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
-        return read_failed("the posting account", exc)
-    if reviewer and reviewer.lower() == login.lower():
-        return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     if pr_author and pr_author.lower() == login.lower():
         return refuse(f"Not approved: {login} (the approver account) opened this pull request.")
     if moved:
@@ -923,6 +917,13 @@ def _settle(
         return read_failed("the changed files", exc)
     if diff_now != reviewed_diff:
         return take_back("Not approved: the pull request's diff changed since this review (its base moved).")
+    # After what takes an earlier approval back: that does not wait for this answer.
+    try:
+        reviewer = str(reviewer_login() or "")
+    except Exception as exc:  # noqa: BLE001 - on a retry: unknown, and late approvals taken back
+        return read_failed("the posting account", exc)
+    if reviewer and reviewer.lower() == login.lower():
+        return refuse(f"Not approved: the approver key belongs to {login}, the account that posts the reviews.")
     # Only where GitHub itself drops the approval on the next push, in every
     # branch a retarget could carry it to (approval_gate: the repository's
     # rulesets and classic protection, read with the review account's token).

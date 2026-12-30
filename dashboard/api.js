@@ -3,7 +3,7 @@
  * Two coalescing mechanisms, because the event stream can fire far faster than
  * the API should be polled:
  *   - identical in-flight GETs share one promise (a burst of events that all want
- *     the same page produces one request),
+ *     the same page produces one request), except those of the attempts, see `run`,
  *   - `createCoalescer` collapses a burst of refresh requests into one trailing
  *     call and never runs two overlapping refreshes.
  *
@@ -98,6 +98,35 @@ export class ApiClient {
     return this.request('/api/contributor/code', { method: 'POST', body: { github_login: githubLogin }, csrf: true });
   }
 
+  /** What the orchestrator keeps about each repository (memory.js). */
+  memoryRepositories() {
+    return this.request('/api/memory', { method: 'GET' });
+  }
+
+  memory(repoId) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}`, { method: 'GET' });
+  }
+
+  /** `change` is delete, switch on or switch off; `revision` the one shown, so nothing newer is lost. */
+  changeMemory(repoId, note, change) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}/${encodeURIComponent(note.kind)}/${encodeURIComponent(note.name)}`, {
+      method: 'PUT', body: { change, revision: note.revision }, csrf: true,
+    });
+  }
+
+  /** Your own accounts and, for an admin, everybody (notifications.js). */
+  notifications() {
+    return this.request('/api/notifications', { method: 'GET' });
+  }
+
+  putNotifications(id, choice) {
+    return this.request(`/api/notifications/${id}`, { method: 'PUT', body: choice, csrf: true });
+  }
+
+  testNotification(id) {
+    return this.request(`/api/notifications/${id}/test`, { method: 'POST', body: {}, csrf: true });
+  }
+
   async me() {
     const data = await this.request('/api/me', { method: 'GET' });
     const identity = data && typeof data === 'object' ? data : {};
@@ -121,11 +150,13 @@ export class ApiClient {
     if (repo) params.set('repo', repo);
     params.set('limit', String(Math.min(Math.max(1, limit), MAX_PAGE)));
     params.set('offset', String(Math.max(0, offset)));
-    return this.get(`/api/runs?${params.toString()}`);
+    // Not deduplicated either (see `run`): who reads knows which events came before its own read.
+    return this.request(`/api/runs?${params.toString()}`);
   }
 
+  /** Not deduplicated: an answer that is on its way already may be older than the event this read is for. */
   run(runId) {
-    return this.get(`/api/runs/${encodeURIComponent(runId)}`);
+    return this.request(`/api/runs/${encodeURIComponent(runId)}`);
   }
 
   retries({ limit = DEFAULT_PAGE, offset = 0 } = {}) {

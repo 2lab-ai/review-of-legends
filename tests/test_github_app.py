@@ -283,15 +283,24 @@ class GitHubAppTokenTest(_TokenCacheIsolation):
 
     def test_transport_error_is_reported_without_the_jwt(self) -> None:
         def urlopen(request, timeout=None):
-            raise urllib.error.URLError("timed out")
+            raise urllib.error.URLError(TimeoutError("timed out"))
 
         with mock.patch.object(svc.urllib.request, "urlopen", urlopen):
             with self.assertRaises(svc.ServiceError) as caught:
                 svc.github_app_token(_app())
-        self.assertIn("failed: timed out", str(caught.exception))
+        self.assertEqual(str(caught.exception), "GitHub App token for installation 22 failed: TimeoutError")
         self.assertNotIn(JWT_SENTINEL, str(caught.exception))
-        # A failed mint sent nothing; it is not a transport failure of the caller's request.
-        self.assertFalse(hasattr(caught.exception, "transport_error"))
+        # A failed mint sent nothing of the caller's: a read may be made again, and a post did not happen.
+        self.assertEqual((caught.exception.transport_error, caught.exception.request_sent), (True, False))
+        self.assertFalse(svc.post_outcome_is_uncertain(caught.exception))
+
+    def test_an_answer_that_ends_early_is_a_broken_connection(self) -> None:
+        cut = json.dumps({"token": TOKEN_SENTINEL, "expires_at": "2099-01-01T00:00:00Z"}).encode("utf-8")[:-9]
+        with mock.patch.object(svc.urllib.request, "urlopen", lambda request, timeout=None: _RawResponse(cut)):
+            with self.assertRaises(svc.ServiceError) as caught:
+                svc.github_app_token(_app())
+        self.assertNotIn(TOKEN_SENTINEL, str(caught.exception))
+        self.assertEqual((caught.exception.transport_error, caught.exception.request_sent), (True, False), "the read that needed it is made again")
 
     def test_response_without_a_token_does_not_echo_the_body(self) -> None:
         def urlopen(request, timeout=None):
@@ -424,7 +433,7 @@ class GitHubAppMintFailureWhilePostingTest(_TokenCacheIsolation):
     # Each failure is named by the exchange itself; the catch-all in
     # github_app_token ("could not be minted: <type>") would also be not-sent,
     # so the exact message is what proves the exchange handled it.
-    NO_TOKEN_AND_EXPIRY = "GitHub App token for installation 22: GitHub returned no token and expiry"
+    NOT_WHOLE = "GitHub App token for installation 22: GitHub's answer is not whole"
 
     def test_truncated_token_response(self) -> None:
         partial = b'{"token": "' + TOKEN_SENTINEL[:12].encode("ascii")
@@ -434,11 +443,11 @@ class GitHubAppMintFailureWhilePostingTest(_TokenCacheIsolation):
 
     def test_token_response_that_is_not_utf8(self) -> None:
         error = self._post_review(_RawResponse(b'{"token": "\xff\xfe", "expires_at": "2099-01-01T00:00:00Z"}'))
-        self.assertEqual(str(error), self.NO_TOKEN_AND_EXPIRY)
+        self.assertEqual(str(error), self.NOT_WHOLE)
 
     def test_token_response_that_is_not_json(self) -> None:
         error = self._post_review(_RawResponse(b"<html>unicorn</html>"))
-        self.assertEqual(str(error), self.NO_TOKEN_AND_EXPIRY)
+        self.assertEqual(str(error), self.NOT_WHOLE)
 
     def test_read_timeout_on_the_token_response(self) -> None:
         error = self._post_review(_RawResponse(failure=TimeoutError("timed out")))

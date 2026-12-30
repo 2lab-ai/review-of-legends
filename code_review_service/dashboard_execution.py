@@ -37,6 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import notify
 # Single source of truth for run statuses lives in the store (W1).
 from .dashboard_store import TERMINAL_RUN_STATUSES, DashboardStore
 # Per-agent dashboard overrides: key ``agent:<id>`` (dashboard_store.AGENT_SETTING_PREFIX).
@@ -389,8 +390,21 @@ class DashboardRecorder:
         strict: bool = False,
         logger: Optional[Logger] = None,
         seen_at: Optional[str] = None,
+        waited: Optional[float] = None,
+        requested_at: Optional[str] = None,
     ) -> None:
         self._store = store
+        self._waited = waited
+        self._requested_at = requested_at
+        #: The language of the live comment while it says that this attempt waits or runs; None once it says how that ended.
+        self.open_comment = None  # type: Optional[str]
+        #: What a message about this attempt needs (notify.py): the addresses in the reviewed commits of a bot's pull
+        #: request, how far the attempt got, and whether its people know (or must not be told) how it ended.
+        self.co_authors = ()  # type: Tuple[str, ...]
+        self.last_stage = ""
+        self.end_told = False
+        self._unsaved_timing = None  # type: Optional[Dict[str, Any]]
+        self._notes_seen = None  # type: Optional[int]
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -414,6 +428,16 @@ class DashboardRecorder:
     def seen_at(self) -> Optional[str]:
         """When the page read the snapshot this request was made against, or None."""
         return self._seen_at
+
+    def waited(self) -> Optional[float]:
+        """Seconds from when this review was wanted until now: the queue's own count, else since the request."""
+        if self._waited is not None:
+            return self._waited
+        try:
+            asked = dt.datetime.fromisoformat(str(self._requested_at).replace("Z", "+00:00"))
+            return max((dt.datetime.now(dt.timezone.utc) - asked).total_seconds(), 0.0)
+        except (TypeError, ValueError):  # nobody asked, or in a form without a time zone
+            return None
 
     def begin(
         self,
@@ -455,6 +479,7 @@ class DashboardRecorder:
         return self.run_id
 
     def stage(self, stage: str, required: bool = False, **fields: Any) -> None:
+        self.last_stage = stage
         self._update("running", required=required, stage=stage, **fields)
 
     def agents(self, entries: Any, stage: Optional[str] = None, **fields: Any) -> None:
@@ -463,6 +488,88 @@ class DashboardRecorder:
         if stage is not None:
             fields["stage"] = stage
         self._update("running", **fields)
+
+    def timing(self, record: Dict[str, Any]) -> None:
+        """Keep the time account of the attempt. Best effort: it is a record of the review, not a part of it."""
+        if self._store is None or self.run_id is None:
+            return
+        self._unsaved_timing = None
+        try:
+            self._store.set_run_timing(self.run_id, record)
+        except Exception as exc:  # noqa: BLE001
+            self._unsaved_timing = record  # once more when the attempt has its result
+            self._log("WARNING dashboard: keeping the time account failed: %r" % (exc,))
+
+    def review_times(self, repo: str = "") -> List[Dict[str, Any]]:
+        """How long past reviews took, ``repo``'s own among them (timing.usual); nothing when the store cannot say."""
+        if self._store is None:
+            return []
+        try:
+            return self._store.review_times(repo)
+        except Exception as exc:  # noqa: BLE001 - an estimate must never cost the review
+            self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
+            return []
+
+    def notes(self, repo_id: int) -> Tuple[List[Dict[str, Any]], str]:
+        """The pages and reviewers kept for a repository and, when they cannot be read, why."""
+        if self._store is None or not repo_id:
+            return [], "there is no store to keep it in" if repo_id else "GitHub did not say which repository this is"
+        try:
+            self._notes_seen = self._store.repo_notes_mark(repo_id)  # first: what is deleted after it was read is not brought back
+            return self._store.repo_notes(repo_id), ""
+        except Exception as exc:  # noqa: BLE001 - a review without its memory is still a review
+            self._log("WARNING dashboard: reading what is kept for repository %d failed: %r" % (repo_id, exc))
+            return [], "what is kept for this repository could not be read"
+
+    def keep_notes(
+        self, repo_id: int, repo: str, pr: int, edits: List[Dict[str, Any]], limits: Dict[str, int], used: List[Tuple[str, int]],
+        may_not: Callable[[], str] = lambda: "",
+    ) -> str:
+        """Write what this review staged and count the kept reviewers it called; what became of it, in a sentence.
+
+        ``may_not`` is asked right before the texts are written: why they may not
+        be, "" when they may. Best effort: the review is posted already.
+        """
+        if self._store is None or not (edits or used):
+            return ""
+        names = ["%s %s" % (edit["kind"], edit["name"]) for edit in edits]
+        refused = may_not() if edits else ""
+        if refused:
+            self._log("%s pr #%d: nothing written for later reviews: %s" % (repo, pr, refused))
+            return "Nothing was written for later reviews (%s): %s." % (", ".join(names), refused)
+        try:
+            problems = self._store.write_repo_notes(repo_id, edits, "orchestrator", limits, repo=repo, pr=pr, run_id=self.run_id, used=used, seen=self._notes_seen)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARNING dashboard: writing what is kept for %s failed: %r" % (repo, exc))
+            return "Nothing was written for later reviews (%s): the store refused it." % ", ".join(names) if edits else ""
+        written = [name for name, problem in zip(names, problems) if not problem]
+        left_out = ["%s (%s)" % (name, problem) for name, problem in zip(names, problems) if problem]
+        note = " ".join(filter(None, [
+            "Written for later reviews: %s." % ", ".join(written) if written else "",
+            "Not written: %s." % ", ".join(left_out) if left_out else "",
+        ]))
+        if note:
+            self._log("%s pr #%d: %s" % (repo, pr, note))
+        return note
+
+    def tell(self, config: Dict[str, Any], config_dir: Path, event: str, pr: Dict[str, Any], facts: Dict[str, Any]) -> None:
+        """Queue a message about this attempt for the people the pull request belongs to (notify.tell). Best effort.
+
+        One attempt ends once: after *done*, or where nobody knows how it ended, no *failed* follows.
+        """
+        if event == notify.FAILED and self.end_told:
+            return
+        if event != notify.STARTED:
+            self.end_told = True
+        try:
+            told = notify.tell(
+                self._store, config, event=event, run_id=self.run_id or "", pr=pr, facts=facts, addresses=self.co_authors,
+                slack_ready=notify.slack_ready(config, config_dir))
+        except Exception as exc:  # noqa: BLE001 - a message must never cost the review
+            self._log("WARNING queueing the notification %r failed: %r" % (event, exc))
+            return
+        for login, channel in told:
+            self._log("%s pr #%s: notification %r for %s on %s queued" % (facts.get("repo"), facts.get("number"), event, login, channel))
 
     @property
     def has_store(self) -> bool:
@@ -555,9 +662,15 @@ class DashboardRecorder:
         if review_url:
             fields["review_url"] = _clip(review_url, 500)
         self._update("succeeded", **fields)
+        self._keep_unsaved_timing()
 
     def failed(self, error: Any, **fields: Any) -> None:
         self._update("failed", error=_clip(error), **fields)
+        self._keep_unsaved_timing()
+
+    def _keep_unsaved_timing(self) -> None:
+        if self._unsaved_timing is not None:
+            self.timing(self._unsaved_timing)
 
     def _update(self, status: str, required: bool = False, **fields: Any) -> None:
         if self._store is None or self.run_id is None:
@@ -1610,6 +1723,7 @@ def _execute_retry_request(
         # The rereview's late check compares the ledger's review time with the
         # page's snapshot; a request queued without one, with its queue time.
         seen_at=_request_seen_at(request),
+        requested_at=str(request.get("created_at") or "") or None,
         # Fail closed: a claimed request that cannot be recorded durably must
         # not run, or the operator sees a claimed request while an untracked
         # review executes without the crash/duplicate-POST guard.
