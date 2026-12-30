@@ -272,6 +272,13 @@ describe('events applied to runs', () => {
     assert.equal(lastEventId([]), 0);
   });
 
+  it('only the newest read of the open attempt says anything, its error included', () => {
+    const app = readFileSync(fileURLToPath(new URL('./app.js', import.meta.url)), 'utf8');
+    const load = app.slice(app.indexOf('async function loadRun('), app.indexOf('async function loadUsage('));
+    assert.equal(load.split('|| read !== detailReads) return;').length, 3, 'the answer and the error');
+    assert.ok(load.includes('if (state.detail.runId === runId && read === detailReads) state.detail.loading = false;'));
+  });
+
   it('an event from before the end does not start an attempt again, however late it comes', () => {
     const ended = { id: 'r1', status: 'succeeded', updated_at: '2026-12-30T10:00:05+00:00', timing: { total: 900 } };
     const late = { id: 7, run_id: 'r1', kind: 'run_updated', created_at: '2026-12-30T10:00:04+00:00', payload: { status: 'running', timing: { total: 880, running: true } } };

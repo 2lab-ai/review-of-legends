@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import dashboard_execution as dx
 from code_review_service import orchestrator as orc
-from code_review_service import review_session, timing
+from code_review_service import review_mcp, review_session, timing
 from code_review_service import service as svc
 from code_review_service.dashboard_store import MAX_TIMING_CHARS, DashboardStore
 from tests.fake_model import turns
@@ -318,15 +318,17 @@ class InTheReviewTest(Review):
         self.assertEqual((kept["explained"], kept["causes"]), (self.TIME["time_explained"], self.TIME["time_causes"]))
 
     def test_a_tool_connection_that_breaks_after_the_report_costs_only_the_words(self) -> None:
-        connect, gone = review_session.ReviewSession.connect_orchestrator, []
+        answer, broken = review_mcp.ReviewServer.answer, []
 
-        def remembered(session, seconds):
-            connection = connect(session, seconds)
-            gone.append(lambda: session.disconnect(connection))
-            return connection
+        def breaks_once(server, *args, **kwargs):
+            if len(self.lead_requests) == 4 and not broken:
+                broken.append(True)
+                raise ConnectionResetError("gone")
+            return answer(server, *args, **kwargs)
 
-        with mock.patch.object(review_session.ReviewSession, "connect_orchestrator", remembered):
-            self.assertTrue(self.long([report([KEEP])], lambda request: (gone[0](), [report([], **self.TIME)])[1]))
+        with mock.patch.object(review_mcp.ReviewServer, "answer", breaks_once):
+            self.assertTrue(self.long([report([KEEP])], [report([], **self.TIME)]))
+        self.assertEqual(broken, [True])
         self.assertIn("P1 - Address rules are lost on save", self.comments[0]["body"])
         self.assertNotIn("The one reviewer followed", self.body)
         self.assertEqual(len(self.lead_requests), 4, "no model starts over")
