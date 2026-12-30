@@ -257,6 +257,7 @@ _CATEGORY_PATTERNS = {
     VENDORED: _compile(VENDORED_PATTERNS),
 }
 _INSTRUCTIONS = _compile(INSTRUCTION_PATTERNS)
+_TELLS_REVIEWS = _compile((*INSTRUCTION_PATTERNS, "rules/**/*.md", REPO_CONFIG_PATH))
 
 
 def _matches(path: str, patterns: Iterable["re.Pattern[str]"]) -> bool:
@@ -271,6 +272,12 @@ def is_secret_path(path: str) -> bool:
     if base not in ENV_TEMPLATES and (base == ".env" or base.startswith(".env.")):
         return True
     return _matches(path, _SECRET)
+
+
+def instructs_reviews(file_info: dict[str, Any]) -> bool:
+    """Whether this change, a rename without a line of diff included, touches what later reviews are told:
+    ``.rol/``, the repository's rules (service.load_repository_rules) and its review config."""
+    return any(_matches(str(file_info.get(key) or ""), _TELLS_REVIEWS) for key in ("filename", "previous_filename"))
 
 
 def has_generated_header(

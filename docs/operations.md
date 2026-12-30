@@ -898,7 +898,9 @@ A review **passes** when all of these hold:
   binary, or left out by the review scope (generated, documentation, vendored, `review_scope.exclude`,
   secret paths). So does a file GitHub sent no whole patch for, and a base commit that could not be read
   again after the files were listed. When it moved, they are listed again; after three times the attempt fails.
-  A pull request with more files than GitHub lists (3000) is not approved either. To have a kind
+  A pull request with more files than GitHub lists (3000) is not approved either. Nor is one that changes,
+  adds or moves what later reviews are told (`.rol/orchestrator.md`, `.rol/memory/*.md`,
+  `.rol/reviewers/*.md`, `rules/**/*.md`, `.github/rol.config`): a person decides about that. To have a kind
   of file reviewed, and so approvable, add it to `review_scope.include` (see *Review scope*).
   Secret paths are never reviewed, so a pull request that touches one is never approved.
 
@@ -1073,9 +1075,9 @@ Edit `config/reviewer.json`:
   `main`: `review-of-legends/required/main`). The status links the
   dashboard attempt page when `dashboard.public_url` is set (shipped:
   `https://rol.company.example`), else the PR. A status call that fails is logged and
-  noted on the progress comment; it never fails or delays the review. A result that could not
-  leave this host is sent again when the attempt ends, and after that with each watch of the
-  repository, also after a restart, until GitHub has it. Repositories without a
+  noted on the progress comment; it never fails or delays the review. The result of a posted
+  review is kept with the commit in the ledger until GitHub has it: when it could not be set, the
+  daemon sets it with a later watch, also after a restart. Repositories without a
   required agent get no required status, and a dry run makes none. Every repository also gets
   `review-of-legends/reviewed/<base branch>` (see *Commit statuses and merge rulesets*).
   `server-architect` ships required (switch it on for backend server repositories). `doctor`
@@ -1693,9 +1695,9 @@ how everybody is told and what became of the last message, without the addresses
 co-authors of the commits under review, else the people `bot_authors` names for that bot. An address in a
 `Co-Authored-By` trailer is no proof of anything. It counts only when it belongs to a person known here.
 
-**Who may read it.** Before a Slack message about a repository that is not public goes out, the service asks
-GitHub whether this account can read the repository now. Somebody who lost their access while the review
-ran gets nothing, and nobody else is told in their place.
+**Who may read it.** Before a Slack message goes out, the service asks GitHub whether this account can read
+the repository now, whatever it was when the review ran. Somebody who lost their access gets nothing, and
+nobody else is told in their place. A mention names the account as it is called at that moment.
 
 **How a Slack account is found.** By the address the person signed in to the dashboard with, once it is
 linked to their GitHub account with a one-time code (`#contributor`, then `@review-of-legends verify <code>`),

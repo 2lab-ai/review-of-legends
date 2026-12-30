@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-from code_review_service import approver
+from code_review_service import approver, review_scope
 from code_review_service import service as svc
 from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
@@ -1348,6 +1348,15 @@ class SettleTest(unittest.TestCase):
                                            required_failed=False, not_read=[]), [])
         self.assertEqual(len(approver.blockers(all_agents_succeeded=False, blocking_findings=True,
                                                required_failed=True, not_read=[("a", "budget")])), 4)
+
+    def test_what_later_reviews_are_told_is_approved_by_a_person(self) -> None:
+        moved = {"filename": ".rol/orchestrator.md", "previous_filename": "docs/notes.md", "status": "renamed", "changes": 0}
+        gone = {"filename": "docs/old.md", "previous_filename": ".rol/reviewers/money.md", "status": "renamed", "changes": 0}
+        self.assertEqual([review_scope.instructs_reviews(item) for item in (moved, gone, {"filename": ".rol/README.md"}, {},
+                                                                             {"filename": "security.txt", "previous_filename": "rules/api/security.md"},
+                                                                             {"filename": ".github/rol.config"})], [True, True, False, False, True, True])
+        self.assertEqual(approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False, not_read=[], instructions=2),
+                         ["2 file(s) that instruct later reviews changed: a person decides"])
 
     def test_any_file_not_reviewed_in_full_blocks_whatever_the_reason(self) -> None:
         """Too large for the diff budget, cut by GitHub, no patch, binary, or left out by

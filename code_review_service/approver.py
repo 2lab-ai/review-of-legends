@@ -454,6 +454,7 @@ def diff_identity(files: List[Dict[str, Any]]) -> str:
 def blockers(
     *, all_agents_succeeded: bool, blocking_findings: bool, required_failed: bool, not_read: List[Tuple[str, str]],
     filled: int = 0, softened_findings: bool = False, patch_gaps: int = 0, base_confirmed: bool = True,
+    instructions: int = 0,
 ) -> List[str]:
     """Why this review does not pass; [] when it does.
 
@@ -465,7 +466,8 @@ def blockers(
     ``softened_findings``: a reviewer raised a P0/P1 that the orchestrator
     lowered or left out; a person decides on such a head. Without
     ``base_confirmed`` nobody knows that GitHub listed the files for the base
-    the models opened the change against.
+    the models opened the change against. ``instructions`` counts the changed
+    files that tell later reviews what to do (review_scope.instructs_reviews).
     """
     reasons = []
     if not all_agents_succeeded:
@@ -486,6 +488,8 @@ def blockers(
         reasons.append(f"GitHub sent no whole patch for {patch_gaps} file(s)")
     if filled:
         reasons.append(f"{filled} file(s) recovered from the pull request's diff, not from GitHub's own per-file patches")
+    if instructions:
+        reasons.append(f"{instructions} file(s) that instruct later reviews changed: a person decides")
     return reasons
 
 

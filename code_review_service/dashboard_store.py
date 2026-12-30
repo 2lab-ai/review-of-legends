@@ -288,7 +288,7 @@ CREATE TABLE IF NOT EXISTS notices (
     repo         TEXT NOT NULL,
     pr           INTEGER NOT NULL,
     text         TEXT NOT NULL,
-    private      INTEGER NOT NULL DEFAULT 1,
+    private      INTEGER NOT NULL DEFAULT 1, -- only v1.9.0 reads it: 0 for a test message, which is about no repository
     status       TEXT NOT NULL,
     attempts     INTEGER NOT NULL DEFAULT 0,
     due_at       REAL NOT NULL DEFAULT 0,
@@ -454,6 +454,11 @@ class DashboardStore:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             self._add_missing_columns(conn)
+            # v1.9.0 and before kept every login an account was linked under: only the newest speaks for it.
+            conn.execute(
+                "DELETE FROM contributor_identities WHERE user_id > 0 AND EXISTS (SELECT 1 FROM contributor_identities AS newer"
+                " WHERE newer.user_id = contributor_identities.user_id"
+                " AND (newer.verified_at, newer.login) > (contributor_identities.verified_at, contributor_identities.login))")
         self._harden_permissions()
 
     @staticmethod
@@ -1797,6 +1802,8 @@ class DashboardStore:
                 "UPDATE contributor_codes SET used_at = ?, used_by = ? WHERE code_hash = ?",
                 (now, display.lower(), code_hash),
             )
+            # An account has one address: what it was called and linked to before must not speak for it again.
+            conn.execute("DELETE FROM contributor_identities WHERE user_id = ? AND user_id > 0 AND login != ?", (int(user_id or 0), display.lower()))
             conn.execute(
                 "INSERT INTO contributor_identities (login, display_login, email, user_id, verified_at, comment_url)"
                 " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(login) DO UPDATE SET display_login = excluded.display_login,"
@@ -1997,14 +2004,11 @@ class DashboardStore:
             os.close(fd)  # which lets go of it, also when the process ends in between
 
     def add_notice(
-        self, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str, private: bool = True,
+        self, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str,
     ) -> bool:
-        """Put one message into the outbox; False when this attempt already has it.
-
-        ``private``: not everybody can read ``repo``, so before it is sent somebody makes sure that this account can.
-        """
+        """Put one message into the outbox; False when this attempt already has it."""
         with self._write() as conn:
-            return self._add_notice(conn, run_id, user_id, login, event, channel, repo, pr, text, private)
+            return self._add_notice(conn, run_id, user_id, login, event, channel, repo, pr, text)
 
     def add_test_notice(self, user_id: int, login: str, channel: str, text: str, pause: float) -> bool:
         """A test message, unless one is waiting or was asked for within ``pause`` seconds."""
@@ -2013,18 +2017,17 @@ class DashboardStore:
                 "SELECT 1 FROM notices WHERE user_id = ? AND run_id LIKE 'test-%' AND (status IN ('queued', 'sending') OR queued_at > ?)",
                 (int(user_id), time.time() - pause)).fetchone()
             return recent is None and self._add_notice(
-                conn, "test-" + uuid.uuid4().hex, user_id, login, "test", channel, "test", 1, text, False)
+                conn, "test-" + uuid.uuid4().hex, user_id, login, "test", channel, "test", 1, text)
 
     def _add_notice(
         self, conn: sqlite3.Connection, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str,
-        private: bool,
     ) -> bool:
         added = conn.execute(
             "INSERT INTO notices (run_id, user_id, login, event, channel, repo, pr, text, private, status, queued_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, user_id, event, channel) DO NOTHING",
             (_require_text(run_id, "run_id"), _require_pr(user_id), _require_login(login), _require_text(event, "event"),
              _require_text(channel, "channel"), _require_text(repo, "repo"), _require_pr(pr), self._bounded_text(text),
-             1 if private else 0, time.time(), _now()),
+             0 if event == "test" else 1, time.time(), _now()),
         ).rowcount > 0
         conn.execute(
             "DELETE FROM notices WHERE status NOT IN ('queued', 'sending')"

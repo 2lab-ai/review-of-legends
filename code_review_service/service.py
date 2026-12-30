@@ -147,7 +147,7 @@ REQUIRED_STATUS_CONTEXT = "review-of-legends/required"
 # (reviewed_status_context): success once a review has been posted on the PR,
 # any head. Only ever success: a review posts it (also one whose POST outcome is
 # unknown, a head the ledger counts as reviewed), and the scheduler posts it on
-# each new head of a reviewed PR (ReviewScheduler._post_reviewed_statuses). A
+# each new head of a reviewed PR (ReviewScheduler._post_statuses). A
 # run that posts nothing posts no status, so it can never overwrite another PR's
 # success on a shared head. "<base>@<head>" it was last set on is kept per PR in
 # the repository ledger's ``reviewed_status`` map (reviewed_status_key).
@@ -2333,8 +2333,9 @@ class GitHubClient:
                     raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
                                        f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
                 with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
-                    # Its success, and not a page of something between here and GitHub.
-                    succeeded = "json" in str(response.headers.get("Content-Type") or "").lower()
+                    # Its own success, and not the page of something between here and GitHub.
+                    succeeded = bool(response.headers.get("X-GitHub-Request-Id")) and "json" in str(
+                        response.headers.get("Content-Type") or "").lower()
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
                     expected = str(response.headers.get("Content-Length") or "").strip()
@@ -2397,12 +2398,14 @@ class GitHubClient:
                         moved = ServiceError(f"GitHub API {method} {url} was redirected and not carried out; was the repository renamed?")
                         moved.status_code = int(exc.code)  # type: ignore[attr-defined]
                         raise moved from exc
+                    given = exc.headers or {}
+                    limited = exc.code == 429 or exc.code == 403 and (
+                        given.get("Retry-After") is not None or given.get("X-RateLimit-Remaining") == "0")
                     try:
                         detail = exc.read().decode("utf-8", errors="replace")
+                        if limited and "rate limit" not in detail.lower():
+                            detail = f"rate limit: {detail}"  # GitHub has other words for it, and the callers read this one
                     except (OSError, http.client.HTTPException) as cut:
-                        given = exc.headers or {}
-                        limited = exc.code == 429 or exc.code == 403 and (
-                            given.get("Retry-After") is not None or given.get("X-RateLimit-Remaining") == "0")
                         if method == "GET" and not limited:
                             # What a refused read means is in its body: a 404 may be a missing file or commit.
                             raise _broken_connection(f"GitHub API GET {url} failed: {exc.code}, and its body", cut) from cut
@@ -2826,6 +2829,14 @@ class GitHubClient:
         return (str(permission) if isinstance(permission, str) and permission else None,
                 notify.account_number(user.get("id")) if isinstance(user, dict) else 0)
 
+    def login_of(self, user_id: int) -> str:
+        """What the account with this number is called now."""
+        found = self.request("GET", f"user/{int(user_id)}")
+        login = str(found.get("login") or "") if isinstance(found, dict) and notify.account_number(found.get("id")) == int(user_id) else ""
+        if not login:
+            raise ServiceError(f"GitHub did not say what account {user_id} is called")
+        return login
+
     def list_waiting_runs(self, head_sha: str) -> list[dict[str, Any]]:
         """Workflow runs of ``head_sha`` waiting for a maintainer's approval (fork pull requests).
 
@@ -3098,15 +3109,10 @@ def reviewed_status_heads(bucket: dict[str, Any]) -> dict[str, Any]:
     return heads if isinstance(heads, dict) else {}
 
 
-#: In a repository's bucket: PR number -> ``{"head", "context", "state", "description"}`` of the last word on a
-#: required check that never left this host. The watcher sends it (scheduler._send_unsent_checks).
-UNSENT_CHECKS = "unsent_checks"
-
-
-def unsent_checks(bucket: dict[str, Any]) -> dict[str, Any]:
-    """``UNSENT_CHECKS`` of this repository; the caller holds STATE_LOCK."""
-    found = bucket.get(UNSENT_CHECKS)
-    return found if isinstance(found, dict) else {}
+#: In the ledger entry of a reviewed pull request: ``{"context", "state", "description", "url"}``, what its required
+#: check has to say. It is saved with the entry and taken out once GitHub has it: a stop or a lost connection in between
+#: leaves no check pending for good, because the watcher sends what is still there (scheduler._post_statuses).
+VERDICT = "required_verdict"
 
 
 def record_reviewed_status(bucket: dict[str, Any], number: Any, key: str) -> None:
@@ -8080,31 +8086,28 @@ def review_pr(
     # fails is logged and noted on the progress comment, never raised.
     status_notes: list[str] = []
     status_open = False  # a pending status went up and no terminal one followed
-    status_unsent: tuple[str, str] | None = None  # a terminal one that never left this host
     unfinished_review = "review did not finish; check the dashboard"
     status_context = required_status_context(pr)
 
-    def keep_unsent(state_name: str = "", description: str = "") -> None:
-        """Remember a check for the watcher, or nothing any more: this process may end before the next try."""
+    def drop_verdict() -> None:
+        """Nothing is left to send for this pull request's required check."""
         with STATE_LOCK:
-            unsent = unsent_checks(state)
-            if not state_name and str(number) not in unsent:
+            entry = (state.get("reviewed") or {}).get(str(number))
+            if not isinstance(entry, dict) or entry.pop(VERDICT, None) is None:
                 return
-            unsent.pop(str(number), None)
-            if state_name:
-                unsent[str(number)] = {"head": str(head_sha), "context": status_context, "state": state_name, "description": description}
-            state[UNSENT_CHECKS] = unsent
             if state_path is not None:
                 try:
                     save_state(state_path, full_state if full_state is not None else state)
                 except OSError as exc:
-                    log(f"{client.repo} pr #{number}: WARNING state save after an unsent status failed: {exc}")
+                    log(f"{client.repo} pr #{number}: WARNING state save after a required status failed: {exc}")
 
     def required_status(state_name: str, description: str) -> None:
-        nonlocal status_open, status_unsent
+        nonlocal status_open
         if not required_ids or dry_run:
             return
-        was_open, status_open, status_unsent = status_open, state_name == "pending", None
+        status_open = state_name == "pending"
+        if status_open:
+            drop_verdict()  # an earlier attempt's, which must not go out over this one's
         try:
             client.create_commit_status(
                 str(head_sha),
@@ -8115,17 +8118,15 @@ def review_pr(
             )
         except Exception as exc:  # noqa: BLE001 - a status must never cost the review
             log(f"{client.repo} pr #{number}: WARNING {status_context} status {state_name} failed: {exc}")
-            if was_open and state_name != "pending" and getattr(exc, "request_sent", True) is False:
-                status_open, status_unsent = True, (state_name, description)  # once more when the attempt ends
-                keep_unsent(state_name, description)
             status_notes.append(f"The {status_context} commit status ({state_name}) could not be set.")
         else:
-            keep_unsent()
+            if not status_open:
+                drop_verdict()
 
     def close_status() -> None:
-        """The last word on a check left open: what could not be sent, else that the attempt did not finish."""
+        """A check that nobody closed: the attempt did not finish."""
         if status_open:
-            required_status(*(status_unsent or ("error", unfinished_review)))
+            required_status("error", unfinished_review)
 
     def reviewed_success(description: str) -> None:
         """Set ``review-of-legends/reviewed/<base>`` to success once a review is posted.
@@ -8964,7 +8965,10 @@ def review_pr(
                 for group in comment_groups
             ]
             all_agents_succeeded = len(answered_by - unfinished) == len(called)
-            can_approve = approval_enabled(config) and base_confirmed and not differing and can_approve_pr(client, config, pr)
+            # What later reviews are told is approved by a person, whichever account would approve it here.
+            instructions = sum(1 for item in files if review_scope.instructs_reviews(item))
+            can_approve = (approval_enabled(config) and base_confirmed and not differing and not instructions
+                           and can_approve_pr(client, config, pr))
             # Use raw agent results, not the post-normalization ``findings``, so a
             # P0/P1 that fails to map onto an added diff line still blocks APPROVE.
             # As raised, before the check: a model's word that a blocker does not hold is
@@ -9128,10 +9132,17 @@ def review_pr(
                 finish_ui_diff()
                 cleanup_review_run_dir(run_dir, config)
                 raise
+            skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
+            open_ = [agent_id for agent_id in required_ids if agent_id in unfinished]
+            verdict = ("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures)) if verdict_failures else ("success", (
+                f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
+                else f"no P0/P1 finding; a run of {', '.join(open_)} did not finish" if open_
+                else f"required reviewers passed: {', '.join(required_ids)}"))
             # P1 idempotency: the GitHub review POST is irreversible. Record the
             # reviewed head SHA before doing anything else (summary, etc.) and flush
             # to disk so a downstream failure or process kill cannot cause the next
-            # poll cycle to repost the review.
+            # poll cycle to repost the review. With it goes what the required check
+            # has to say: nothing else would set it for a head the ledger has.
             with STATE_LOCK:
                 state.setdefault("reviewed", {})[str(number)] = {
                     "head_sha": head_sha,
@@ -9140,6 +9151,9 @@ def review_pr(
                     "review_event": review_event,
                     "version": version,
                     "agents": called,
+                    **({VERDICT: {
+                        "context": status_context, "state": verdict[0], "description": status_description(verdict[1]),
+                        "url": required_status_target(config, recorder.run_id, pr)}} if required_ids else {}),
                 }
                 if isinstance(state.get("failed"), dict):
                     state["failed"].pop(str(number), None)
@@ -9150,9 +9164,6 @@ def review_pr(
                         log(f"{repo} pr #{number}: WARNING state save after review failed: {exc}")
             # Only a confirmed GitHub POST (plus the durable ledger record above) may
             # mark the attempt succeeded. Everything after this point is best effort.
-            tell(notify.DONE, review_url=review_url, unread=unread, files=len(scope.reviewed), counts=collections.Counter(
-                extract_priority(raw) for result in results for raw in result.get("findings") or []),
-                blocking=bool(verdict_failures) or any(raw_finding_is_p0_p1(raw) for result in results for raw in result.get("findings") or []))
             recorder.succeeded(
                 review_url=review_url,
                 stage="posted",
@@ -9161,20 +9172,16 @@ def review_pr(
                 total_agents=len(called),
                 llm=attempt_llm(),
             )
+            # Before the messages and the memory, which may take a while: a merge waits for these.
+            required_status(*verdict)
+            reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
+            tell(notify.DONE, review_url=review_url, unread=unread, files=len(scope.reviewed), counts=collections.Counter(
+                extract_priority(raw) for result in results for raw in result.get("findings") or []),
+                blocking=bool(verdict_failures) or any(raw_finding_is_p0_p1(raw) for result in results for raw in result.get("findings") or []))
             kept_note = "" if read_only else recorder.keep_notes(
                 repo_id, repo, number, [*(edit.row() for edit in (memory.edits if memory else [])), *roster.edits()],
                 {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT},
                 used=roster.used(called), may_not=lambda: repo_memory.why_no_access(pr, client.collaborator))  # again: a review takes a while
-            if verdict_failures:
-                required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
-            else:
-                skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
-                open_ = [agent_id for agent_id in required_ids if agent_id in unfinished]
-                required_status("success", (
-                    f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
-                    else f"no P0/P1 finding; a run of {', '.join(open_)} did not finish" if open_
-                    else f"required reviewers passed: {', '.join(required_ids)}"))
-            reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
             # G3 runs only here, after a confirmed POST: the review body that names these
             # threads is on the PR. A failed or unknown POST raised above and resolves nothing.
             if thread_plan.resolve:
@@ -9212,6 +9219,7 @@ def review_pr(
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
                     base_confirmed=base_confirmed,
+                    instructions=instructions,
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under

@@ -324,6 +324,26 @@ class InTheReviewTest(Review):
         self.assertEqual(waited, [True])
         self.assertTrue(any("At work now: orchestrator (for a moment)." in body for body in self.client.progress_bodies))
 
+    def test_who_waited_for_the_reviewers_has_not_worked_all_that_time(self) -> None:
+        self.known(0.2)
+        seen, run_agent, schedule_lines = [], svc.run_agent, timing.schedule_lines
+
+        def slow_reviewer(*args, **kwargs):
+            time.sleep(1.5)
+            return run_agent(*args, **kwargs)
+
+        def lines(*args, working=(), **more):
+            if len(self.lead_requests) == 3:  # it checks what the reviewer said
+                seen.extend(working)
+            return schedule_lines(*args, working=working, **more)
+
+        self.lead = [[("diff", {})], [call("correctness")], lambda request: (wait_for(lambda: bool(seen), 5), [report([KEEP])])[1]]
+        with mock.patch.object(timing, "schedule_lines", lines), mock.patch.object(svc, "OVERDUE_NOTE_SECONDS", 0.05), \
+             mock.patch.object(svc, "run_agent", slow_reviewer):
+            self.assertTrue(self.review())
+        self.assertEqual(seen[0][0], "orchestrator")
+        self.assertLess(seen[0][1], 1.5, "it counts from when it went on")
+
     def test_who_waits_for_a_slot_is_not_at_work(self) -> None:
         self.known(0.01)
         bodies = []
