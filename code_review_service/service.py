@@ -247,6 +247,8 @@ STATE_LOCK = threading.RLock()
 
 #: Past its usual time a review says who is at work, and again after this many seconds.
 OVERDUE_NOTE_SECONDS = 180.0
+#: How long the end of an attempt waits for a comment that is being written.
+COMMENT_WAIT_SECONDS = 60.0
 
 #: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
 RUNNING = timing.Running()
@@ -262,6 +264,7 @@ class Finding:
     body: str
     confidence: float = 0.0
     priority: int | None = None
+    sources: tuple = ()  # the runs behind it as the report names them, "correctness.2#3"
 
 
 class ServiceError(RuntimeError):
@@ -383,10 +386,14 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ServiceError("config.watch_interval_seconds must be a positive integer")
     review_caps(config)
     try:
-        notify.settings(config)
+        token_file = notify.settings(config)["token_file"]
         repo_memory.settings(config)
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
+    if token_file:
+        # Beside the file itself: the dashboard may reach the daemon's config through a link.
+        # Not resolved itself: a link is refused where the token is read (notify.read_token).
+        config["notifications"]["slack"]["token_file"] = str(path.resolve().parent / Path(token_file).expanduser())
     time_zone = config.get("display_time_zone")
     if time_zone not in (None, "") and not timing.is_zone(time_zone):
         raise ServiceError(
@@ -1312,10 +1319,15 @@ def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     return {"model": model, "effort": effort.strip().lower()}
 
 
+#: Who has a run, a prompt file and a row in the time account beside the reviewers.
+RUN_NAMES = frozenset({orchestrator.ID, "visual-outline", "executive-summary"})
+
+
 def validate_orchestrator_config(config: dict[str, Any]) -> None:
     """ValueError when the config's ``orchestrator`` block is malformed: load_config refuses it at startup."""
-    if any(str(agent.get("id")) == orchestrator.ID for agent in config.get("agents") or [] if isinstance(agent, dict)):
-        raise ValueError(f"config.agents id {orchestrator.ID!r} is taken: it is the orchestrator's own")
+    for agent in config.get("agents") or []:
+        if isinstance(agent, dict) and str(agent.get("id")) in RUN_NAMES:
+            raise ValueError(f"config.agents id {agent['id']!r} is taken: it is the name of another part of the review")
     if orchestrator.SETTING not in config:
         return
     block = config[orchestrator.SETTING]
@@ -2529,36 +2541,34 @@ class GitHubClient:
             payload["target_url"] = target_url
         return self.request("POST", f"repos/{self.repo}/statuses/{sha}", payload)
 
-    def list_issue_comments(self, number: int, deadline: float | None = None) -> list[dict[str, Any]]:
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
-        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True, deadline=deadline)
+        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True)
 
-    def create_issue_comment(self, number: int, body: str, deadline: float | None = None) -> Any:
-        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body}, deadline=deadline)
+    def create_issue_comment(self, number: int, body: str) -> Any:
+        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
-    def update_issue_comment(self, comment_id: int, body: str, deadline: float | None = None) -> Any:
-        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body}, deadline=deadline)
+    def update_issue_comment(self, comment_id: int, body: str) -> Any:
+        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
 
     def delete_issue_comment(self, comment_id: int) -> Any:
         return self.request("DELETE", f"repos/{self.repo}/issues/comments/{comment_id}")
 
-    def upsert_issue_comment(self, number: int, marker: str, body: str, deadline: float | None = None) -> Any:
-        """Edit the comment that starts with ``marker``, or post one. ``deadline``: as in ``request``, for all of it."""
+    def upsert_issue_comment(self, number: int, marker: str, body: str, unless: Callable[[], bool] | None = None) -> Any:
+        """Edit the comment that starts with ``marker``, or post one. ``unless`` is asked right before: true, and nothing is written."""
         # Only update an existing marker comment if it was authored by the
         # same identity the daemon uses to post. A different PR participant
         # who copy-pasted the marker text must not be edited; nor a reply of ours
         # that quotes it, so it counts at the start only.
         bot_login = self.bot_login()
-        limit: dict[str, Any] = {} if deadline is None else {"deadline": deadline}
-        for comment in self.list_issue_comments(number, **limit):
-            if not str(comment.get("body", "")).lstrip().startswith(marker):
-                continue
-            user = comment.get("user") or {}
-            author = str(user.get("login", "") or "")
-            if not bot_login or author != bot_login:
-                continue
-            return self.update_issue_comment(int(comment["id"]), body, **limit)
-        return self.create_issue_comment(number, body, **limit)
+        if not bot_login:
+            # A second comment beside the first one would never be corrected: asked again the next time.
+            self._bot_login = None
+            raise ServiceError(f"GitHub did not say whose comment to look for on #{number}")
+        found = own_marker_comment(self.list_issue_comments(number), marker, bot_login)
+        if unless is not None and unless():
+            return None
+        return self.create_issue_comment(number, body) if found is None else self.update_issue_comment(int(found["id"]), body)
 
     # Every PR comment of the repository updated since a time: what the
     # scheduler reads for @review-of-legends commands (mentions.py), oldest
@@ -2715,7 +2725,11 @@ class GitHubClient:
         return base64.b64decode(raw).decode("utf-8", errors="replace"), str(data.get("sha") or "")
 
     def collaborator_permission(self, login: str) -> str | None:
-        """The login's base permission on the repository (admin, write, read, none), or None if unknown.
+        return self.collaborator(login)[0]
+
+    def collaborator(self, login: str) -> tuple[str | None, int]:
+        """The login's base permission on the repository (admin, write, read, none), None if unknown, and whose account
+        GitHub answered for (its number, 0 when it does not say).
 
         ``permission``, not ``role_name``: a custom repository role keeps its
         base permission there (maintain reads as write, triage as read).
@@ -2726,12 +2740,13 @@ class GitHubClient:
             )
         except ServiceError as exc:
             if getattr(exc, "status_code", None) == 404:
-                return None
+                return None, 0
             raise
         if not isinstance(data, dict):
-            return None
-        permission = data.get("permission")
-        return str(permission) if isinstance(permission, str) and permission else None
+            return None, 0
+        permission, user = data.get("permission"), data.get("user")
+        return (str(permission) if isinstance(permission, str) and permission else None,
+                notify.account_number(user.get("id")) if isinstance(user, dict) else 0)
 
     def list_waiting_runs(self, head_sha: str) -> list[dict[str, Any]]:
         """Workflow runs of ``head_sha`` waiting for a maintainer's approval (fork pull requests).
@@ -3376,24 +3391,28 @@ def load_rol_files(change: review_tools.Change, trusted_ref: str, memory: bool =
         code, listed, cut = change.git(["ls-tree", "-r", "-l", "-z", trusted_ref, "--", *names])
         if code != 0 or cut:
             raise ServiceError(f"failed to list {repo_memory.FOLDER}/ at {trusted_ref}")
-        sizes: dict[str, int] = {}
+        blobs: dict[str, tuple[str, int]] = {}
         for entry in listed.decode("utf-8", errors="replace").split("\0"):
             meta, _, path = entry.partition("\t")
             parts = meta.split()
             if len(parts) < 4 or parts[1] != "blob" or parts[0] == "120000" or not parts[3].isdigit() or change.secret(path):
                 continue
             if path == repo_memory.LEAD_FILE or path.endswith(".md") and path.rpartition("/")[0] + "/" in folders:
-                sizes[path] = int(parts[3])
+                blobs[path] = parts[2], int(parts[3])
         found: dict[str, str] = {}
         left = MAX_ROL_BYTES
-        for path in sorted(sizes, key=lambda path: (path != repo_memory.LEAD_FILE, path)):  # the lead file first: it matters most
-            if sizes[path] > left or len(found) >= MAX_ROL_FILES:
+        for path in sorted(blobs, key=lambda path: (path != repo_memory.LEAD_FILE, path)):  # the lead file first: it matters most
+            blob, size = blobs[path]
+            if not repo_memory.PAGE.fullmatch(path.rpartition("/")[2][:-3].lower()):
+                found[path] = ""  # nobody can call it by that name: who reads the files says so
                 continue
-            code, text, _ = change.git(["cat-file", "blob", f"{trusted_ref}:{path}"], limit=MAX_ROL_BYTES)
+            if size > left or sum(1 for text in found.values() if text) >= MAX_ROL_FILES:
+                continue
+            code, text, _ = change.git(["cat-file", "blob", blob], limit=MAX_ROL_BYTES)
             if code != 0:
                 raise ServiceError(f"failed to read {path} at {trusted_ref}")
             found[path] = text.decode("utf-8", errors="replace")
-            left -= sizes[path]
+            left -= size
         return found
     except (review_tools.ToolError, OSError) as exc:
         raise ServiceError(f"failed to read {repo_memory.FOLDER}/ at {trusted_ref}: {exc}") from exc
@@ -3895,6 +3914,8 @@ def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[li
         except Exception as exc:  # noqa: BLE001 - see above
             log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
             return listed, base, False
+        if len({repo_memory.repository_id(pr), repo_memory.repository_id(current)} - {0}) > 1:
+            raise ServiceError(f"{client.repo} is another repository now")
         if now.get("ref") not in (None, named.get("ref")):
             raise ServiceError(f"the pull request was retargeted to {now.get('ref')} while its files were listed")
         if (current.get("head") or {}).get("sha") not in (None, head):
@@ -4741,6 +4762,14 @@ def start_ui_diff_job(
     return ui_diff.Job(target, str((pr.get("head") or {}).get("sha") or "")).start()
 
 
+def own_marker_comment(comments: Iterable[dict[str, Any]], marker: str, bot_login: str) -> dict[str, Any] | None:
+    """The service's comment that opens with ``marker``: not somebody else's copy of it, nor a reply of ours that quotes it."""
+    return next((
+        comment for comment in comments
+        if bot_login and str((comment.get("user") or {}).get("login") or "") == bot_login
+        and str(comment.get("body") or "").lstrip().startswith(marker)), None)
+
+
 def post_ui_diff_section(client: Any, config: dict[str, Any], number: int, section: str) -> Any:
     """Put ``section`` on the service's own outline comment, replacing the last one.
 
@@ -4750,15 +4779,9 @@ def post_ui_diff_section(client: Any, config: dict[str, Any], number: int, secti
     outline (visual_outline_exists).
     """
     marker = config.get("visual_marker", VISUAL_MARKER)
-    bot_login = client.bot_login()
-    for comment in client.list_issue_comments(int(number)):
-        body = str(comment.get("body", ""))
-        if marker not in body:
-            continue
-        author = str((comment.get("user") or {}).get("login", "") or "")
-        if not bot_login or author != bot_login:
-            continue
-        return client.update_issue_comment(int(comment["id"]), ui_diff.merge_section(body, section))
+    found = own_marker_comment(client.list_issue_comments(int(number)), marker, client.bot_login())
+    if found is not None:
+        return client.update_issue_comment(int(found["id"]), ui_diff.merge_section(str(found.get("body") or ""), section))
     return client.create_issue_comment(int(number), ui_diff.merge_section(ui_diff.pending_outline_body(marker), section))
 
 
@@ -5171,7 +5194,7 @@ def build_progress_comment_body(
         agent_label = f"{entry['agent']} (required)" if entry.get("required") else entry["agent"]
         lines.append(
             f"| {index} | {progress_table_cell(agent_label)} "
-            f"| {progress_table_cell(entry['focus'])} | "
+            f"| {progress_table_cell(inert_text(entry['focus']))} | "
             f"{format_progress_status(entry.get('status', 'queued'))} "
             f"| {progress_table_cell(format_model_cell(entry))} "
             f"| {progress_table_cell(format_token_pair(entry))} "
@@ -5225,6 +5248,7 @@ def update_progress_comment(
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
+    unless: Callable[[], bool] | None = None,
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -5239,7 +5263,8 @@ def update_progress_comment(
         visual_meta=visual_meta,
         schedule=schedule,
     )
-    client.upsert_issue_comment(int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body)
+    client.upsert_issue_comment(
+        int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body, **({"unless": unless} if unless else {}))
 
 
 def try_update_progress_comment(
@@ -5256,6 +5281,7 @@ def try_update_progress_comment(
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
+    unless: Callable[[], bool] | None = None,
 ) -> None:
     if dry_run or not progress_comment_enabled(config):
         return
@@ -5273,8 +5299,9 @@ def try_update_progress_comment(
             summary_meta=summary_meta,
             visual_meta=visual_meta,
             schedule=schedule,
-            )
-    except ServiceError as exc:
+            unless=unless,
+        )
+    except Exception as exc:  # noqa: BLE001 - only a comment: whatever breaks here must not count as a failed attempt
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
 
 
@@ -5381,7 +5408,7 @@ def normalize_findings(
                 confidence = float(raw.get("confidence", raw.get("confidence_score", 0.0)))
             except (TypeError, ValueError, OverflowError):
                 confidence = 0.0
-            finding = Finding(agent_id, path, line, severity, title, body, confidence, priority)
+            finding = Finding(agent_id, path, line, severity, title, body, confidence, priority, tuple(raw.get("sources") or ()))
             key = (path, line, normalize_finding_title(title))
             if key not in kept or finding_sort_key(finding) < finding_sort_key(kept[key]):
                 kept[key] = finding
@@ -5677,8 +5704,10 @@ def build_review_body(
             f"Tokens ({scope}): {format_token_pair(totals)} "
             f"({totals['agents_with_usage']}/{invocations} runner invocations reported usage)"
         )
+    time_line = None  # where it is
     if time_account:
         lines[-1] += "  "
+        time_line = len(lines)
         lines.append(f"Time: {timing.headline(time_account)}")
     if files_total is not None:
         lines[-1] += "  "
@@ -5701,8 +5730,7 @@ def build_review_body(
         if report.reviewer_choice:
             lines[-1] += f" {plain_report_text(report.reviewer_choice)}"
         lines.extend(["", counts])
-        made = made_reviewers.made_lines(roster, plain_report_text) if roster else []
-        lines.extend(["", *made] if made else [])
+    made_at = len(lines)
     lines.extend(["", "### Agent summaries"])
     if report is not None and len(results) > 1:
         lines.append("_As each reviewer wrote it, before the orchestrator checked and merged the findings._")
@@ -5748,12 +5776,15 @@ def build_review_body(
         lines.append("No line-level findings were produced for added lines in this diff.")
     lines.append("")
     time_at = len(lines)
-    if kept:
-        lines.extend([*repo_memory.saved_lines(kept, plain_report_text), ""])
     footer = "_Generated by Review of Legends._"
     # The lifecycle sections take only what the rest of the body leaves under
     # GitHub's limit, so they never turn a body that fit into a refused review.
     budget = [MAX_REVIEW_BODY_CHARS - len("\n".join(lines)) - len(footer) - 1]
+    # What this review changes for later ones comes first. Without the room for it, the progress note still names it.
+    made = made_reviewers.made_lines(roster, inert_text) if roster else []
+    made = ["", *bounded_section(made[:1], made[1:], budget)[:-1]] if made else []
+    pages = repo_memory.saved_lines(kept or [], inert_text)
+    pages = bounded_section(pages[:2], pages[2:], budget) if pages else []
     if not_read:
         # First in the budget: a reader must be able to tell what no agent saw.
         head = ["### Files this review did not read"]
@@ -5839,13 +5870,18 @@ def build_review_body(
             budget[0] -= size
             told.extend(part)
         lines[time_at:time_at] = [*told, ""] if told else []
+    lines[time_at:time_at] = pages
+    lines[made_at:made_at] = made if len(made) > 1 else []
     lines.append(footer)
+    if time_line is not None and sum(len(line) + 1 for line in lines) - 1 > MAX_REVIEW_BODY_CHARS:
+        del lines[time_line]  # never the reason why GitHub refuses a review
     return "\n".join(lines)
 
 
 def inert_text(text: str) -> str:
     """``plain_report_text`` in which a handle notifies nobody and an address is no link."""
-    return plain_report_text(text).replace("@", "@\u200b").replace("://", ":\u200b//")
+    text = plain_report_text(text).replace("@", "@\u200b").replace("://", ":\u200b//")
+    return re.sub(r"(?i)\bwww\.", lambda found: found[0][:-1] + "\u200b.", text)
 
 
 def code_span(text: str) -> str:
@@ -7977,14 +8013,14 @@ def review_pr(
 
     def progress(phase: str, note: str = "", over: bool = False) -> None:
         """Bring the live comment up to date; ``over``: the attempt has ended, posted or not."""
+        if over:
+            ended.set()  # first: an overdue note on its way is not written any more, and the lock comes free
+            recorder.open_comment = None
         with progress_lock:
             shown.update(phase=phase, note=note)
-            if over:
-                ended.set()
-                recorder.open_comment = None
             show_progress(phase, note, over)
 
-    def show_progress(phase: str, note: str, over: bool) -> None:
+    def show_progress(phase: str, note: str, over: bool, unless: Callable[[], bool] | None = None) -> None:
         now = dt.datetime.now(dt.timezone.utc)
         # The orchestrator waits for the reviewers it called: it is at work only without them.
         working = (session.at_work() if session is not None else []) or [
@@ -8005,6 +8041,7 @@ def review_pr(
             schedule=timing.schedule_lines(
                 progress_language, started_at, usual_time, now, time_zone, finished=over, working=working,
                 sized=diff_size is not None),
+            **({"unless": unless} if unless else {}),
         )
 
     def still_running(first: float) -> None:
@@ -8015,7 +8052,7 @@ def review_pr(
             try:
                 with progress_lock:
                     if not ended.is_set():
-                        show_progress(shown["phase"], shown["note"], False)
+                        show_progress(shown["phase"], shown["note"], False, unless=ended.is_set)
             except Exception as exc:  # noqa: BLE001 - only a comment
                 log(f"{client.repo} pr #{number}: WARNING updating the overdue progress comment failed: {exc}")
 
@@ -8044,8 +8081,7 @@ def review_pr(
         # ``ladder`` is what every runner argv receives; ``policy`` is what the PR
         # and the attempt publish, and it is withheld unless every argv runs it.
         ladder = policy
-        # {}: a reviewer of the repository, on the default runner (made_reviewers.py).
-        if not policy_applies_everywhere(config, policy, [*agents, {}], outline_enabled=outline_settings["enabled"]):
+        if not policy_applies_everywhere(config, policy, agents, outline_enabled=outline_settings["enabled"]):
             # e.g. the Codex CLI rollback argv on any agent: it runs its own model.
             # Publishing the resolved ladder would name a model that never ran.
             log(f"{client.repo} pr #{number}: a runner argv does not take a model policy; not publishing one")
@@ -8096,7 +8132,7 @@ def review_pr(
                 RUNNING.expect(client.repo, number, started_at.timestamp() + usual_time.middle)
                 if required_ids:  # said again with the time, where the merge box shows it
                     done = timing.period(*usual_time.ends(started_at), time_zone)
-                    required_status("pending", f"required reviewers running: {', '.join(required_ids)}; done about {done}")
+                    required_status("pending", f"done about {done}; required reviewers running: {', '.join(required_ids)}")
                 progress("Fetching the change")
                 if recorder.open_comment is not None:
                     threading.Thread(target=still_running, args=(max(usual_time.high - timeline.total(), 0.0) + 1,), daemon=True,
@@ -8162,8 +8198,8 @@ def review_pr(
                 if not run_dir.exists():
                     log(f"{repo} pr #{number}: removed {run_dir.name} after a failed clone ({freed / (1024 * 1024):.1f} MiB)")
             raise
-        if author_is_bot:  # its commits say for whom it opened the pull request
-            recorder.co_authors = notify.co_authors(commit_messages(source_dir, base_sha, str(head_sha)))
+        if author_is_bot and not dry_run and notify.settings(config)["enabled"]:  # its commits say for whom it opened the pull request
+            recorder.co_authors = notify.co_authors(commit_co_authors(source_dir, base_sha, str(head_sha)))
         tell(notify.STARTED, until=None if usual_time is None else timing.spans_text(
             progress_language, started_at, usual_time, time_zone))
         # From here on the clone exists on disk. Whatever happens next — a posted
@@ -8219,7 +8255,8 @@ def review_pr(
             repo_id = repo_memory.repository_id(pr)
             # What the orchestrator kept for this repository in earlier reviews, and why this one may keep nothing.
             notes, notes_problem = recorder.notes(repo_id)
-            read_only = repo_memory.why_read_only(pr, memory_settings["read_only_authors"]) or notes_problem
+            read_only = (repo_memory.why_read_only(pr, memory_settings["read_only_authors"]) or notes_problem
+                         or repo_memory.why_no_access(pr, client.collaborator))
             if memory_settings["enabled"]:
                 pages = [note for note in notes if note["kind"] == repo_memory.KIND]
                 memory = repo_memory.Memory(pages, repo_memory.own_files(rol_files), read_only=read_only)
@@ -8245,11 +8282,21 @@ def review_pr(
                 prompt_kwargs[reviewer.id] = {"prompt_text": reviewer.instructions}
                 by_id[reviewer.id] = {"id": reviewer.id, "focus": reviewer.subject}
 
+            # They run on the default runner. Without one no such reviewer could answer, and one that
+            # is called and fails counts against the review.
+            default_runner = (config.get("agent_runner") or {}).get("command")
+            if own_reviewers and not default_runner:
+                log(f"{repo} pr #{number}: no agent_runner.command: {made_reviewers.FOLDER} is not used")
+                own_reviewers = []
             # An admin may have switched one off: when the store that says so cannot be read, none is made.
             unknown = bool(notes_problem) and (recorder.has_store or dashboard_execution.dashboard_configured(config))
+            may_make = lead_settings["make_reviewers"] and bool(default_runner)
             roster = made_reviewers.Roster(
-                [note for note in notes if note["kind"] == made_reviewers.KIND] if lead_settings["make_reviewers"] else [],
-                own_reviewers, taken, read_only=read_only, can_make=lead_settings["make_reviewers"] and not unknown, on_made=add_reviewer)
+                [note for note in notes if note["kind"] == made_reviewers.KIND] if may_make else [],
+                own_reviewers, taken, read_only=read_only, can_make=may_make and not unknown, on_made=add_reviewer)
+            if policy and (roster.can_make or roster.reviewers) and not policy_applies(default_runner, policy):
+                log(f"{repo} pr #{number}: the runner of this repository's reviewers takes no model policy; not publishing one")
+                policy = None
 
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
@@ -8529,19 +8576,23 @@ def review_pr(
                 # What succeeded is kept on the attempt with the base and diff it was
                 # reviewed against and the language it is written in, so a dashboard
                 # retry on the same head, base, diff and language runs only the rest;
-                # a result over the store's caps is not kept.
+                # a result over the store's caps is not kept. Nor is any when a reviewer of the repository
+                # raised a P0/P1: it is not carried over, and the others' answers alone would look clean.
+                carried = [] if raw_results_have_p0_p1(
+                    [result for result in successful_agents if result.get("agent") in repository_ids]) else successful_agents
                 stamp = {REVIEWED_BASE_KEY: base_sha, REVIEWED_DIFF_KEY: diff_sha, REVIEWED_LANGUAGE_KEY: review_language}
                 kept = dashboard_execution.bounded_agent_results(
                     [{**{key: value for key, value in result.items() if key != review_session.UNFINISHED}, **stamp,
                       **({review_session.UNFINISHED: session.unfinished()[str(result.get("agent"))]}
                          if result.get("agent") in unfinished else {})}
                      # The next attempt may give the name of a repository's reviewer to another one: those run again.
-                     for result in orchestrator.merge_runs(successful_agents) if result.get("agent") not in repository_ids])
+                     for result in orchestrator.merge_runs(carried) if result.get("agent") not in repository_ids])
                 kept_ids = {item["agent"] for item in kept}
                 left_out = sorted(answered_by - kept_ids - repository_ids)
                 if left_out:
                     log(f"{repo} pr #{number}: not keeping the results of {', '.join(left_out)} for a retry "
-                        "(over the store's size limits); a retry runs them again")
+                        + ("(over the store's size limits)" if carried else "(a reviewer of this repository raised a P0/P1)")
+                        + "; a retry runs them again")
                 timeline.stop()
                 recorder.timing(time_account())
                 recorder.failed(
@@ -8564,7 +8615,7 @@ def review_pr(
                             except OSError as exc:
                                 log(f"{repo} pr #{number}: WARNING state save after a failed review failed: {exc}")
                     note = f"{note} {auto_retry_note(config, entry)}"
-                    if next_poll_retry(config, state, number, str(head_sha)) is None:
+                    if next_poll_retry(config, state, pr, str(head_sha)) is None:
                         tell(notify.FAILED, stage="report" if stage == "orchestrator" else stage)
                 # An earlier approval that could not be dismissed is said here too:
                 # without a posted review, settle never runs to say it.
@@ -8718,10 +8769,14 @@ def review_pr(
             # A result reused from an earlier attempt was written under that attempt's
             # instructions, which this key does not describe: its comment records none.
             reused_agents = {str(result.get("agent")) for result in successful_agents if result.get("reused") is True}
+            # Nor is there one for a finding that a reviewer of the repository raised too: only the agent the
+            # finding is posted under is named, and that one raising it no more does not show that it is fixed.
+            unkeyed = {item.id for item in raised.values() if item.agent in repository_ids}
             comments = [
                 render_line_comment(
                     group, invite_feedback,
-                    "" if any(finding.agent in reused_agents for finding in group) else instructions_key,
+                    "" if any(finding.agent in reused_agents or unkeyed.intersection(finding.sources) for finding in group)
+                    else instructions_key,
                 )
                 for group in comment_groups
             ]
@@ -8921,7 +8976,7 @@ def review_pr(
             kept_note = "" if read_only else recorder.keep_notes(
                 repo_id, repo, number, [*(edit.row() for edit in (memory.edits if memory else [])), *roster.edits()],
                 {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT},
-                used=[item.id for item in roster.reviewers if item.origin == made_reviewers.KEPT and item.id in called])
+                used=roster.used(called), may_not=lambda: repo_memory.why_no_access(pr, client.collaborator))  # again: a review takes a while
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
@@ -9037,30 +9092,45 @@ def review_pr(
             # The review POST may even have landed (outcome unknown), so no "retry" advice.
             required_status("error", "review did not finish; check the dashboard")
         ended.set()
-        with progress_lock:  # a last write may be on its way: nothing of this attempt is written after this
-            pass
+        # An overdue note may be reading the comments: it writes nothing any more, and one that is being
+        # written gets a minute. The slot does not wait for a connection that never ends.
+        if progress_lock.acquire(timeout=COMMENT_WAIT_SECONDS):
+            progress_lock.release()
         if timeline.running:  # it raised: what was measured until then is all there will be
             timeline.stop()
             recorder.timing(time_account())
 
 
-def commit_messages(source_dir: Path, base_sha: str, head_sha: str) -> str:
-    """The messages of the commits under review; "" when git cannot tell."""
+def commit_co_authors(source_dir: Path, base_sha: str, head_sha: str) -> str:
+    """The values of the ``Co-Authored-By`` trailers of the commits under review, one a line; "" when git cannot tell.
+
+    Git's own reading of a trailer: a line like one in the middle of a message is an example, not an author.
+    """
     try:
-        done = run_command(
-            ["git", "-C", str(source_dir), "log", "--max-count=250", "--format=%B", f"{base_sha}..{head_sha}"], timeout=30)
+        done = subprocess.run(
+            ["git", "-C", str(source_dir), "log", "--max-count=250", "--format=%(trailers:key=Co-Authored-By,valueonly,unfold)",
+             f"{base_sha}..{head_sha}"], capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
-    return done.stdout if done.returncode == 0 else ""
+    return done.stdout.decode("utf-8", errors="replace") if done.returncode == 0 else ""  # a message can be in any encoding
 
 
-def next_poll_retry(config: dict[str, Any], repository_state: dict[str, Any], number: Any, head_sha: str) -> dt.datetime | None:
+#: Before the second try to say that an attempt broke off.
+INTERRUPTED_RETRY_SECONDS = 5.0
+
+
+def next_poll_retry(config: dict[str, Any], repository_state: dict[str, Any], pr: dict[str, Any], head_sha: str) -> dt.datetime | None:
     """When the poll loop reviews this commit again by itself after a failed attempt; None when it does not."""
+    number = pr.get("number")
+    if pr.get("draft") is True and config.get("review_drafts") is not True:
+        return None
     with STATE_LOCK:
         failed = repository_state.get("failed")
         entry = failed.get(str(number)) if isinstance(failed, dict) else None
-        if head_already_reviewed(repository_state, number, head_sha) or not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
+        if head_already_reviewed(repository_state, number, head_sha):
             return None
+        if not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
+            return dt.datetime.now(dt.timezone.utc)  # nothing holds it back (auto_retry_skip_reason): with the next poll
         return next_auto_retry_at(config, entry)
 
 
@@ -9072,7 +9142,7 @@ def attempt_raised(
     if recorder is None or not isinstance(pr, dict):
         return
     head = str((pr.get("head") or {}).get("sha") or "")
-    resume = next_poll_retry(config, repository_state, pr.get("number"), head)
+    resume = next_poll_retry(config, repository_state, pr, head)
     if resume is None:
         stage = {"fetching": "fetch", "cloning": "fetch", "posting": "posting"}.get(recorder.last_stage, "error")
         recorder.tell(config, config_path.parent, notify.FAILED, pr, {**review_facts(client.repo, pr), "stage": stage})
@@ -9083,10 +9153,14 @@ def attempt_raised(
     marker = config.get("progress_marker", PROGRESS_MARKER)
     again = "" if resume is None else timing.clock(resume, timing.zone(config.get("display_time_zone")), day=True)
     lines = timing.broken_lines(language, head[:12], again, page if "/#run/" in page else "")
-    try:
-        client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
-    except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
-        log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
+    for pause in (INTERRUPTED_RETRY_SECONDS, None):  # nobody corrects this comment later
+        try:
+            client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
+            return
+        except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
+            log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
+        if pause is not None:
+            time.sleep(pause)
 
 
 def review_requested(
@@ -9129,11 +9203,20 @@ def run_once(args: argparse.Namespace) -> int:
     return result
 
 
+#: How long a ``once`` goes on sending messages after its reviews.
+NOTICES_SECONDS = 120.0
+
+
 def send_notices(config: dict[str, Any], config_path: Path, state_path: Path) -> None:
     """Send what the reviews of a ``once`` cycle put into the outbox; the daemon has a thread for it."""
     store = dashboard_execution.open_store(config, state_path, logger=log)
+    notifier = notify.Notifier(
+        lambda: config, config_path.parent, lambda: store, lambda repo: make_github_client(repo, config), log,
+        halted=dashboard_execution.executor_pause_path(config, state_path).exists)
+    ends = time.monotonic() + NOTICES_SECONDS
     try:
-        notify.Notifier(lambda: config, config_path.parent, lambda: store, lambda repo: make_github_client(repo, config), log).drain()
+        while notifier.drain() and time.monotonic() < ends:  # a round takes only so many
+            pass
     except Exception as exc:  # noqa: BLE001 - messages never fail a cycle
         log(f"WARNING sending notifications failed: {exc}")
 

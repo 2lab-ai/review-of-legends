@@ -674,8 +674,8 @@ def _secret_paths(config: Dict[str, Any], config_dir: Path, block: Dict[str, Any
         # protected where it really lives.
         deny.append(Path(os.path.realpath(os.path.expanduser(str(app["private_key_path"])))).parent)
     slack_token = notify.token_path(config, config_dir)
-    if slack_token is not None:
-        deny += [slack_token, Path(os.path.realpath(str(slack_token)))]
+    if slack_token is not None:  # no link (notify.read_token), but its folder may be reached through one
+        deny += [slack_token, Path(os.path.realpath(str(slack_token.parent))) / slack_token.name]
     deny.append(service_root / "data" / "dashboard")
     state = Path(os.path.expanduser(str(config.get("state_path") or "data/state.json")))
     deny.append(state if state.is_absolute() else service_root / state)

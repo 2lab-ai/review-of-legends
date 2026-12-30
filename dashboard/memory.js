@@ -40,34 +40,41 @@ export function projectMemory(payload) {
 }
 
 export function emptyMemoryModel() {
-  return { repositories: [], id: 0, data: null, loaded: false, busy: false, error: null, notice: null };
+  return { repositories: [], id: 0, data: null, asked: 0, loaded: false, busy: false, error: null, notice: null };
 }
 
-/** `data` is always of the repository `id` names: an answer for another one is dropped. */
+/** `data` is always of the repository `id` names, and the newest that was asked for: every request takes
+ *  a number, and what comes back for one that is not the last any more is dropped. */
 export function createMemoryHandlers({ getModel, api, render, handleError }) {
-  async function read(model, id) {
-    if (model.id !== id) model.data = null;
-    model.id = id;
-    const data = id ? projectMemory(await api.memory(id)) : null;
-    if (model.id === id) model.data = data;
-  }
-
-  async function run(work) {
+  async function run(work, { always = false } = {}) {
     const model = getModel();
+    model.asked += 1;
+    const { asked } = model;
+    const current = () => getModel() === model && model.asked === asked;
     try {
-      await work(model);
-      model.error = null;
+      await work(model, current);
+      if (current()) model.error = null;
     } catch (error) {
+      if (!always && !current()) return;
       model.notice = null;
       handleError(error, (described) => { model.error = described; });
     }
   }
 
+  async function read(model, id, current) {
+    if (model.id !== id) model.data = null;
+    model.id = id;
+    const data = id ? projectMemory(await api.memory(id)) : null;
+    if (current()) model.data = data;
+  }
+
   async function load() {
-    await run(async (model) => {
-      model.repositories = projectRepositories(await api.memoryRepositories());
+    await run(async (model, current) => {
+      const repositories = projectRepositories(await api.memoryRepositories());
+      if (!current()) return;
+      model.repositories = repositories;
       const known = model.repositories.some((item) => item.id === model.id);
-      await read(model, known ? model.id : (model.repositories[0] || { id: 0 }).id);
+      await read(model, known ? model.id : (model.repositories[0] || { id: 0 }).id, current);
       model.loaded = true;
     });
     render();
@@ -78,7 +85,7 @@ export function createMemoryHandlers({ getModel, api, render, handleError }) {
     loadMemory: load,
     async chooseRepository(id) {
       getModel().notice = null;
-      const reading = run((model) => read(model, id));
+      const reading = run((model, current) => read(model, id, current));
       render();
       await reading;
       render();
@@ -91,12 +98,12 @@ export function createMemoryHandlers({ getModel, api, render, handleError }) {
       model.busy = true;
       model.notice = null;
       render();
-      await run(async () => {
+      await run(async (_, current) => {
         const data = projectMemory(await api.changeMemory(id, note, change));
-        if (model.id === id) model.data = data;
+        if (current()) model.data = data;
         model.notice = { delete: `Deleted ${note.name}.`, 'switch on': `${note.name} is offered in later reviews again.` }[change]
           || `${note.name} is switched off. The orchestrator cannot bring it back.`;
-      });
+      }, { always: true });  // whether it was refused is about the change, not about what is shown
       model.busy = false;
       render();
       const { error, notice } = model;

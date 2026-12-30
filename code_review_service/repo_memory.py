@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SETTING = "memory"
 FOLDER = ".rol"
@@ -54,7 +54,9 @@ _CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY|(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|xox[abeoprs]-|sk-|AKIA|ASIA|AIza|glpat-|ya29\.)[A-Za-z0-9_\-]{12,}"
     r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"  # a JWT
     r"|(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{20,}|\bauthorization\s*:\s*(?:basic|token)\s+[^\s<>{}$]{12,}|://[^\s/:@]+:[^\s/@<>{}$]{6,}@)"
-    r"|(?i:\b(?:password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*[\"']?[^\s\"'<>{}$]{12,})")
+    # DB_PASSWORD=…, "api_key": "…" and the like; what is called or looked up (token = read(…), secrets["…"]) is code.
+    r"|(?i:(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_-]{0,30}[\"']?\s*[:=]\s*[\"']?"
+    r"(?![^\s\"'<>{}$()\[\]]*[(\[])[^\s\"'<>{}$()\[\]]{12,})")
 
 
 def settings(config: Mapping[str, Any]) -> Dict[str, Any]:
@@ -98,6 +100,27 @@ def why_read_only(pr: Mapping[str, Any], read_only_authors: Sequence[str]) -> st
     author = str((pr.get("user") or {}).get("login") or "").lower()
     if not author or author in read_only_authors:
         return f"pull requests of {author or 'an unknown author'} do not write memory"
+    return ""
+
+
+def why_no_access(pr: Mapping[str, Any], collaborator: Callable[[str], Tuple[Any, int]]) -> str:
+    """Why the author may not write memory now; "" when they may.
+
+    ``collaborator`` asks GitHub what a login may do and whose account answered.
+    That the branch is in the repository shows that its author could push once,
+    not that they still can. An App is no collaborator: GitHub says "none" of
+    each, and its branch is all there is to go by.
+    """
+    user = pr.get("user") or {}
+    login = str(user.get("login") or "")
+    if user.get("type") == "Bot":
+        return ""
+    try:
+        permission, account = collaborator(login)
+    except Exception:  # noqa: BLE001 - unknown is no
+        return f"whether {login} can push to the repository could not be read"
+    if permission not in ("admin", "write") or account != user.get("id"):
+        return f"{login} cannot push to the repository"
     return ""
 
 
@@ -234,6 +257,10 @@ class Memory:
             parts.append(f"In this review you can read memory, not write it: {self.read_only}.")
         return "\n\n".join(parts)
 
+    def staged(self) -> List[str]:
+        """What this review writes so far: a model that takes over from another one has not seen those calls."""
+        return [f"- {'delete' if edit.delete else 'save'} the page {edit.page}: {edit.why}" for edit in self.edits]
+
     # ------------------------------------------------------------------ tools
     def definitions(self) -> List[Dict[str, Any]]:
         page = {"type": "string", "description": "the page's name, as in the index"}
@@ -265,7 +292,7 @@ class Memory:
             },
             {
                 "name": DELETE,
-                "description": "Drop a saved page that is wrong or no longer needed. The repository's own files cannot be deleted.",
+                "description": "Drop a saved page that is wrong or no longer needed, or one saved in this review. The repository's own files cannot be deleted.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"page": page, "why": {"type": "string", "description": "one sentence"}},
@@ -280,6 +307,10 @@ class Memory:
             return self._read(str(args.get("page") or "").strip())
         if self.read_only:
             return f"nothing can be written in this review: {self.read_only}", True
+        page = str(args.get("page") or "").strip()
+        if name == DELETE and page in self._edits and page not in self._pages:
+            del self._edits[page]
+            return f"{page} will not be saved", False
         try:
             edit = self._delete(args) if name == DELETE else self._save(args)
         except ValueError as exc:

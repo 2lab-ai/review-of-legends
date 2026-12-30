@@ -437,6 +437,8 @@ class Gatekeeper:
         texts = _TEXTS[language]
         kind = request.command.kind
         if not self.applies(config, repo):
+            if kind == mentions.VERIFY_INVALID and notify.settings(config)["enabled"]:
+                return mentions.reply(request, texts["verify_usage"])
             if kind == mentions.VERIFY and notify.settings(config)["enabled"]:
                 # The proof that this account is theirs also tells where their notifications go.
                 email = store.consume_contributor_code(

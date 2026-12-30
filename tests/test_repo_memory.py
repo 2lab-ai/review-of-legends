@@ -42,6 +42,16 @@ class WhoMayWriteTest(unittest.TestCase):
             self.assertIn("from a fork", repo_memory.why_read_only(other, read_only), "an unknown origin is no trusted one")
         self.assertIn("dependabot[bot]", repo_memory.why_read_only(pull(author="Dependabot[bot]"), read_only))
 
+    def test_the_author_can_push_now(self) -> None:
+        pr = {"user": {"login": "octo", "id": 5}}
+        answers = {"admin": ("admin", 5), "write": ("write", 5), "read": ("read", 5), "unknown": (None, 0), "another account": ("write", 6)}
+        may = [name for name, answer in answers.items() if not repo_memory.why_no_access(pr, lambda login: answer)]
+        self.assertEqual(may, ["admin", "write"])
+        self.assertIn("could not be read", repo_memory.why_no_access(pr, mock.Mock(side_effect=OSError("down"))))
+        asked = mock.Mock(return_value=("none", 9))
+        self.assertEqual(repo_memory.why_no_access({"user": {"login": "app[bot]", "id": 9, "type": "Bot"}}, asked), "", "an App is no collaborator")
+        asked.assert_not_called()
+
     def test_the_block_is_checked(self) -> None:
         for block in ([], {"enabled": "yes"}, {"pages": 3}, {"read_only_authors": "octo"}):
             with self.subTest(block=block), self.assertRaisesRegex(ValueError, "config.memory"):
@@ -86,11 +96,23 @@ class ToolsTest(unittest.TestCase):
         self.assertEqual([edit.row() for edit in memory.edits],
                          [ROW, {"kind": "page", "name": "locks", "revision": 4, "why": "The lock is gone.", "delete": True}])
 
+    def test_a_page_saved_in_this_review_can_be_taken_back(self) -> None:
+        memory = self.memory()
+        memory.call("save_memory", PAGE)
+        self.assertEqual(memory.staged(), ["- save the page test-layout: It took a search."])
+        self.assertEqual(memory.call("delete_memory", {"page": "test-layout"}), ("test-layout will not be saved", False))
+        self.assertEqual((memory.edits, memory.call("read_memory", {"page": "test-layout"})[1]), ([], True))
+        memory.call("save_memory", {**PAGE, "page": "locks"})
+        memory.call("delete_memory", {"page": "locks", "why": "The lock is gone."})
+        self.assertEqual([edit.delete for edit in memory.edits], [True], "one that is saved already is deleted")
+
     def test_what_is_refused(self) -> None:
         for change, said in (({"page": "Test Layout"}, "page name"), ({"page": "../x"}, "page name"), ({"hook": ""}, "one line"), ({"hook": "x" * 161}, "160"),
                              ({"text": " "}, "characters"), ({"text": "x" * 4001}, "4000"), ({"why": ""}, "say why"), ({"text": None}, "characters"),
                              ({"text": "use ghp_" + "a" * 36}, "credential"), ({"text": "DB_PASSWORD: password = hunter2hunter2"}, "credential"),
                              ({"hook": "key AKIA" + "A" * 16}, "credential"), ({"why": "It says Authorization: Bearer " + "q1" * 12}, "credential"),
+                             ({"text": "WEBHOOK_SIGNING_SECRET=" + "ab12" * 16}, "credential"), ({"text": '{"api_key": "' + "Zx9" * 8 + '"}'}, "credential"),
+                             ({"text": "SECRET_KEY = '" + "k1" * 10 + "'"}, "credential"), ({"text": "DB_PASSWORD=abc.def.ghi.jkl"}, "credential"),
                              ({"text": f"sent as {JWT}"}, "credential"), ({"page": "sk-" + "a" * 20}, "credential"),
                              ({"text": "postgres://app:hunter2x@db/app"}, "credential")):
             with self.subTest(change=change):
@@ -102,6 +124,7 @@ class ToolsTest(unittest.TestCase):
 
     def test_the_word_password_alone_is_no_credential(self) -> None:
         for text in ("The token is read from slack.token_file.", "password: read from the environment", "secret = os.environ['X']",
+                     "token = hashlib.sha256(raw)", "secret = settings_of_the_app['X']", "max_tokens = 180000", "password = getpass.getpass()",
                      "It sends Authorization: Bearer <token>.", "Bearer authentication is checked in auth.py", "https://github.com/acme-corp/app@main"):
             self.assertFalse(repo_memory.credential_in(text), text)
 
@@ -151,6 +174,23 @@ class StoreTest(unittest.TestCase):
                          [("deleted", "Moved to it/."), ("replaced", PAGE["text"]), ("added", "")])
         self.assertEqual(self.write(7, {**ROW, "revision": moved["revision"]}), ["it was deleted meanwhile"], "a late write does not bring it back")
 
+    def test_what_was_added_and_deleted_during_a_review_does_not_come_back(self) -> None:
+        self.write(7, {**ROW, "name": "other"})
+        first, second = self.store.repo_notes_mark(7), self.store.repo_notes_mark(7)
+        self.assertEqual(self.write(7, ROW, seen=first), [""])
+        gone = {"kind": "page", "name": "test-layout", "delete": True, "revision": self.store.repo_notes(7)[1]["revision"], "why": "Wrong."}
+        self.assertEqual(self.write(7, gone, by="owner@company.example"), [""])
+        self.assertEqual(self.write(7, ROW, {**ROW, "name": "new"}, seen=second), ["it was deleted meanwhile", ""])
+        self.assertEqual(self.write(7, ROW, seen=self.store.repo_notes_mark(7)), [""], "a review that began after it may write it anew")
+
+    def test_a_repository_whose_last_note_was_deleted_keeps_its_history(self) -> None:
+        self.write(7, ROW, repo="acme-corp/app")
+        self.write(7, {"kind": "page", "name": "test-layout", "delete": True, "revision": self.store.repo_notes(7)[0]["revision"], "why": "Wrong."})
+        self.write(8, {**ROW, "name": "a"}, {**ROW, "name": "b"}, repo="acme-corp/web")
+        self.write(8, repo="acme-corp/site")
+        self.assertEqual(self.store.repo_note_counts(), [
+            {"repo_id": 7, "repo": "acme-corp/app", "page": 0, "reviewer": 0}, {"repo_id": 8, "repo": "acme-corp/site", "page": 2, "reviewer": 0}])
+
     def test_a_write_is_left_out_when_somebody_was_faster(self) -> None:
         self.write(7, ROW)
         seen = self.store.repo_notes(7)[0]["revision"]
@@ -183,6 +223,13 @@ class RolFilesTest(unittest.TestCase):
         with mock.patch.object(svc, "MAX_ROL_BYTES", 8):
             self.assertEqual(list(self.files(files)), [".rol/orchestrator.md"])
         self.assertEqual(self.files({"a.py": "x\n"}), {})
+
+    def test_a_file_nobody_can_name_is_not_read_and_takes_no_room(self) -> None:
+        files = {".rol/memory/Bad Name.md": "x\n" * 9, ".rol/memory/a\u0301.md": "x\n", ".rol/memory/deploy.md": "By hand.\n"}
+        with mock.patch.object(svc, "MAX_ROL_FILES", 1), mock.patch.object(svc, "MAX_ROL_BYTES", 10):
+            found = self.files(files)
+        self.assertEqual({path: text for path, text in found.items() if text}, {".rol/memory/deploy.md": "By hand.\n"})
+        self.assertEqual(len(repo_memory.own_files(found).notes), 2, "and that is said")
 
     def test_a_note_that_became_a_secret_file_is_not_shown(self) -> None:
         text = "".join(f"line {number}\n" for number in range(20))
@@ -227,6 +274,47 @@ class InTheReviewTest(Review):
         reviewer = next(r for r in self.model.requests if r not in self.lead_requests)
         self.assertNotIn("holds the lock", reviewer["messages"][0]["content"], "memory is the orchestrator's")
         self.assertNotIn("read_memory", [tool["name"] for tool in reviewer["tools"]])
+
+    def test_the_record_of_a_refused_call_holds_nothing_of_it(self) -> None:
+        secret = "ghp_" + "a" * 36
+        self.lead = [[("diff", {})], [call("correctness")],
+                     [("delete_memory", {"page": secret, "why": "x"}), ("read_memory", {"page": secret, secret: 1}), ("retire_reviewer", {"id": secret, "why": "x"})],
+                     [report([KEEP])]]
+        self.assertTrue(self.review(pages=[SAVED]))
+        kept = [entry for entry in self.trace if entry["tool"] in review_session.KEEPING_TOOLS]
+        self.assertEqual([(entry["tool"], entry["failed"]) for entry in kept], [("delete_memory", True), ("read_memory", True), ("retire_reviewer", True)])
+        self.assertNotIn(secret, json.dumps(self.trace))
+        self.assertEqual(kept[1]["arguments"], {"page": "40 characters", "another field": "1 characters"})
+
+    def test_an_author_who_cannot_push_any_more_leaves_nothing_behind(self) -> None:
+        self.lead_that_saves()
+        with mock.patch.object(review_tests._Client, "collaborator", return_value=("read", 5002)):
+            self.assertTrue(self.review())
+        self.assertIn("In this review you can read memory, not write it: x cannot push to the repository.", self.prompt())
+        self.assertEqual(self.store.note_writes, [])
+        self.lead_that_saves()
+        with mock.patch.object(review_tests._Client, "collaborator", side_effect=[("write", 5002), ("none", 5002)]):
+            self.assertTrue(self.review())
+        self.assertIn("Nothing was written for later reviews (page test-layout): x cannot push to the repository.", self.client.progress_bodies[-1])
+        self.assertEqual(self.store.note_writes, [])
+
+    def test_the_model_that_takes_over_sees_what_is_staged(self) -> None:
+        seen = []
+        self.lead = [[("diff", {})], [call("correctness")], [("save_memory", PAGE), ("review_status", {})],
+                     lambda request: (seen.append(request["messages"][-1]["content"][1]["content"]), [report([KEEP])])[1]]
+        self.assertTrue(self.review())
+        self.assertIn("What this review changes for later ones once it is posted:\n- save the page test-layout: It took a search.\n", seen[0])
+
+    def test_a_body_that_is_nearly_full_loses_the_list_and_not_the_review(self) -> None:
+        self.lead_that_saves()
+        self.assertTrue(self.review())
+        room = len(self.body) - len("- Save `test-layout`: Where the integration tests live")
+        self.lead_that_saves()
+        with mock.patch.object(svc, "MAX_REVIEW_BODY_CHARS", room // 2):
+            self.assertTrue(self.review())
+        self.assertNotIn("- Save `test-layout`", self.body)
+        self.assertIn("### Agent summaries", self.body)
+        self.assertIn("Written for later reviews: page test-layout.", self.client.progress_bodies[-1])
 
     def test_a_change_under_review_cannot_instruct_its_own_review(self) -> None:
         self.lead_that_saves()
@@ -280,10 +368,19 @@ class InTheReviewTest(Review):
             mock.Mock(), [], mock.Mock(), priority_of=mock.Mock(), is_blocking=mock.Mock(), memory=repo_memory.Memory(), roster=roster)
         self.addCleanup(session.close)
         session.report = mock.Mock()
-        for name in ("save_memory", "create_reviewer"):
-            self.assertTrue(session.call(name, PAGE)[1])
-        self.assertTrue(session._change_roster("create_reviewer", PAGE)[1])
+        reviewer = {"id": "rule-order", "subject": "The order", "instructions": "Look at the order. " * 6, "keep": True, "why": "Nobody knows it."}
+        for name, args in (("save_memory", PAGE), ("create_reviewer", reviewer)):
+            self.assertTrue(session.call(name, args)[1])
+            # Past the first look and waiting for the lock when the report comes in: the second look, under the lock.
+            session.report, lock = None, session._lock
+            accept = mock.MagicMock()
+            accept.__enter__.side_effect = lambda: setattr(session, "report", mock.Mock())
+            session._lock = accept
+            self.assertTrue(session.call(name, args)[1])
+            session._lock = lock
         self.assertEqual((session.memory.edits, roster.edits()), ([], []))
+        session.report = None
+        self.assertEqual([session.call(name, args)[1] for name, args in (("save_memory", PAGE), ("create_reviewer", reviewer))], [False, False])
 
     def test_a_reviewer_retired_while_it_is_asked_for_is_not_called(self) -> None:
         kept = {**SAVED, "kind": "reviewer", "enabled": True}

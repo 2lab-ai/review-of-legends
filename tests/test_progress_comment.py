@@ -44,7 +44,9 @@ class _FakeClient:
             raise svc.ServiceError("review POST failed")
         return {"id": 100}
 
-    def upsert_issue_comment(self, number, marker, body):
+    def upsert_issue_comment(self, number, marker, body, unless=None):
+        if unless is not None and unless():
+            return None
         if marker == svc.PROGRESS_MARKER:
             self.progress_bodies.append(body)
         return {"id": 101}

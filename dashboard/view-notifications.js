@@ -10,7 +10,7 @@ function boxes(person, key, options, draft, { disabled, onToggle }) {
     ...options.map((option) => el('label', { class: 'check' }, [
       el('input', {
         type: 'checkbox',
-        id: `notify-${person.login}-${option.id}`,
+        id: `notify-${person.id}-${option.id}`,
         checked: draft[key].includes(option.id),
         disabled,
         on: { change: (event) => onToggle(person, key, option.id, event.target.checked) },
@@ -30,7 +30,7 @@ function mine(model, person, handlers) {
     slack && !model.data.slackReady ? el('p', { class: 'notice', text: 'Slack is not connected to this service yet, so nothing arrives there.' }) : null,
     el('p', { class: 'prose prose--quiet', text: `${describeLast(person.last)}${person.last && person.last.at ? ` (${relativeTime(person.last.at)})` : ''}` }),
     el('div', { class: 'actions' }, [
-      el('button', { class: 'button button--primary', type: 'button', disabled: model.saving || !model.drafts.has(person.login), text: 'Save', on: { click: () => handlers.save(person) } }),
+      el('button', { class: 'button button--primary', type: 'button', disabled: model.saving || !model.drafts.has(person.id), text: 'Save', on: { click: () => handlers.save(person) } }),
       el('button', { class: 'button', type: 'button', disabled: model.saving || !model.data.enabled || !model.data.slackReady, text: 'Send a test message to Slack', on: { click: () => handlers.sendTest(person) } }),
     ]),
   ]);

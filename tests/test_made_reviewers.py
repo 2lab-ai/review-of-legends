@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import tempfile
@@ -123,6 +124,18 @@ class RosterTest(unittest.TestCase):
         self.assertEqual([(item.id, item.subject, item.origin) for item in found], [("money", "Amounts", "own")])
         self.assertEqual(len(notes), 3)
 
+    def test_a_made_one_can_be_for_this_review_only_after_all(self) -> None:
+        roster = self.roster()
+        roster.call("create_reviewer", NEW)
+        self.assertEqual(roster.staged(), ["- register the reviewer rule-order: Nobody on the list knows the order."])
+        self.assertEqual(roster.call("retire_reviewer", {"id": "rule-order", "why": "Too narrow."}), ("rule-order is for this review only", False))
+        self.assertEqual((roster.edits(), roster.staged()), ([], []))
+        self.assertIn("rule-order", [item.id for item in roster.reviewers], "it can still be called")
+        roster.call("create_reviewer", {**NEW, "id": "wire-format"})
+        roster.call("retire_reviewer", {"id": "wire-format", "why": "Finds nothing."})
+        self.assertEqual(roster.edits(), [{"kind": "reviewer", "name": "wire-format", "revision": 5, "why": "Finds nothing.", "delete": True}],
+                         "the one it had replaced goes")
+
     def test_a_configured_name_wins_over_a_kept_one(self) -> None:
         self.assertEqual(made.Roster([KEPT], taken=["wire-format"]).reviewers, [])
 
@@ -140,7 +153,12 @@ class StoreTest(unittest.TestCase):
 
     def test_registering_using_switching_off_and_removing(self) -> None:
         self.assertEqual(self.write(ROW, repo="acme-corp/app", pr=7), [""])
-        self.write(repo="acme-corp/renamed", used=["rule-order", "gone"])
+        (row,) = self.store.repo_notes(7)
+        before = len(self.store.events_after(0))
+        self.write(repo="acme-corp/renamed", used=[("rule-order", row["revision"]), ("rule-order", row["revision"] + 1), ("gone", 1)])
+        self.assertEqual([event["kind"] for event in self.store.events_after(0)][before:], ["memory_updated"], "an open page shows the new count")
+        self.write(repo="acme-corp/renamed", used=[("gone", 1)])
+        self.assertEqual(len(self.store.events_after(0)), before + 1, "nothing changed")
         (row,) = self.store.repo_notes(7)
         self.assertEqual((row["repo"], row["enabled"], row["pr"], row["uses"], row["text"]), ("acme-corp/renamed", True, 7, 1, INSTRUCTIONS))
         self.assertEqual(self.write({**ROW, "name": "second"}), ["the repository has 1 already"])
@@ -216,7 +234,7 @@ class InTheReviewTest(Review):
         self.assertTrue(self.review())
         self.assertIn("- wire-format: The wire format (kept from an earlier review, #12)", seen[0])
         self.assertIn("- money: Amounts (the repository's own, .rol/reviewers/money.md)", seen[0])
-        self.assertEqual([(write["edits"], write["used"]) for write in self.store.note_writes], [([], ["wire-format"])], "the use of a kept one is counted")
+        self.assertEqual([(write["edits"], write["used"]) for write in self.store.note_writes], [([], [("wire-format", 5)])], "the use of a kept one is counted")
 
     def test_a_fork_can_call_a_kept_one_and_leaves_no_trace_of_it(self) -> None:
         self.kept, self.head = [KEPT], 8
@@ -235,10 +253,59 @@ class InTheReviewTest(Review):
         self.assertEqual(self.store.note_writes, [])
 
     def test_a_review_that_is_not_posted_registers_nothing_and_its_answer_is_not_kept_for_a_retry(self) -> None:
+        self.reviewers["rule-order"] = []
         self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("correctness", "rule-order")]]
         self.assertFalse(self.review())
         self.assertEqual(self.store.note_writes, [])
         self.assertEqual([item["agent"] for item in json.loads(json.dumps(self.run_row["agent_results"]))], ["correctness"])
+
+    def test_after_a_blocker_it_raised_a_retry_starts_from_nothing(self) -> None:
+        self.reviewers["correctness"] = []
+        self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("correctness", "rule-order")]]
+        self.assertFalse(self.review())
+        self.assertEqual(self.run_row["agent_results"], [], "the clean answers alone would hide it")
+        self.assertTrue(any("a reviewer of this repository raised a P0/P1" in line for line in self.logged))
+
+    def test_a_comment_with_its_finding_behind_it_is_never_resolved_by_the_bot(self) -> None:
+        for other, keyed in (("security", True), ("rule-order", False)):
+            with self.subTest(other=other):
+                self.reviewers.update({"security": [], "rule-order": [], other: [LOST]})
+                self.lead = [[("diff", {})], [("create_reviewer", {**NEW, "keep": False})], [call("correctness", "security", "rule-order")],
+                             [report([{**review_tests.KEEP, "sources": ["correctness#1", other + "#1"]}])]]
+                self.assertTrue(self.review())
+                (comment,) = self.comments
+                self.assertIn(f"Raised by correctness, {other}", comment["body"])
+                meta = json.loads(base64.b64decode(comment["body"].split("<!-- review-of-legends-finding ")[1].split(" -->")[0]))
+                self.assertEqual(bool(meta["instr"]), keyed)
+
+    def with_own_runners(self, default: dict | None, **config) -> None:
+        """A review in which every configured reviewer and the orchestrator have a runner of their own."""
+        original = svc.review_pr
+
+        def own_runners(client, given, path, pr, *more, **kwargs):
+            runner = given.pop("agent_runner")
+            given.update({"agent_runner": default} if default else {})
+            given["agents"] = [{**agent, "runner": runner} for agent in given["agents"]]
+            given["orchestrator"] = {**given["orchestrator"], "runner": runner}
+            return original(client, given, path, pr, *more, **kwargs)
+
+        self.lead = [[("diff", {})], [call("correctness")], [report([review_tests.KEEP])]]
+        with mock.patch.object(svc, "review_pr", own_runners):
+            self.assertTrue(self.review(**config))
+
+    def test_a_default_runner_nobody_uses_does_not_hide_the_model_policy(self) -> None:
+        for make, published in ((False, True), (True, False)):
+            with self.subTest(make=make):
+                self.with_own_runners({"command": ["legacy", "{prompt_file}"]}, orchestrator={"model": "m-lead", "effort": "high", "make_reviewers": make})
+                self.assertEqual("Model policy: " in self.body, published)
+
+    def test_without_a_default_runner_there_are_none(self) -> None:
+        self.kept, self.files = [KEPT], {".rol/reviewers/money.md": "# Amounts\n\nFOCUS OF money. Cents, never floats.\n"}
+        self.with_own_runners(None)
+        tool = next(tool for tool in self.lead_requests[0]["tools"] if tool["name"] == orc.RUN_REVIEWERS)
+        self.assertNotIn("wire-format", json.dumps(tool))
+        self.assertNotIn("create_reviewer", [tool["name"] for tool in self.lead_requests[0]["tools"]])
+        self.assertTrue(any("no agent_runner.command: .rol/reviewers/ is not used" in line for line in self.logged))
 
     def test_one_that_was_called_stays_as_it_is(self) -> None:
         self.reviewers["rule-order"] = []

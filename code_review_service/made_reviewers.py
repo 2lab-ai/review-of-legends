@@ -144,6 +144,15 @@ class Roster:
     def retired(self) -> Dict[str, str]:
         return dict(self._retired)
 
+    def used(self, called: Iterable[str]) -> List[Tuple[str, int]]:
+        """The kept reviewers among ``called``, each with the revision that ran."""
+        return [(item.id, self._kept[item.id]) for item in self.reviewers if item.origin == KEPT and item.id in called]
+
+    def staged(self) -> List[str]:
+        """What this review registers or retires so far (as repo_memory.Memory.staged)."""
+        return [*(f"- register the reviewer {item.id}: {item.why}" for item in self.made if item.keep),
+                *(f"- retire the reviewer {name}: {why}" for name, why in self._retired.items())]
+
     def edits(self) -> List[Dict[str, Any]]:
         """What to register once the review is posted (dashboard_store.write_repo_notes)."""
         def row(name: str, why: str, **what: Any) -> Dict[str, Any]:
@@ -188,7 +197,9 @@ class Roster:
             return [create]
         return [create, {
             "name": RETIRE,
-            "description": "Unregister a reviewer kept from an earlier review: it finds nothing useful, or another one covers its subject.",
+            "description": (
+                "Unregister a reviewer kept from an earlier review: it finds nothing useful, or another one covers its subject. "
+                "One made in this review is then for this review only."),
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "why": {"type": "string", "description": "one sentence"}},
@@ -235,9 +246,14 @@ class Roster:
         reviewer = str(args.get("id") or "").strip()
         known = self._reviewers.get(reviewer)
         # One an admin switched off, or whose name a configured or an own one has now, is not on the list: it is left to people.
-        if known is None or known.origin != KEPT:
+        if known is None or known.origin != KEPT and not known.keep:
             raise ValueError(f"{reviewer[:60]!r} is not a reviewer kept from an earlier review")
-        self._retired[reviewer] = repo_memory.reason(args.get("why"), "what does it cost to keep it")
+        why = repo_memory.reason(args.get("why"), "what does it cost to keep it")
+        if reviewer in self._kept:
+            self._retired[reviewer] = why
+        if known.origin == MADE:
+            self._made[reviewer] = self._reviewers[reviewer] = dataclasses.replace(known, keep=False)
+            return f"{reviewer} is for this review only"
         del self._reviewers[reviewer]
         return f"{reviewer} is no longer offered; it is unregistered when this review is posted"
 

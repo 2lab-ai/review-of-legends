@@ -403,6 +403,8 @@ class DashboardRecorder:
         self.co_authors = ()  # type: Tuple[str, ...]
         self.last_stage = ""
         self.end_told = False
+        self._unsaved_timing = None  # type: Optional[Dict[str, Any]]
+        self._notes_seen = None  # type: Optional[int]
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -491,9 +493,11 @@ class DashboardRecorder:
         """Keep the time account of the attempt. Best effort: it is a record of the review, not a part of it."""
         if self._store is None or self.run_id is None:
             return
+        self._unsaved_timing = None
         try:
             self._store.set_run_timing(self.run_id, record)
         except Exception as exc:  # noqa: BLE001
+            self._unsaved_timing = record  # once more when the attempt has its result
             self._log("WARNING dashboard: keeping the time account failed: %r" % (exc,))
 
     def review_times(self, repo: str = "") -> List[Dict[str, Any]]:
@@ -511,23 +515,30 @@ class DashboardRecorder:
         if self._store is None or not repo_id:
             return [], "there is no store to keep it in" if repo_id else "GitHub did not say which repository this is"
         try:
+            self._notes_seen = self._store.repo_notes_mark(repo_id)  # first: what is deleted after it was read is not brought back
             return self._store.repo_notes(repo_id), ""
         except Exception as exc:  # noqa: BLE001 - a review without its memory is still a review
             self._log("WARNING dashboard: reading what is kept for repository %d failed: %r" % (repo_id, exc))
             return [], "what is kept for this repository could not be read"
 
     def keep_notes(
-        self, repo_id: int, repo: str, pr: int, edits: List[Dict[str, Any]], limits: Dict[str, int], used: List[str],
+        self, repo_id: int, repo: str, pr: int, edits: List[Dict[str, Any]], limits: Dict[str, int], used: List[Tuple[str, int]],
+        may_not: Callable[[], str] = lambda: "",
     ) -> str:
         """Write what this review staged and count the kept reviewers it called; what became of it, in a sentence.
 
-        Best effort: the review is posted already.
+        ``may_not`` is asked right before the texts are written: why they may not
+        be, "" when they may. Best effort: the review is posted already.
         """
         if self._store is None or not (edits or used):
             return ""
         names = ["%s %s" % (edit["kind"], edit["name"]) for edit in edits]
+        refused = may_not() if edits else ""
+        if refused:
+            self._log("%s pr #%d: nothing written for later reviews: %s" % (repo, pr, refused))
+            return "Nothing was written for later reviews (%s): %s." % (", ".join(names), refused)
         try:
-            problems = self._store.write_repo_notes(repo_id, edits, "orchestrator", limits, repo=repo, pr=pr, run_id=self.run_id, used=used)
+            problems = self._store.write_repo_notes(repo_id, edits, "orchestrator", limits, repo=repo, pr=pr, run_id=self.run_id, used=used, seen=self._notes_seen)
         except Exception as exc:  # noqa: BLE001
             self._log("WARNING dashboard: writing what is kept for %s failed: %r" % (repo, exc))
             return "Nothing was written for later reviews (%s): the store refused it." % ", ".join(names) if edits else ""
@@ -651,9 +662,15 @@ class DashboardRecorder:
         if review_url:
             fields["review_url"] = _clip(review_url, 500)
         self._update("succeeded", **fields)
+        self._keep_unsaved_timing()
 
     def failed(self, error: Any, **fields: Any) -> None:
         self._update("failed", error=_clip(error), **fields)
+        self._keep_unsaved_timing()
+
+    def _keep_unsaved_timing(self) -> None:
+        if self._unsaved_timing is not None:
+            self.timing(self._unsaved_timing)
 
     def _update(self, status: str, required: bool = False, **fields: Any) -> None:
         if self._store is None or self.run_id is None:

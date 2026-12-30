@@ -213,11 +213,14 @@ describe('who gets which controls', () => {
     for (const statement of [
       'const identity = await api.me();',
       'state.identity = identity;',
-      'if (!before || before.role !== identity.role || before.owner !== identity.owner) onRouteChange();',
+      'if (!before || before.role !== identity.role || before.owner !== identity.owner) {',
+      'state.memory = emptyMemoryModel();',  // what the other role was shown goes, also when the next read fails
+      'state.notifications = emptyNotificationsModel();',
     ]) assert.equal(refresh.split(statement).length, 2, statement);
     const applied = refresh.indexOf('state.identity = identity;');
     const rerouted = refresh.indexOf('onRouteChange();');
-    assert.ok(applied >= 0 && rerouted >= 0 && applied < rerouted, 'the new identity is applied before the route re-runs');
+    const forgotten = refresh.indexOf('state.memory = emptyMemoryModel();');
+    assert.ok(applied >= 0 && applied < forgotten && forgotten < rerouted, 'the new identity is applied before the route re-runs');
   });
 
   it('forgets the list and its controls on sign-out', () => {

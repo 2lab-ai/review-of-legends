@@ -75,14 +75,17 @@ class Connection:
     reader: review_tools.Reader
 
 
-#: What these are given may turn out to hold a credential: the record of tool calls has their names and lengths only.
-KEEPING_TOOLS = frozenset({repo_memory.SAVE, repo_memory.DELETE, *made_reviewers.TOOLS})
+#: What these are given may turn out to hold a credential, and a refusal repeats it: the record of tool calls
+#: has the names of their fields and how long each was.
+KEEPING_TOOLS = frozenset({*repo_memory.TOOLS, *made_reviewers.TOOLS})
+_KEEPING_FIELDS = frozenset({"page", "hook", "text", "why", "id", "subject", "instructions", "keep"})
 
 
 def _without_texts(args: Any) -> Any:
     if not isinstance(args, dict):
         return type(args).__name__
-    return {str(key)[:40]: value if isinstance(value, bool) else f"{len(str(value))} characters" for key, value in args.items()}
+    return {key if key in _KEEPING_FIELDS else "another field": value if isinstance(value, bool) else f"{len(str(value))} characters"
+            for key, value in args.items()}
 
 
 class ReviewSession:
@@ -212,7 +215,7 @@ class ReviewSession:
                 reader.reset()
 
         token = self._server.add(review_mcp.Endpoint(
-            definitions, self._traced(orchestrator.ID, self.call), begins, meter.heard))
+            definitions, self._traced(orchestrator.ID, self.call), begins, meter.heard, accepted=lambda: self.report is not None))
         return Connection(self._server.client_config(token), token, reader)
 
     def _traced(self, who: str, call: Callable[[Any, Any], Tuple[str, bool]]) -> Callable[[Any, Any], Tuple[str, bool]]:
@@ -225,9 +228,10 @@ class ReviewSession:
             if meter is not None:
                 meter.called(str(name)[:40], time.monotonic() - started, waiting=name == orchestrator.RUN_REVIEWERS)
             with contextlib.suppress(Exception):  # the call has done its work: a record that cannot be kept must not undo it
+                keeping = name in KEEPING_TOOLS
                 self._trace({
-                    "who": who, "tool": name, "arguments": _without_texts(args) if name in KEEPING_TOOLS else args, "failed": failed, "chars": len(text),
-                    "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
+                    "who": who, "tool": name, "arguments": _without_texts(args) if keeping else args, "failed": failed, "chars": len(text),
+                    "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed and not keeping else {}),
                 })
             return text, failed
         return traced
@@ -296,6 +300,9 @@ class ReviewSession:
                          f"{self._max_diff_chars // review_tools.CHARS_PER_LINE} lines: split a larger change between them.")
             if self.runs:
                 lines += ["", "What the ones that ran answered:", orchestrator.raised_json(map(self._answer, self.runs))]
+            staged = [line for part in (self.memory, self.roster) if part is not None for line in part.staged()]
+            if staged:
+                lines += ["", "What this review changes for later ones once it is posted:", *staged]
             lines += ["", self._unread_note() or "Every file in this review has been opened in full by somebody."]
         return "\n".join(lines)
 
@@ -600,12 +607,12 @@ class ReviewSession:
             explained, unclear = timing.check(args, self.measured())
             if explained.text or explained.causes:
                 self.explained = explained
-            if problems and unclear and not self._told_time:
-                self._told_time = True
-                problems = unclear + problems  # first: only so many are shown
             # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
             if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):
                 self.repairs += 1
+                if unclear and not self._told_time:
+                    self._told_time = True
+                    problems = unclear + problems  # first: only so many are shown
                 return orchestrator.repair_message(problems), True
             if problems:
                 self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])

@@ -21,7 +21,9 @@ function page() {
     memory: (id) => { calls.push(['memory', id]); return Promise.resolve(memoryOf(id, kept[id])); },
     changeMemory: (id, note, change) => {
       calls.push(['change', id, note.kind, note.name, note.revision, change]);
-      kept[id] = kept[id].filter((item) => item.name !== note.name);
+      const same = (item) => item.kind === note.kind && item.name === note.name;
+      kept[id] = change === 'delete' ? kept[id].filter((item) => !same(item))
+        : kept[id].map((item) => (same(item) ? { ...item, enabled: change === 'switch on', revision: item.revision + 10 } : item));
       return Promise.resolve(memoryOf(id, kept[id]));
     },
   };
@@ -110,6 +112,32 @@ describe('whose notes are shown', () => {
     assert.deepEqual([model.id, names(model)], [1, ['locks', 'wire-format']]);
   });
 
+  it('not an older answer for the same one, nor its error', async () => {
+    const { api, handlers, model } = page();
+    await handlers.loadMemory();
+    const waiting = [];
+    api.memory = () => new Promise((resolve, reject) => { waiting.push({ resolve, reject }); });
+    const settled = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+    const first = handlers.loadMemory();
+    await settled();
+    const second = handlers.loadMemory();
+    await settled();
+    waiting[1].resolve(memoryOf(1, [{ ...PAGE, revision: 5 }]));
+    await second;
+    waiting[0].resolve(memoryOf(1, [{ ...PAGE, revision: 4 }]));
+    await first;
+    assert.equal(model.data.pages[0].revision, 5);
+    const failing = handlers.loadMemory();
+    await settled();
+    const last = handlers.loadMemory();
+    await settled();
+    waiting[3].resolve(memoryOf(1, [{ ...PAGE, revision: 6 }]));
+    await last;
+    waiting[2].reject(new Error('down'));
+    await failing;
+    assert.deepEqual([model.data.pages[0].revision, model.error], [6, null]);
+  });
+
   it('another one when the shown one has nothing left', async () => {
     const { handlers, model, kept } = page();
     await handlers.loadMemory();
@@ -127,6 +155,28 @@ describe('a change', () => {
     assert.deepEqual(calls.find(([name]) => name === 'change'), ['change', 1, 'reviewer', 'wire-format', 4, 'switch off']);
     assert.match(model.notice, /switched off/);
     assert.equal(model.busy, false);
+  });
+
+  it('switches a reviewer on again with the version it has now', async () => {
+    const { calls, model, handlers, draw } = page();
+    await handlers.loadMemory();
+    await handlers.change(model.data.reviewers[0], 'switch off');
+    assert.deepEqual(buttons(draw(false)), ['Delete', 'Switch on', 'Delete']);
+    await handlers.change(model.data.reviewers[0], 'switch on');
+    assert.deepEqual(calls.filter(([name]) => name === 'change')[1], ['change', 1, 'reviewer', 'wire-format', 14, 'switch on']);
+    assert.deepEqual(model.data.reviewers.map((item) => [item.enabled, item.revision]), [[true, 24]]);
+  });
+
+  it('that is refused says so also when the page was read again meanwhile', async () => {
+    const { api, model, handlers } = page();
+    await handlers.loadMemory();
+    let refuse;
+    api.changeMemory = () => new Promise((resolve, reject) => { refuse = reject; });
+    const changing = handlers.change(model.data.pages[0], 'delete');
+    await handlers.loadMemory();
+    refuse(new Error('it was changed meanwhile'));
+    await changing;
+    assert.equal(model.error.title, 'it was changed meanwhile');
   });
 
   it('that is refused shows why and what is there now', async () => {

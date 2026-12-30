@@ -1707,7 +1707,7 @@ class RunsApiTest(AppTestCase):
             "total": 1500.04, "queued": 480, "size": 40_000, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3, "samples": 9},
             "phases": {"reviewers": 900, "made-up": 3, "reading": float("nan")},
             "participants": [{"name": "security", "seconds": 600, "waited": -3, "calls": {"diff": 2, "search": 3}, "model": "m", "input_tokens": 70}, "?"],
-            "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
+            "unlisted": 4, "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
         })
         found = client.get("/api/runs").json()["runs"][0]["timing"]
         self.assertEqual(found, {
@@ -1716,14 +1716,15 @@ class RunsApiTest(AppTestCase):
             "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5,
                               "input_tokens": 70, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None}],
             "cut": False,
-            "explained": found["explained"], "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
+            "unlisted": 4, "explained": "Read [path]", "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
         })
-        self.assertNotIn("/Users/ci", found["explained"])
         # An open page gets the same over the event stream.
         event = dashboard_web.project_event({"id": 1, "kind": "run_updated", "run_id": "r", "payload": {
-            "status": "running", "timing": {"total": 3, "running": True, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3}}}})
-        self.assertEqual((event["payload"]["timing"]["running"], event["payload"]["timing"]["usual"]["high"]), (True, 3.0))
-        self.assertNotIn("secret", event["payload"]["timing"])
+            "status": "running", "updated_at": "2026-12-30T01:00:00+00:00", "timing": {
+                "total": 3, "running": True, "secret": "x", "explained": "Read /Users/ci/x.py", "usual": {"low": 1, "middle": 2, "high": 3}}}})["payload"]
+        self.assertEqual((event["timing"]["running"], event["timing"]["usual"]["high"], event["timing"]["explained"], event["updated_at"]),
+                         (True, 3.0, "Read [path]", "2026-12-30T01:00:00+00:00"))
+        self.assertNotIn("secret", event["timing"])
         self.store.force_run(timing={"total": "long"})
         self.assertIn(None, [run["timing"] for run in client.get("/api/runs").json()["runs"]])
 
@@ -7369,6 +7370,11 @@ class MemoryPageTest(AppTestCase):
                          [("wire-format", "switched off", ""), ("wire-format", "added", "Nobody else does."), ("locks", "added", "It took a search.")])
         self.assertNotIn(ADMIN_EMAIL, json.dumps(kept))
         self.assertEqual(client.get("/api/memory/8").json()["notes"], [])
+        leaked = "ghp_" + "a" * 36
+        self.write({**self.PAGE, "name": "old", "text": "Use " + leaked})  # written before the check knew the form
+        kept = client.get("/api/memory/7").json()
+        self.assertNotIn(leaked, json.dumps(kept))
+        self.assertIn("[withheld: it looks like a credential]", [row["text"] for row in kept["notes"]])
         self.assertEqual(self.send(client, identity, "page/locks", {"change": "delete", "revision": self.revision("locks")}).status_code, 403)
 
     def test_an_admin_takes_out_what_is_wrong(self) -> None:
@@ -7409,9 +7415,9 @@ class NotificationsTest(AppTestCase):
         from code_review_service.dashboard_store import DashboardStore
 
         self.real = DashboardStore(self.service_root / "data" / "real.sqlite3")
-        for login, email in (("octo", VIEWER_EMAIL), ("hub", "hub@company.example")):
+        for login, email, number in (("octo", VIEWER_EMAIL, 5001), ("sk-developer", "hub@company.example", 5002)):
             self.real.create_contributor_code(email, "hash-" + login, login)
-            self.assertEqual(self.real.consume_contributor_code("hash-" + login, login, user_id=5001), email)
+            self.assertEqual(self.real.consume_contributor_code("hash-" + login, login, user_id=number), email)
         self.slack = self.config_path.parent / "slack.token"
         self.slack.write_text("xoxb-" + "1" * 24, encoding="utf-8")
         self.slack.chmod(0o600)
@@ -7436,44 +7442,54 @@ class NotificationsTest(AppTestCase):
         self.assertEqual((page["enabled"], page["slack_ready"], page["people"]), (True, True, None))
         self.assertEqual([(row["login"], row["channels"], row["reached_on"], row["events"], row["slack_by"]) for row in page["mine"]],
                          [("octo", None, ["slack"], ["done", "failed"], "address")])
-        self.assertNotIn("hub", json.dumps(page))
-        saved = self.send(client, identity, "PUT", "Octo", {"events": ["done"]})
-        self.assertEqual((saved.json()["mine"][0]["channels"], saved.json()["mine"][0]["events"]), (None, ["done"]), "only what was sent")
-        self.assertEqual(self.real.notify_people()[0]["user_id"], 5001)
-        for method, path, body in (("PUT", "hub", {"channels": []}), ("PUT", "stranger", {"channels": []}), ("PUT", "a_b", {"channels": []}), ("POST", "hub/test", None)):
+        self.assertNotIn("sk-developer", json.dumps(page))
+        self.assertEqual(self.send(client, identity, "PUT", "5001", {"events": ["done"]}).json(), {"saved": True})
+        (mine,) = client.get("/api/notifications").json()["mine"]
+        self.assertEqual((mine["id"], mine["channels"], mine["events"]), (5001, None, ["done"]), "only what was sent")
+        self.real.set_notify_choice(5001, "octo", {"events": []}, at=time.time() + 999)
+        self.assertEqual(self.send(client, identity, "PUT", "5001", {"events": ["done"]}).status_code, 409, "said later, in a comment")
+        for method, path, body in (("PUT", "5002", {"channels": []}), ("PUT", "9999", {"channels": []}), ("POST", "5002/test", None)):
             with self.subTest(method=method, path=path, body=body):
                 self.assertEqual(self.send(client, identity, method, path, body).status_code, 403)
 
     def test_an_admin_sees_everybody_without_addresses_and_changes_nobody_else(self) -> None:
-        self.configure({"slack": {"token_file": "slack.token"}, "people": [{"github": "boss", "slack": "U0123ABCD"}]})
+        self.configure({"slack": {"token_file": "slack.token"}, "people": [{"github": "boss", "id": 7, "slack": "U0123ABCD"}]})
         client, identity = self.signed_in(admin=True)
         page = client.get("/api/notifications").json()
-        self.assertEqual({row["login"]: row["slack_by"] for row in page["people"]}, {"boss": "member id", "hub": "address", "octo": "address"})
+        self.assertEqual({row["login"]: row["slack_by"] for row in page["people"]}, {"boss": "member id", "sk-developer": "address", "octo": "address"},
+                         "a login that looks like a token is a login")
         for private in ("U0123ABCD", "hub@company.example"):
             self.assertNotIn(private, json.dumps(page))
-        self.assertEqual(self.send(client, identity, "PUT", "hub", {"channels": []}).status_code, 403)
+        self.assertEqual(self.send(client, identity, "PUT", "5002", {"channels": []}).status_code, 403)
+
+    def test_the_last_message_is_that_of_the_account_not_of_its_name(self) -> None:
+        self.real.add_notice("r1", 4999, "octo", "done", "slack", "acme-corp/private", 3, "hello")  # to whoever was called octo before
+        client, _ = self.signed_in(admin=False)
+        self.assertIsNone(client.get("/api/notifications").json()["mine"][0]["last"])
+        self.real.add_notice("r2", 5001, "octo", "done", "slack", "acme-corp/app", 4, "hello")
+        self.assertEqual(client.get("/api/notifications").json()["mine"][0]["last"]["pr"], 4)
 
     def test_what_is_not_valid_is_refused(self) -> None:
         client, identity = self.signed_in(admin=False)
         for body in ({}, {"channels": ["pager"]}, {"slack_id": "U0123ABCD"}, {"emails": ["hub@company.example"]}, {"channels": [], "color": 1}):
             with self.subTest(body=body):
-                self.assertEqual(self.send(client, identity, "PUT", "octo", body).status_code, 400)
+                self.assertEqual(self.send(client, identity, "PUT", "5001", body).status_code, 400)
         headers = self.auth_headers(identity)
         unguarded = {key: value for key, value in headers.items() if "csrf" not in key.lower()}
         self.assertLess(len(unguarded), len(headers))
-        refused = client.put("/api/notifications/octo", content=json.dumps({"channels": []}), headers=unguarded)
+        refused = client.put("/api/notifications/5001", content=json.dumps({"channels": []}), headers=unguarded)
         self.assertEqual((refused.status_code, self.real.notify_people()), (403, []), "the right origin, but no token")
         self.assertEqual(self.make_client(store=self.real).get("/api/notifications").status_code, 401)
 
     def test_a_test_message_goes_through_the_same_outbox_one_at_a_time(self) -> None:
         client, identity = self.signed_in(admin=False)
-        sent = self.send(client, identity, "POST", "octo/test")
-        self.assertEqual((sent.status_code, sent.json()["mine"][0]["last"]["status"]), (202, "queued"))
-        self.assertEqual(self.send(client, identity, "POST", "octo/test").status_code, 429)
-        row = self.real.claim_notice(time.time() + 1, 999)
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 202)
+        self.assertEqual(client.get("/api/notifications").json()["mine"][0]["last"]["status"], "queued")
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 429)
+        row = self.real.claim_notice(time.time() + 1, 999, ["slack"])
         self.assertEqual((row["login"], row["user_id"], row["event"], row["channel"]), ("octo", 5001, "test", "slack"))
         self.slack.unlink()
-        self.assertEqual(self.send(client, identity, "POST", "octo/test").status_code, 409)
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 409)
 
     def test_nothing_is_promised_that_no_daemon_sends(self) -> None:
         for block, more in (({"enabled": False, "slack": {"token_file": "slack.token"}}, {}),
@@ -7482,7 +7498,7 @@ class NotificationsTest(AppTestCase):
                 self.configure(block, **more)
                 client, identity = self.signed_in(admin=False)
                 self.assertFalse(client.get("/api/notifications").json()["enabled"])
-                self.assertEqual(self.send(client, identity, "POST", "octo/test").status_code, 409)
+                self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 409)
 
 
 class ContributorCodeTest(AppTestCase):

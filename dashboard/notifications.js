@@ -33,9 +33,10 @@ function known(list, options) {
 }
 
 function projectPerson(raw) {
-  if (!raw || typeof raw !== 'object' || typeof raw.login !== 'string' || !LOGIN.test(raw.login)) return null;
+  if (!raw || typeof raw !== 'object' || !Number.isInteger(raw.id) || typeof raw.login !== 'string' || !LOGIN.test(raw.login)) return null;
   const last = raw.last && typeof raw.last === 'object' ? raw.last : null;
   return {
+    id: raw.id,
     login: raw.login,
     chosen: Array.isArray(raw.channels),
     channels: known(Array.isArray(raw.channels) ? raw.channels : raw.reached_on, CHANNELS),
@@ -68,54 +69,77 @@ export function describeChannels(person) {
 }
 
 export function emptyNotificationsModel() {
-  return { data: null, loaded: false, loading: false, saving: false, error: null, notice: null, drafts: new Map() };
+  return { data: null, loading: false, again: false, saving: false, error: null, notice: null, drafts: new Map() };
 }
 
 /** What a person's boxes show: what was ticked and not saved yet, else what applies. */
 export function draftOf(model, person) {
-  return { channels: person.channels, events: person.events, ...model.drafts.get(person.login) };
+  return { channels: person.channels, events: person.events, ...model.drafts.get(person.id) };
 }
 
 export function createNotificationsHandlers({ getModel, api, render, handleError }) {
-  async function run(flag, request, notice) {
+  /** What applies now. One that is asked for while another is on its way is made after it: that one may be older. */
+  async function load() {
     const model = getModel();
-    if (model.loading || model.saving) return false;
-    model[flag] = true;
-    model.error = null;
-    model.notice = null;
+    if (model.loading) {
+      model.again = true;
+      render();
+      return;
+    }
+    model.loading = true;
+    render();
+    do {
+      model.again = false;
+      try {
+        model.data = projectNotifications(await api.notifications());
+      } catch (error) {
+        handleError(error, (described) => { model.error = described; });
+      }
+    } while (model.again);
+    model.loading = false;
+    render();
+  }
+
+  /** Change something, then read what applies. A read that fails leaves the notice: the change was made. */
+  async function change(request, notice) {
+    const model = getModel();
+    if (model.saving) return false;
+    Object.assign(model, { saving: true, error: null, notice: null });
     render();
     let done = false;
     try {
-      model.data = projectNotifications(await request());
-      model.loaded = true;
+      await request();
       model.notice = notice;
       done = true;
     } catch (error) {
       handleError(error, (described) => { model.error = described; });
-    } finally {
-      model[flag] = false;
-      render();
     }
+    model.saving = false;
     return done;
   }
 
   return {
-    loadNotifications: () => run('loading', () => api.notifications(), null),
+    loadNotifications() {
+      Object.assign(getModel(), { error: null, notice: null });
+      return load();
+    },
     toggle(person, key, id, on) {
       const model = getModel();
       const list = draftOf(model, person)[key].filter((item) => item !== id);
-      model.drafts.set(person.login, { ...model.drafts.get(person.login), [key]: on ? [...list, id] : list });
+      model.drafts.set(person.id, { ...model.drafts.get(person.id), [key]: on ? [...list, id] : list });
       render();
     },
     /** Only what was touched is sent: a box that shows the default must not become a choice by saving another one. */
     async save(person) {
       const model = getModel();
-      const draft = model.drafts.get(person.login);
+      const draft = model.drafts.get(person.id);
       if (!draft) return;
-      const done = await run('saving', () => api.putNotifications(person.login, draft), `Saved for ${person.login}.`);
-      if (done) model.drafts.delete(person.login);
-      render();
+      if (await change(() => api.putNotifications(person.id, draft), `Saved for ${person.login}.`)) model.drafts.delete(person.id);
+      await load();
     },
-    sendTest: (person) => run('saving', () => api.testNotification(person.login), `A test message for ${person.login} is on its way. It arrives within a few seconds; load the page again to see what became of it.`),
+    async sendTest(person) {
+      await change(() => api.testNotification(person.id), `A test message for ${person.login} is on its way. It arrives within a few seconds; load the page again to see what became of it.`);
+      await load();
+    },
   };
 }

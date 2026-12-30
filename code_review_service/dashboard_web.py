@@ -296,6 +296,7 @@ EVENT_PAYLOAD_FIELDS = (
     "kind",
     "reusable_agents",
     "timing",
+    "updated_at",
     # author_updated / feedback_added (PR authors' own settings): who, never what.
     "login",
     "feedback_id",
@@ -500,6 +501,7 @@ def project_timing(value: Any) -> Optional[Dict[str, Any]]:
             "calls": sum(count for count in (item.get("calls") or {}).values() if isinstance(count, int)),
             **{key: _optional_int(item.get(key)) for key in timing.TOKENS},
         } for item in people],
+        "unlisted": _optional_int(value.get("unlisted")) or 0,
         "cut": value.get("cut") is True,  # an event without the participants: the attempt itself has them
         "explained": sanitize_text(value.get("explained") or "", timing.MAX_EXPLAINED_CHARS),
         "causes": [{
@@ -3015,8 +3017,9 @@ def create_app(
     # How people are told about their reviews (notify.py). Everybody chooses for the GitHub
     # accounts that belong to the address they signed in with, and for nobody else. Where a
     # message goes is said by the config or proved with a code; an admin only looks at it here.
+    # An account is named by its number: a login can be somebody else's tomorrow.
 
-    async def _notifications() -> Tuple[Dict[str, Any], Dict[str, notify.Person], bool]:
+    async def _notifications() -> Tuple[Dict[str, Any], Dict[int, notify.Person], bool]:
         """The config, everybody known, and whether Slack is set up."""
         try:
             config = await current_config()
@@ -3025,15 +3028,17 @@ def create_app(
             raise HTTPException(status_code=503, detail=sanitize_text(f"the notification settings cannot be read: {exc}", 300)) from None
         return config, known, await run_in_threadpool(notify.slack_ready, config, paths["config_path"].parent)
 
-    async def _notifications_payload(session: Mapping[str, Any]) -> Dict[str, Any]:
+    async def get_notifications(request: Request) -> Response:
+        session = await require_session(request)
         config, known, ready = await _notifications()
         last = await run_in_threadpool(require_store().last_notices)
         address = str(session.get("email") or "").strip().lower()
 
-        def row(login: str, person: notify.Person) -> Dict[str, Any]:
-            sent = last.get(login)
+        def row(person: notify.Person) -> Dict[str, Any]:
+            sent = last.get(person.user_id)
             return {
-                "login": sanitize_text(person.login, 64),
+                "id": person.user_id,
+                "login": person.login,  # checked where it came in (notify.LOGIN, the store): nothing in it to hide
                 "channels": None if person.channels is None else list(person.channels),
                 "events": list(notify.DEFAULT_EVENTS if person.events is None else person.events),
                 "reached_on": list(person.reached_on(ready)),
@@ -3043,39 +3048,41 @@ def create_app(
                     "pr": _optional_int(sent["pr"])},
             }
 
-        return {
+        people = sorted(known.values(), key=lambda person: person.login.lower())
+        return _json({
             # Without a store of its own the daemon sends nothing, whatever is put into this one.
             "enabled": notify.settings(config)["enabled"] and dashboard_execution.dashboard_configured(config), "slack_ready": ready,
-            "mine": [row(login, person) for login, person in sorted(known.items()) if address in person.emails],
-            "people": [row(login, person) for login, person in sorted(known.items())]
-            if session.get("role") == dashboard_auth.ADMIN_ROLE else None,
-        }
+            "mine": [row(person) for person in people if address in person.emails],
+            "people": [row(person) for person in people] if session.get("role") == dashboard_auth.ADMIN_ROLE else None,
+        })
 
-    async def get_notifications(request: Request) -> Response:
-        return _json(await _notifications_payload(await require_session(request)))
-
-    async def _own_account(request: Request) -> Tuple[Mapping[str, Any], Dict[str, Any], notify.Person, bool]:
-        """The session, the config, the person of the path and whether Slack is set up; 403 for an account that is not theirs."""
+    async def _own_account(request: Request) -> Tuple[Dict[str, Any], notify.Person, bool]:
+        """The config, the person of the path and whether Slack is set up; 403 for an account that is not theirs."""
         session = await require_session(request)
         require_mutation_guards(request, session)
         config, known, ready = await _notifications()
-        person = known.get(str(request.path_params["login"]).lower())
+        person = known.get(request.path_params["user_id"])
         if person is None or str(session.get("email") or "").strip().lower() not in person.emails:
             raise HTTPException(status_code=403, detail="this GitHub account is not linked to the address you signed in with")
-        return session, config, person, ready
+        return config, person, ready
+
+    # Both answer only that it is done; the page reads again what applies now. A read that fails must not
+    # look like a change that was refused.
 
     async def put_notifications(request: Request) -> Response:
-        session, _, person, _ = await _own_account(request)
+        _, person, _ = await _own_account(request)
         try:
             fields = notify.check_choice(await _read_json_object(request))
-            await run_in_threadpool(lambda: require_store().set_notify_choice(person.login, fields, user_id=person.user_id))
+            saved = await run_in_threadpool(lambda: require_store().set_notify_choice(person.user_id, person.login, fields))
         except ValueError as exc:
             raise _bad_request(sanitize_text(str(exc), 300)) from None
-        return _json(await _notifications_payload(session))
+        if not saved:
+            raise HTTPException(status_code=409, detail="a newer choice of yours already applies")
+        return _json({"saved": True})
 
     async def test_notification(request: Request) -> Response:
         """Queue a test message to one's own Slack account; the daemon sends it like any other."""
-        session, config, person, ready = await _own_account(request)
+        config, person, ready = await _own_account(request)
         if not notify.settings(config)["enabled"] or not dashboard_execution.dashboard_configured(config):
             raise HTTPException(status_code=409, detail="notifications are switched off in the service config")
         if not ready:
@@ -3084,10 +3091,9 @@ def create_app(
         row = await run_in_threadpool(store.get_pr_author, person.login) or {}
         language = mentions.welcome_language(mentions.stored_language(row.get("lang")), config)
         text = notify.message(notify.TEST, notify.SLACK, language, {})
-        if not await run_in_threadpool(
-                store.add_test_notice, person.login, notify.SLACK, text, person.user_id, notify.TEST_PAUSE_SECONDS):
+        if not await run_in_threadpool(store.add_test_notice, person.user_id, person.login, notify.SLACK, text, notify.TEST_PAUSE_SECONDS):
             raise HTTPException(status_code=429, detail="a test message is on its way or was sent within the last minute")
-        return _json(await _notifications_payload(session), status_code=202)
+        return _json({"queued": True}, status_code=202)
 
     # --------------------------------------------------- memory per repository
     # What the orchestrator keeps about each repository: pages (repo_memory.py)
@@ -3095,7 +3101,8 @@ def create_app(
     # it; an admin takes something out. Nobody writes a text here: what people
     # want to tell the orchestrator goes into the repository's .rol folder, where
     # it is reviewed. The texts were checked when they were written and are
-    # rendered as text, so they go out as they are.
+    # rendered as text, so they go out as they are, except one that the check of
+    # today would refuse.
 
     async def list_memory(request: Request) -> Response:
         await require_session(request)
@@ -3110,7 +3117,8 @@ def create_app(
         def shown(row: Dict[str, Any], *keys: str) -> Dict[str, Any]:
             by = row["updated_by"]
             # Which admin it was is for admins.
-            return {**{key: row[key] for key in ("kind", "name", "pr", "updated_at", *keys)},
+            return {**{key: "[withheld: it looks like a credential]" if key in ("hook", "text", "why") and repo_memory.credential_in(row[key]) else row[key]
+                       for key in ("kind", "name", "pr", "updated_at", *keys)},
                     "updated_by": by if admin or by == "orchestrator" else "an admin"}
 
         notes = await run_in_threadpool(active_store.repo_notes, repo_id)
@@ -3648,8 +3656,8 @@ def create_app(
         Route("/api/memory/{repo_id:int}", get_memory, methods=["GET"]),
         Route("/api/memory/{repo_id:int}/{kind}/{name}", change_memory, methods=["PUT"]),
         Route("/api/notifications", get_notifications, methods=["GET"]),
-        Route("/api/notifications/{login}", put_notifications, methods=["PUT"]),
-        Route("/api/notifications/{login}/test", test_notification, methods=["POST"]),
+        Route("/api/notifications/{user_id:int}", put_notifications, methods=["PUT"]),
+        Route("/api/notifications/{user_id:int}/test", test_notification, methods=["POST"]),
         Route("/api/authors", list_authors, methods=["GET"]),
         Route("/api/feedback", list_feedback, methods=["GET"]),
         Route("/api/events", events, methods=["GET"]),

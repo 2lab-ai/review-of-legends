@@ -301,7 +301,8 @@ async function loadBucketPage(bucket, { more = false } = {}) {
       runs = mergeRuns(runs, rows);
       model.sources = applySourcePage(model.sources, source.status, page.next_offset);
     });
-    model.runs = runs;
+    // An attempt may have left this bucket while the page was read.
+    model.runs = runs.filter((run) => bucketAccepts(bucket, run));
     model.loaded = true;
   } catch (error) {
     handleError(error, (described) => {
@@ -358,6 +359,9 @@ async function loadRetries() {
   }
 }
 
+/** Counts the reads of the open attempt: the newest one decides what the page shows. */
+let detailReads = 0;
+
 async function loadRun(runId, { silent = false } = {}) {
   if (state.detail.runId !== runId) {
     state.detail = { runId, run: findRun(knownRuns(), runId), loading: true, error: null, local: null };
@@ -366,10 +370,12 @@ async function loadRun(runId, { silent = false } = {}) {
   }
   if (!silent) render();
   const seen = lastEventId(state.events);
+  detailReads += 1;
+  const read = detailReads;
   try {
     const data = await api.run(runId);
     const run = applyEventsSince(data && data.run ? data.run : null, state.events, seen);
-    if (state.detail.runId !== runId) return;
+    if (state.detail.runId !== runId || read !== detailReads) return;
     state.detail.run = run;
     state.detail.error = run ? null : describeApiError({ status: 404 });
     // Judge the retry combobox's catalog need on the run that actually loaded.
@@ -563,7 +569,12 @@ async function refreshIdentity() {
     if (state.phase !== 'signed-in') return;
     const before = state.identity;
     state.identity = identity;
-    if (!before || before.role !== identity.role || before.owner !== identity.owner) onRouteChange();
+    if (!before || before.role !== identity.role || before.owner !== identity.owner) {
+      // What the other role was shown (who changed what) goes, whether the next read succeeds or not.
+      state.memory = emptyMemoryModel();
+      state.notifications = emptyNotificationsModel();
+      onRouteChange();
+    }
   } catch (error) {
     handleError(error);
   }
