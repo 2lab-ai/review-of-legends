@@ -380,6 +380,31 @@ class InTheReviewTest(Review):
         self.assertTrue(at_work)
         self.assertFalse([line for line in at_work if "correctness" in line and "security" in line], at_work)
 
+    def test_nothing_is_written_after_an_attempt_that_broke_off_while_the_timer_wrote(self) -> None:
+        self.known(0.2)
+        writing, order = threading.Event(), []
+        original = svc.try_update_progress_comment
+
+        def slowly(*args, **kwargs):
+            late = "longer than usual" in " ".join(kwargs["schedule"])
+            if late and threading.current_thread() is not threading.main_thread() and not writing.is_set():
+                writing.set()
+                time.sleep(0.5)
+                order.append("timer")
+            original(*args, **kwargs)
+
+        def breaks(*args, **kwargs):
+            self.assertTrue(writing.wait(10))
+            raise RuntimeError("out of memory")
+
+        self.lead = [[("diff", {})], [report()]]
+        with mock.patch.object(svc, "try_update_progress_comment", slowly), mock.patch.object(svc, "run_orchestrator", breaks), \
+             mock.patch.object(svc.timing, "broken_lines", lambda *args: order.append("end") or ["broke off"]), \
+             mock.patch.object(svc, "agent_failed", side_effect=RuntimeError("out of memory")), self.assertRaises(RuntimeError):
+            self.review(mentions={"default_reply_language": "en"})
+        self.assertEqual(order, ["timer", "end"])
+        self.assertIn("broke off", self.client.progress_bodies[-1])
+
     def test_an_attempt_that_breaks_off_says_so_instead_of_queued(self) -> None:
         self.known(1200)
         with mock.patch.object(svc, "list_files_of_base", side_effect=svc.ServiceError("GitHub is away")), \
