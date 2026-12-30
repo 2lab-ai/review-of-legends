@@ -121,8 +121,20 @@ class ProgressCommentTest(unittest.TestCase):
         self.assertIn("Reviewers the orchestrator called: **1**. The table below", body("en"))
         self.assertIn("**Progress: 0 of 1 done**", body("en"))
         self.assertIn("— 시작: 2026-05-15 14:57 UTC · 업데이트: ", body("ko"))
-        self.assertNotIn("14:57", body("ko", schedule=["**시작** 05-15 23:57 KST"]))
-        self.assertIn("## Auto Review Ended\n\n**Started** 23:57", body("en", schedule=["**Started** 23:57"], over=True))
+        self.assertIn("\n— 업데이트: ", body("ko", schedule=["**시작** 05-15 23:57 KST"]))
+
+    def test_a_comment_whose_attempt_is_over_promises_nothing_and_counts_who_was_called(self) -> None:
+        def body(entries, over: bool = True) -> str:
+            return svc.build_progress_comment_body(
+                {}, {"number": 7}, "abcdef1234567890", entries, "Review not posted", svc.dt.datetime.now(svc.dt.timezone.utc),
+                schedule=["**Started** 23:57"], language="en", over=over)
+
+        entries = svc.make_progress_entries([{"id": "correctness", "prompt_path": "x"}, {"id": "security", "prompt_path": "x"}])
+        self.assertIn("## Auto Review Ended\n\n**Started** 23:57\n\nReviewers the orchestrator called: **2**.\n\n**Progress", body(entries))
+        self.assertIn("## Auto Review Ended\n\n**Started** 23:57\n\n**Progress: 0 of 0 done**", body({}))
+        entries["security"].update(reused=True, status="done")
+        self.assertIn("called: **1**. The table below", body(entries, over=False))
+        self.assertIn("**Progress: 1 of 2 done**", body(entries, over=False))
 
     def test_progress_table_cell_sanitizes_pipes_and_newlines(self) -> None:
         self.assertEqual(svc.progress_table_cell("a | b\nc"), "a \\| b c")

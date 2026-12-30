@@ -99,7 +99,7 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   the clone failed) says so in that comment, and whether and when the commit is tried again by itself.
 - `display_time_zone` in `config/reviewer.json` is the zone of these times (an IANA name such as
   `Asia/Seoul`; default UTC). The sentences of that comment are written in the author's review language when
-  that is Korean or English, else in `mentions.default_reply_language`.
+  that is Korean or English, else in `mentions.default_reply_language`; its phase and its notes are in English.
 - While the review agents run, a live progress comment is posted on the PR and updated as each
   agent finishes, showing per-agent focus, status, and a short result summary. Disable it with
   `progress_comment.enabled` set to `false` in `config/reviewer.json`.

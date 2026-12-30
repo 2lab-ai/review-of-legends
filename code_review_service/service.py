@@ -5289,7 +5289,8 @@ def progress_table_cell(value: Any) -> str:
     return text or "—"
 
 
-# The sentences of the live comment, in the language of its lines about the time (timing.words).
+# The live comment's own sentences, in the language of its lines about the time (timing.words). The phase and the notes,
+# which come from many places, are in English.
 _PROGRESS_WORDS = {
     "ko": {
         "choosing": "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.", "called": "오케스트레이터가 리뷰어 **{total}개**를 호출했습니다.",
@@ -5328,6 +5329,9 @@ def build_progress_comment_body(
     reviewers = [entry for key, entry in entries.items() if key != orchestrator.ID]
     completed = sum(1 for entry in reviewers if entry.get("status") in {"done", "failed", "skipped"})
     total = len(reviewers)
+    # Results kept from an earlier attempt have a row, but nobody was called for them.
+    called = sum(1 for entry in reviewers if not entry.get("reused"))
+    intro = ([say["called"].format(total=called)] if called else [] if over else [say["choosing"]]) + ([] if over else [say["how"]])
     updated_at = dt.datetime.now(dt.timezone.utc)
     lines = [
         marker,
@@ -5335,8 +5339,7 @@ def build_progress_comment_body(
         "## Auto Review Ended" if over else "## Auto Review In Progress",
         "",
         *([*schedule, ""] if schedule else []),
-        (say["called"].format(total=total) if total else say["choosing"]) + " " + say["how"],
-        "",
+        *([" ".join(intro), ""] if intro else []),
         say["progress"].format(completed=completed, total=total),
         "",
         f"**Phase:** {phase}",

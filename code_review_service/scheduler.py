@@ -415,11 +415,18 @@ class ReviewScheduler:
 
     def _notice_loop(self) -> None:
         while True:
+            with self._cond:
+                # With a share of the running reviews' lock: whoever waits for it before stopping the service (a deploy)
+                # waits for a message on its way too. One cut off in between is not sent again, for it may have arrived.
+                shares = self._leases > 0
+                self._leases += shares
             try:
                 self._notifier.drain()
             except Exception as exc:  # noqa: BLE001 - a store that is down for a while; the messages wait in it
                 _log("WARNING sending notifications failed: %s" % (exc,))
             with self._cond:
+                if shares:
+                    self._unlease_locked()
                 if self._stopping:
                     return
                 self._cond.wait(NOTICE_POLL_SECONDS)

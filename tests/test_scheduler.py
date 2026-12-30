@@ -835,6 +835,31 @@ class PauseTest(SchedulerTestCase):
         self.paused = False
         self.assertFalse(scheduler._notifier._halted())
 
+    def test_whoever_paused_waits_for_a_message_on_its_way(self) -> None:
+        scheduler = self.make()
+        sending, answered = threading.Event(), threading.Event()
+
+        def drain() -> int:
+            if self.paused and not scheduler._notifier._halted():
+                sending.set()  # GitHub is asked who may read it, say
+                answered.wait(10)
+            return 0
+
+        with mock.patch.object(scheduler._notifier, "drain", drain), mock.patch.object(sched_mod, "NOTICE_POLL_SECONDS", 0.01):
+            self.started(scheduler)
+            self.listing.prs[REPO] = [pr(1, "a" * 40)]
+            scheduler.tick()
+            self.assertTrue(wait_for(lambda: self.jobs.numbers() == [1]))
+            self.paused = True
+            scheduler.control()
+            self.assertTrue(sending.wait(5), "it goes out during the pause")
+            self.jobs.release(1)
+            self.assertTrue(wait_for(lambda: not scheduler._in_flight))
+            time.sleep(0.05)
+            self.assertTrue(self.lock.held, "the service could be stopped in the middle of it")
+            answered.set()
+            self.assertTrue(wait_for(lambda: not self.lock.held))
+
     def test_the_lock_is_held_only_while_work_runs(self) -> None:
         scheduler = self.started(self.make())
         self.assertFalse(self.lock.held)
