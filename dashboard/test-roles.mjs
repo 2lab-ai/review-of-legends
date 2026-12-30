@@ -37,8 +37,8 @@ describe('roles', () => {
   it('labels and scopes the navigation per role', () => {
     assert.equal(describeRole({ role: 'viewer' }), 'read-only');
     assert.equal(describeRole({ role: 'admin' }), 'admin');
-    assert.deepEqual(visibleViews({ role: 'admin' }), ['active', 'attention', 'history', 'accounts', 'agents', 'notifications', 'settings']);
-    assert.deepEqual(visibleViews({ role: 'viewer' }), ['active', 'attention', 'history', 'agents', 'notifications', 'settings']);
+    assert.deepEqual(visibleViews({ role: 'admin' }), ['active', 'attention', 'history', 'accounts', 'agents', 'memory', 'notifications', 'settings']);
+    assert.deepEqual(visibleViews({ role: 'viewer' }), ['active', 'attention', 'history', 'agents', 'memory', 'notifications', 'settings']);
   });
 
   it('sends a viewer deep-linking an admin-only view to the queue, admin stays put', () => {

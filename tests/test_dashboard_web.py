@@ -7328,6 +7328,85 @@ class ServiceSummaryTest(AppTestCase):
                 )
 
 
+class MemoryPageTest(AppTestCase):
+    """/api/memory: what the orchestrator keeps about a repository. On the real store."""
+
+    PAGE = {"kind": "page", "name": "locks", "revision": 0, "hook": "Who holds the lock", "text": "See /src/lock.py: cond, then state.", "why": "It took a search."}
+    REVIEWER = {"kind": "reviewer", "name": "wire-format", "revision": 0, "hook": "The wire format", "text": "Look at bytes. " * 10, "why": "Nobody else does."}
+    REPO = "acme-corp/" + "a" * 60  # as long as a token, and to be shown as it is
+
+    def setUp(self) -> None:
+        super().setUp()
+        from code_review_service.dashboard_store import DashboardStore
+
+        self.real = DashboardStore(self.service_root / "data" / "real.sqlite3")
+        self.write(self.PAGE, self.REVIEWER)
+
+    def write(self, *edits: dict[str, Any], by: str = "orchestrator") -> None:
+        self.assertEqual(set(self.real.write_repo_notes(7, list(edits), by, {"page": 40, "reviewer": 12}, repo=self.REPO, pr=9)), {""})
+
+    def revision(self, name: str) -> int:
+        return next(row["revision"] for row in self.real.repo_notes(7) if row["name"] == name)
+
+    def signed_in(self, admin: bool) -> tuple[TestClient, dict[str, Any]]:
+        self.oauth.token = {"access_token": "at", "userinfo": dict(ADMIN_USERINFO if admin else VIEWER_USERINFO)}
+        client = self.make_client(store=self.real)
+        return client, self.login(client)
+
+    def send(self, client: TestClient, identity: dict[str, Any], path: str, body: Any, without: str = ""):
+        headers = {key: value for key, value in self.auth_headers(identity).items() if key.lower() != without.lower()}
+        return client.put("/api/memory/7/" + path, content=json.dumps(body), headers=headers)
+
+    def test_everybody_reads_and_nobody_but_an_admin_changes(self) -> None:
+        self.assertEqual(self.make_client(store=self.real).get("/api/memory/7").status_code, 401)
+        client, identity = self.signed_in(admin=False)
+        self.assertEqual(client.get("/api/memory").json()["repositories"], [{"repo_id": 7, "repo": self.REPO, "pages": 1, "reviewers": 1}])
+        switched = {"kind": "reviewer", "name": "wire-format", "revision": self.revision("wire-format"), "enabled": False}
+        self.write(switched, by=ADMIN_EMAIL)
+        kept = client.get("/api/memory/7").json()
+        self.assertEqual([(row["kind"], row["name"], row["text"], row["enabled"], row["updated_by"]) for row in kept["notes"]],
+                         [("page", "locks", self.PAGE["text"], True, "orchestrator"), ("reviewer", "wire-format", self.REVIEWER["text"], False, "an admin")])
+        self.assertEqual([(row["name"], row["action"], row["why"]) for row in kept["log"]],
+                         [("wire-format", "switched off", ""), ("wire-format", "added", "Nobody else does."), ("locks", "added", "It took a search.")])
+        self.assertNotIn(ADMIN_EMAIL, json.dumps(kept))
+        self.assertEqual(client.get("/api/memory/8").json()["notes"], [])
+        leaked = "ghp_" + "a" * 36
+        self.write({**self.PAGE, "name": "old", "text": "Use " + leaked})  # written before the check knew the form
+        kept = client.get("/api/memory/7").json()
+        self.assertNotIn(leaked, json.dumps(kept))
+        self.assertIn("[withheld: it looks like a credential]", [row["text"] for row in kept["notes"]])
+        self.assertEqual(self.send(client, identity, "page/locks", {"change": "delete", "revision": self.revision("locks")}).status_code, 403)
+
+    def test_an_admin_takes_out_what_is_wrong(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        off = self.send(client, identity, "reviewer/wire-format", {"change": "switch off", "revision": self.revision("wire-format")}).json()
+        self.assertEqual([(row["enabled"], row["updated_by"]) for row in off["notes"] if row["kind"] == "reviewer"], [(False, ADMIN_EMAIL)])
+        for path in ("reviewer/wire-format", "page/locks"):
+            answer = self.send(client, identity, path, {"change": "delete", "revision": self.revision(path.split("/")[1])})
+            self.assertEqual(answer.status_code, 200)
+        self.assertEqual(answer.json()["notes"], [])
+
+    def test_a_change_is_of_what_was_shown(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        seen = self.revision("locks")
+        self.write({**self.PAGE, "text": "A review corrected it.", "revision": seen})
+        late = self.send(client, identity, "page/locks", {"change": "delete", "revision": seen})
+        self.assertEqual((late.status_code, "changed meanwhile" in late.text), (409, True))
+        self.assertEqual(self.real.repo_notes(7)[0]["text"], "A review corrected it.")
+
+    def test_what_is_not_valid_is_refused(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        seen = self.revision("locks")
+        good = {"change": "delete", "revision": seen}
+        for path, body in (("page/locks", {**good, "change": "switch off"}), ("page/locks", {"change": "delete"}), ("page/locks", {**good, "revision": True}),
+                           ("page/locks", {**good, "text": "new"}), ("page/locks", {**good, "change": ["delete"]}), ("log/locks", good),
+                           ("reviewer/wire-format", {**good, "change": "rewrite"})):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.send(client, identity, path, body).status_code, 400)
+        self.assertEqual(self.send(client, identity, "page/locks", good, without="X-CSRF-Token").status_code, 403)
+        self.assertEqual(self.send(client, identity, "page/locks", good).status_code, 200, "it was the token alone")
+
+
 class NotificationsTest(AppTestCase):
     """/api/notifications: one's own channels, and for an admin how everybody is told (notify.py). On the real store."""
 

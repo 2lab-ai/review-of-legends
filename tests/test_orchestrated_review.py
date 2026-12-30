@@ -73,6 +73,10 @@ class _Client(_FakeClient):
         self.statuses: list = []
         self.posted: list = []
         self.pr: dict = {}
+        self.access: list = []  # what collaborator answers, one a call; "write" once they are used up
+
+    def collaborator(self, login):
+        return self.access.pop(0) if self.access else "write", 5002
 
     def get_pr(self, number):
         return self.pr
@@ -548,6 +552,10 @@ class OrchestratedReviewTest(Review):
                 svc.list_files_of_base(client(*bases), pr, 1)
         with self.assertRaisesRegex(svc.ServiceError, "got a new commit"):
             svc.list_files_of_base(client(at("b"), head="h2"), pr, 1)
+        ours = {**pr, "base": {**pr["base"], "repo": {"id": 7}}}
+        self.assertTrue(svc.list_files_of_base(client({**at("a"), "repo": {"id": 7}}), ours, 1)[2])
+        with self.assertRaisesRegex(svc.ServiceError, "o/r is another repository now"):
+            svc.list_files_of_base(client({**at("a"), "repo": {"id": 8}}), ours, 1)
 
     def test_a_secrets_rename_that_only_github_sees_is_hidden_from_the_models(self) -> None:
         def told(request):

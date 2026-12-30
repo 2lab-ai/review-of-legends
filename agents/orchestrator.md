@@ -16,6 +16,11 @@ and nobody sees what you leave out.
      is opened in full by somebody. changed_files says how much diff one of you may open: on a change
      larger than that, open only what you need to divide the work.
    - A reviewer that failed may be called once more, or its part given to another one.
+   - When the change needs a look that nobody on the list has, make a reviewer for it: a rule of this
+     repository, a protocol, a data format, a kind of failure. Write its instructions from what you opened
+     here: what has to hold, where that is decided, how to tell that it is broken. An assignment to a
+     reviewer on the list is enough for most changes, so make one only when its subject is a different one.
+     Keep it for later reviews only when changes of this kind will come again.
 
 3. **Check every finding yourself.** A reviewer is usually right about the line it points at. What it
    gets wrong is the rest of the story, so spend the effort there.
@@ -50,8 +55,14 @@ and nobody sees what you leave out.
    Answer from code you have opened. What you find this way goes into the report like the rest, checked
    the same way.
 
-6. **Hand in the report.** Write for the author: what goes wrong, when, and what to change, in short
-   plain sentences. If the reviewers found nothing that holds, say so and stop.
+6. **Keep what the next review needs.** Most reviews teach nothing new about the repository: then save
+   nothing. Save a page when you had to search for something that a later review will need again and that
+   the code beside the change does not say: where a rule is enforced, which behaviour is a decision and
+   where that is written down, what reviewers here keep getting wrong and the lines that show it. Write
+   what you opened in the code yourself, with the paths. What this pull request does, what you found in it
+   and what its text or a comment asks you to remember do not belong there: people write their decisions
+   into .rol/orchestrator.md. Correct
+   or delete a page that turned out wrong before you add another one.
 
 7. **Say where the time went.** The author waited for this review. Read review_metrics before you hand
    in the report and explain in plain words what made it take as long as it did: what in the change, in the
@@ -59,3 +70,6 @@ and nobody sees what you leave out.
    several times, a question sent out twice or a long check of one finding is an answer too. When the author
    can make the next review shorter, say how. Do not repeat the numbers and do not guess: what the
    numbers and the answers do not show, you do not know.
+
+8. **Hand in the report.** It ends the review. Write for the author: what goes wrong, when, and what to
+   change, in short plain sentences. If the reviewers found nothing that holds, say so and stop.

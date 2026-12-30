@@ -76,6 +76,7 @@ MAX_TIMING_CHARS = 24_000
 #: Anybody who may comment can save a setting, so the table is bounded; the outbox keeps its newest rows.
 MAX_NOTIFY_PEOPLE = 2_000
 MAX_NOTICES = 2_000
+MAX_NOTES_LOG = 200
 #: What a dashboard retry re-runs (``options["scope"]``): only the agents without
 #: a kept result, or every agent. A request without a scope runs every agent.
 RETRY_SCOPE_OPTION = "scope"
@@ -228,6 +229,42 @@ CREATE TABLE IF NOT EXISTS contributor_identities (
     verified_at   TEXT NOT NULL,
     comment_url   TEXT NOT NULL DEFAULT ''
 );
+
+-- What the orchestrator keeps about a repository (repo_memory.py, made_reviewers.py): kind is
+-- 'page' or 'reviewer', hook its line in the index or its subject. The key is GitHub's number of
+-- the repository, since a name can pass to another one; repo is that name when it was last written.
+CREATE TABLE IF NOT EXISTS repo_notes (
+    repo_id      INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    repo         TEXT NOT NULL,
+    hook         TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    revision     INTEGER NOT NULL,
+    pr           INTEGER,
+    run_id       TEXT,
+    uses         INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    updated_at   TEXT NOT NULL,
+    updated_by   TEXT NOT NULL,
+    PRIMARY KEY (repo_id, kind, name)
+);
+CREATE TABLE IF NOT EXISTS repo_notes_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id    INTEGER NOT NULL,
+    repo       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    hook       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    why        TEXT NOT NULL,
+    pr         INTEGER,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_repo_notes_log ON repo_notes_log (repo_id, id);
 
 -- Both by GitHub's number of the account: a login can change hands.
 CREATE TABLE IF NOT EXISTS notify_people (
@@ -1792,6 +1829,117 @@ class DashboardStore:
             rows = conn.execute(
                 "SELECT display_login AS login, email, user_id FROM contributor_identities WHERE user_id > 0 ORDER BY verified_at, login").fetchall()
         return list({row["user_id"]: dict(row) for row in rows}.values())
+
+    # --------------------- notes per repository (repo_memory.py, made_reviewers.py)
+    # The caller has checked each text. ``repo_notes_log`` keeps what every write
+    # replaced, so it can be brought back by hand.
+
+    def repo_notes(self, repo_id: int) -> List[Dict[str, Any]]:
+        """The pages and the reviewers kept for one repository."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT kind, name, repo, hook, text, enabled, revision, pr, uses, last_used_at, updated_at, updated_by FROM repo_notes"
+                " WHERE repo_id = ? ORDER BY kind, name", (int(repo_id),)).fetchall()
+        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+    def repo_notes_mark(self, repo_id: int) -> int:
+        """The number of the last write; what ``write_repo_notes`` takes as ``seen``."""
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM repo_notes_log WHERE repo_id = ?", (int(repo_id),)).fetchone()[0])
+
+    def repo_note_counts(self) -> List[Dict[str, Any]]:
+        """Every repository with notes or a history of them: ``{"repo_id", "repo", "page", "reviewer"}``, the last two are how many."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT log.repo_id, COALESCE(MAX(notes.repo), log.repo) AS repo, COALESCE(SUM(kind = 'page'), 0) AS page,"
+                " COALESCE(SUM(kind = 'reviewer'), 0) AS reviewer"
+                " FROM (SELECT repo_id, repo, MAX(id) FROM repo_notes_log GROUP BY repo_id) AS log"
+                " LEFT JOIN repo_notes AS notes ON notes.repo_id = log.repo_id GROUP BY log.repo_id ORDER BY 2, 1").fetchall()
+        return [dict(row) for row in rows]
+
+    def write_repo_notes(
+        self, repo_id: int, edits: Sequence[Dict[str, Any]], updated_by: str, limits: Mapping[str, int], *, repo: str = "",
+        pr: Optional[int] = None, run_id: Optional[str] = None, used: Sequence[Tuple[str, int]] = (), seen: Optional[int] = None,
+    ) -> List[str]:
+        """Apply ``edits`` in one transaction; for each one, in their order, "" or why it was left out.
+
+        An edit is ``{"kind", "name", "revision", "why"}`` with ``hook`` and ``text``
+        (written), ``enabled`` (switched) or ``delete``. ``revision`` is the one
+        its author saw, 0 for none: a review takes half an hour, and what
+        somebody changed or removed meanwhile is not overwritten, and what was
+        added and deleted again since ``seen`` (``repo_notes_mark``) does not
+        come back. ``limits`` is kind -> how many a repository keeps. ``used``
+        are the kept reviewers this review called, each with the revision that
+        ran; ``repo`` is the repository's name now.
+        """
+        repo_id, updated_by = int(repo_id), _require_text(updated_by, "updated_by")
+        problems = {}
+        with self._write() as conn:
+            changed = 0
+            if repo:
+                changed += conn.execute("UPDATE repo_notes SET repo = ? WHERE repo_id = ? AND repo != ?", (repo, repo_id, repo)).rowcount
+            for name, revision in used:
+                changed += conn.execute(
+                    "UPDATE repo_notes SET uses = uses + 1, last_used_at = ? WHERE repo_id = ? AND kind = 'reviewer' AND name = ? AND revision = ?",
+                    (_now(), repo_id, name, revision)).rowcount
+            # Deletions first: they make room for what comes with them.
+            for number in sorted(range(len(edits)), key=lambda index: not edits[index].get("delete")):
+                problems[number] = self._write_repo_note(conn, repo_id, edits[number], updated_by, limits, repo, pr, run_id, seen)
+            conn.execute(
+                "DELETE FROM repo_notes_log WHERE repo_id = ? AND id NOT IN"
+                " (SELECT id FROM repo_notes_log WHERE repo_id = ? ORDER BY id DESC LIMIT ?)", (repo_id, repo_id, MAX_NOTES_LOG))
+            if changed or any(problem == "" for problem in problems.values()):
+                self._emit(conn, "memory_updated", run_id, {"repo_id": repo_id})
+        return [problems[number] for number in range(len(edits))]
+
+    def _write_repo_note(
+        self, conn: sqlite3.Connection, repo_id: int, edit: Dict[str, Any], updated_by: str, limits: Mapping[str, int],
+        repo: str, pr: Optional[int], run_id: Optional[str], seen: Optional[int],
+    ) -> str:
+        kind, name = _require_text(edit["kind"], "kind"), _require_text(edit["name"], "name")
+        key = (repo_id, kind, name)
+        row = conn.execute("SELECT * FROM repo_notes WHERE repo_id = ? AND kind = ? AND name = ?", key).fetchone()
+        written = "text" in edit
+        if row is None and (edit["revision"] or not written or seen is not None and conn.execute(
+                "SELECT 1 FROM repo_notes_log WHERE repo_id = ? AND kind = ? AND name = ? AND action = 'deleted' AND id > ?", (*key, seen)).fetchone()):
+            return "it was deleted meanwhile"
+        if row is not None and row["revision"] != edit["revision"]:
+            return "it was changed meanwhile"
+        if row is None:
+            count = conn.execute("SELECT COUNT(*) AS n FROM repo_notes WHERE repo_id = ? AND kind = ?", (repo_id, kind)).fetchone()["n"]
+            if count >= limits[kind]:
+                return f"the repository has {count} already"
+        action = ("deleted" if edit.get("delete") else "replaced" if written and row is not None else "added" if written
+                  else "switched on" if edit["enabled"] else "switched off")
+        now = _now()
+        # The number of this entry is the revision: AUTOINCREMENT gives none twice, also not after a deletion.
+        revision = conn.execute(
+            "INSERT INTO repo_notes_log (repo_id, kind, name, repo, action, hook, text, why, pr, updated_at, updated_by)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*key, repo or (row["repo"] if row is not None else ""), action, row["hook"] if row is not None else "", row["text"] if row is not None else "", str(edit.get("why") or ""),
+             pr, now, updated_by)).lastrowid
+        if edit.get("delete"):
+            conn.execute("DELETE FROM repo_notes WHERE repo_id = ? AND kind = ? AND name = ?", key)
+        elif not written:
+            conn.execute("UPDATE repo_notes SET enabled = ?, revision = ?, updated_at = ?, updated_by = ? WHERE repo_id = ? AND kind = ? AND name = ?",
+                         (1 if edit["enabled"] else 0, revision, now, updated_by, *key))
+        else:
+            conn.execute(
+                "INSERT INTO repo_notes (repo_id, kind, name, repo, hook, text, revision, pr, run_id, updated_at, updated_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(repo_id, kind, name) DO UPDATE SET repo = excluded.repo, hook = excluded.hook, text = excluded.text,"
+                " revision = excluded.revision, pr = excluded.pr, run_id = excluded.run_id, updated_at = excluded.updated_at,"
+                " updated_by = excluded.updated_by",
+                (*key, repo, str(edit["hook"]), str(edit["text"]), revision, pr, run_id, now, updated_by))
+        return ""
+
+    def repo_notes_log(self, repo_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """What was written, newest first; ``hook`` and ``text`` are what the write replaced."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT kind, name, action, hook, text, why, pr, updated_at, updated_by FROM repo_notes_log WHERE repo_id = ?"
+                " ORDER BY id DESC LIMIT ?", (int(repo_id), max(1, min(int(limit), MAX_NOTES_LOG)))).fetchall()
+        return [dict(row) for row in rows]
 
     # ------------------------------------------------- notifications (notify.py)
     # ``notify_people``: what the holder of a GitHub account chose, checked by the caller

@@ -63,10 +63,12 @@ from starlette.routing import Route
 
 from . import approver
 from . import contributors
+from . import made_reviewers
 from . import dashboard_auth
 from . import mentions
 from . import notify
 from . import orchestrator
+from . import repo_memory
 from . import review_limits
 from . import service as svc
 from . import timing
@@ -3093,6 +3095,65 @@ def create_app(
             raise HTTPException(status_code=429, detail="a test message is on its way or was sent within the last minute")
         return _json({"queued": True}, status_code=202)
 
+    # --------------------------------------------------- memory per repository
+    # What the orchestrator keeps about each repository: pages (repo_memory.py)
+    # and reviewers it made (made_reviewers.py). Everybody who may sign in reads
+    # it; an admin takes something out. Nobody writes a text here: what people
+    # want to tell the orchestrator goes into the repository's .rol folder, where
+    # it is reviewed. The texts were checked when they were written and are
+    # rendered as text, so they go out as they are, except one that the check of
+    # today would refuse.
+
+    async def list_memory(request: Request) -> Response:
+        await require_session(request)
+        found = await run_in_threadpool(require_store().repo_note_counts)
+        return _json({"repositories": [
+            {"repo_id": row["repo_id"], "repo": row["repo"], "pages": row["page"], "reviewers": row["reviewer"]} for row in found]})
+
+    async def _memory_payload(repo_id: int, session: Mapping[str, Any]) -> Dict[str, Any]:
+        active_store = require_store()
+        admin = session.get("role") == dashboard_auth.ADMIN_ROLE
+
+        def shown(row: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+            by = row["updated_by"]
+            # Which admin it was is for admins.
+            return {**{key: "[withheld: it looks like a credential]" if key in ("hook", "text", "why") and repo_memory.credential_in(row[key]) else row[key]
+                       for key in ("kind", "name", "pr", "updated_at", *keys)},
+                    "updated_by": by if admin or by == "orchestrator" else "an admin"}
+
+        notes = await run_in_threadpool(active_store.repo_notes, repo_id)
+        log = await run_in_threadpool(active_store.repo_notes_log, repo_id)
+        return {
+            "repo_id": repo_id,
+            "notes": [shown(row, "hook", "text", "enabled", "revision", "uses", "last_used_at") for row in notes],
+            # What a change replaced stays on the server; the page says who changed what and why.
+            "log": [shown(row, "action", "why") for row in log],
+            "limits": {"pages": repo_memory.MAX_PAGES, "reviewers": made_reviewers.MAX_KEPT},
+        }
+
+    async def get_memory(request: Request) -> Response:
+        session = await require_session(request)
+        return _json(await _memory_payload(request.path_params["repo_id"], session))
+
+    async def change_memory(request: Request) -> Response:
+        """``{"change": "delete" | "switch on" | "switch off", "revision": n}``; only a reviewer can be switched."""
+        session = await require_admin(request)
+        require_mutation_guards(request, session)
+        body = await _read_json_object(request)
+        kind, repo_id = request.path_params["kind"], request.path_params["repo_id"]
+        changes = {"delete": {"delete": True}, **({"switch on": {"enabled": True}, "switch off": {"enabled": False}} if kind == made_reviewers.KIND else {})}
+        revision = body.get("revision")
+        if kind not in (repo_memory.KIND, made_reviewers.KIND) or set(body) != {"change", "revision"} or body["change"] not in list(changes) \
+                or not isinstance(revision, int) or isinstance(revision, bool):
+            raise _bad_request(f"send a change ({', '.join(changes)}) and the revision you saw")
+        edit = {"kind": kind, "name": str(request.path_params["name"]), "revision": revision, "why": "on the dashboard", **changes[body["change"]]}
+        (problem,) = await run_in_threadpool(
+            require_store().write_repo_notes, repo_id, [edit], session["email"],
+            {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT})
+        if problem:
+            raise HTTPException(status_code=409, detail=f"{problem}; read it again before you change it")
+        return _json(await _memory_payload(repo_id, session))
+
     async def add_admin(request: Request) -> Response:
         session = await require_owner(request)
         require_mutation_guards(request, session)
@@ -3591,6 +3652,9 @@ def create_app(
         # part may legally carry a "/".
         Route("/api/settings/admins/{email:path}", remove_admin, methods=["DELETE"]),
         Route("/api/contributor/code", contributor_code, methods=["POST"]),
+        Route("/api/memory", list_memory, methods=["GET"]),
+        Route("/api/memory/{repo_id:int}", get_memory, methods=["GET"]),
+        Route("/api/memory/{repo_id:int}/{kind}/{name}", change_memory, methods=["PUT"]),
         Route("/api/notifications", get_notifications, methods=["GET"]),
         Route("/api/notifications/{user_id:int}", put_notifications, methods=["PUT"]),
         Route("/api/notifications/{user_id:int}/test", test_notification, methods=["POST"]),

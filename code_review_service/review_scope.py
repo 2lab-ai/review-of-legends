@@ -147,6 +147,8 @@ DOCUMENTATION_PATTERNS = (
     "{LICENSE,LICENCE,COPYING,NOTICE,AUTHORS,CONTRIBUTORS,CHANGELOG,CHANGES,HISTORY}",
     "{LICENSE,LICENCE,COPYING,NOTICE,AUTHORS,CONTRIBUTORS,CHANGELOG,CHANGES,HISTORY}.txt",
 )
+# Markdown, but no documentation: a repository's instructions to its own reviews (repo_memory.py, made_reviewers.py).
+INSTRUCTION_PATTERNS = (".rol/orchestrator.md", ".rol/memory/*.md", ".rol/reviewers/*.md")
 VENDORED_PATTERNS = (
     "**/vendor/**",
     "**/node_modules/**",
@@ -254,6 +256,7 @@ _CATEGORY_PATTERNS = {
     DOCUMENTATION: _compile(DOCUMENTATION_PATTERNS),
     VENDORED: _compile(VENDORED_PATTERNS),
 }
+_INSTRUCTIONS = _compile(INSTRUCTION_PATTERNS)
 
 
 def _matches(path: str, patterns: Iterable["re.Pattern[str]"]) -> bool:
@@ -368,7 +371,7 @@ def file_reason(
     for category in CATEGORIES:
         if category not in settings.exclude_categories:
             continue
-        if _matches(path, _CATEGORY_PATTERNS[category]):
+        if _matches(path, _CATEGORY_PATTERNS[category]) and not (category == DOCUMENTATION and _matches(path, _INSTRUCTIONS)):
             return category
         if category == GENERATED and _matches(path, settings.generated):
             return GENERATED

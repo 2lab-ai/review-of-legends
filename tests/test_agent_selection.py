@@ -219,6 +219,10 @@ class ReviewPrUsesTheRepositorySelectionTest(unittest.TestCase):
         self.assertFalse(svc.policy_applies_everywhere(config, policy, svc.agents_for_repo(config, "o/gamma")))
         # Without a selection the whole list is judged, as before.
         self.assertFalse(svc.policy_applies_everywhere(config, policy))
+        # A reviewer of the repository itself ({}) runs on the default runner, whatever the others have.
+        own = [{**agent, "runner": {"command": token_argv}} for agent in _agents("a", "b", "c")]
+        self.assertTrue(svc.policy_applies_everywhere({**config, "agent_runner": {"command": rollback}}, policy, own))
+        self.assertFalse(svc.policy_applies_everywhere({**config, "agent_runner": {"command": rollback}}, policy, [*own, {}]))
 
     def test_three_selected_successes_approve_an_eligible_pr(self) -> None:
         """Approval needs every *selected* agent to succeed; the opted-out architect

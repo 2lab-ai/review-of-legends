@@ -98,6 +98,22 @@ export class ApiClient {
     return this.request('/api/contributor/code', { method: 'POST', body: { github_login: githubLogin }, csrf: true });
   }
 
+  /** What the orchestrator keeps about each repository (memory.js). */
+  memoryRepositories() {
+    return this.request('/api/memory', { method: 'GET' });
+  }
+
+  memory(repoId) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}`, { method: 'GET' });
+  }
+
+  /** `change` is delete, switch on or switch off; `revision` the one shown, so nothing newer is lost. */
+  changeMemory(repoId, note, change) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}/${encodeURIComponent(note.kind)}/${encodeURIComponent(note.name)}`, {
+      method: 'PUT', body: { change, revision: note.revision }, csrf: true,
+    });
+  }
+
   /** Your own accounts and, for an admin, everybody (notifications.js). */
   notifications() {
     return this.request('/api/notifications', { method: 'GET' });
