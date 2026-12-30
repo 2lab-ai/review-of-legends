@@ -516,6 +516,10 @@ class OrchestratedReviewTest(Review):
                 self.lead = [[call("correctness")], [report()]]
                 self.assertTrue(self.review(**trusted))
                 self.assertEqual((len(listings), self.client.posted[-1][2]), (2, "COMMENT"))
+        self.lead = [[call("correctness")], [report()]]
+        with mock.patch.object(svc.review_scope, "instructs_reviews", side_effect=[False, True, False]):
+            self.assertTrue(self.review(**trusted))
+        self.assertEqual(self.client.posted[-1][2], "COMMENT", "what later reviews are told is approved by a person")
         self.lead = [[call("correctness")], [report()], [report()]]
         with mock.patch.dict(PATCHES[1], {"additions": 7}):
             self.assertTrue(self.review(**trusted))

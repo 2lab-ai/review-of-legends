@@ -53,6 +53,7 @@ Python 3.9, stdlib only: the daemon runs on the host's /usr/bin/python3.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import threading
 import time
@@ -104,6 +105,20 @@ MAX_SNAPSHOT_MISMATCHES = 3
 CURSOR_START_MARGIN_SECONDS = 120.0
 
 Key = Tuple[str, int]
+
+
+@dataclasses.dataclass(frozen=True)
+class DueStatus:
+    """One commit status the ledger says is still to be set (ReviewScheduler._statuses_due)."""
+
+    number: int
+    head: str
+    context: str
+    state: str
+    description: str
+    url: str
+    key: str = ""  # of the reviewed status, noted once it is set
+    verdict: Optional[Dict[str, Any]] = None  # of the required check, taken out of the ledger once it is set
 
 
 def _log(message: str) -> None:
@@ -723,9 +738,7 @@ class ReviewScheduler:
                 self._note_open_prs(repo, prs)
                 # One command's reaction and reply stay reserved for the mention phase.
                 reserve = COMMAND_POSTS if self.store is not None else 0
-                status_budget -= self._send_unsent_checks(repo, prs, status_budget - reserve)
-                if not self._status_rate_limited:
-                    status_budget -= self._post_reviewed_statuses(repo, prs, status_budget - reserve)
+                status_budget -= self._post_statuses(repo, prs, status_budget - reserve)
                 listed.append(repo)
                 if self._status_rate_limited:
                     # The token's content-creation limit: like a refused listing,
@@ -1152,111 +1165,62 @@ class ReviewScheduler:
                 self._watch_clients.pop(repo, None)
                 self._etag_caches.pop(repo, None)
 
-    def _reviewed_status_due(
-        self, repo: str, prs: List[Dict[str, Any]]
-    ) -> Tuple[List[Tuple[int, str, str, Dict[str, Any]]], List[str]]:
+    def _statuses_due(self, repo: str, prs: List[Dict[str, Any]], busy: Set[Key]) -> Tuple[List[DueStatus], List[str]]:
         """``(due, gone)`` for one complete listing; the caller holds STATE_LOCK.
 
-        ``due``: (number, head, last reviewed head, payload) of each open,
-        non-draft PR with a real review whose base and head the reviewed status
-        was not set on yet. ``gone``: ledger keys of PRs no longer open.
+        ``due``: what the ledger still has to say on the required check of a
+        reviewed head (service.VERDICT), first, for a merge waits for it; then
+        the reviewed status of each open, non-draft PR with a real review whose
+        base and head it was not set on yet. One under review (``busy``) says
+        itself what its check is. ``gone``: ledger keys of PRs no longer open.
         """
         bucket = svc.repo_state(self.state, repo)
         set_on = svc.reviewed_status_heads(bucket)
+        reviewed = bucket.get("reviewed") or {}
         listed: Set[str] = set()
-        due: List[Tuple[int, str, str, Dict[str, Any]]] = []
+        verdicts: List[DueStatus] = []
+        due: List[DueStatus] = []
         for pr in prs:
             try:
                 number = int(pr["number"])
             except (KeyError, TypeError, ValueError):
                 continue
             listed.add(str(number))
-            head = _head(pr)
-            if not head or svc.is_draft(pr) or not svc.ever_reviewed(bucket, number):
+            head, entry = _head(pr), reviewed.get(str(number))
+            check = entry.get(svc.VERDICT) if isinstance(entry, dict) else None
+            if check and entry.get("head_sha") == head and (repo, number) not in busy:
+                verdicts.append(DueStatus(number, head, check["context"], check["state"], check["description"], check["url"], verdict=check))
+            if not svc.reviewed_status_enabled(self.config) or not head or svc.is_draft(pr) or not svc.ever_reviewed(bucket, number):
                 continue
-            if set_on.get(str(number)) == svc.reviewed_status_key(pr):
-                continue
-            last = str(bucket["reviewed"][str(number)].get("head_sha") or "")
-            due.append((number, head, last, pr))
-        return due, [key for key in set_on if key not in listed]
+            key = svc.reviewed_status_key(pr)
+            if set_on.get(str(number)) != key:
+                due.append(DueStatus(
+                    number, head, svc.reviewed_status_context(pr), "success",
+                    svc.status_description("reviewed at least once (last review %s); this head's own review runs separately"
+                                           % str(entry.get("head_sha") or "")[:12]),
+                    svc.required_status_target(self.config, None, pr), key=key))
+        return verdicts + due, [key for key in set_on if key not in listed]
 
-    def _send_unsent_checks(self, repo: str, prs: List[Dict[str, Any]], budget: int) -> int:
-        """Send the required checks a review could not (service.UNSENT_CHECKS); returns the POSTs made.
+    def _post_statuses(self, repo: str, prs: List[Dict[str, Any]], budget: int) -> int:
+        """Set the statuses the listed PRs still need (``_statuses_due``); returns the POSTs made.
 
-        Its commit may count as reviewed, so nothing else would: the check would
-        stay pending and hold the merge. An attempt under way on the pull request
-        has the last word itself. A check that GitHub refuses for good, or of a
-        closed pull request, is dropped; any other waits for the next watch.
-        """
-        with svc.STATE_LOCK:
-            waiting = bool(svc.unsent_checks(svc.repo_state(self.state, repo)))
-        client = self._watch_clients.get(repo)
-        if not waiting or client is None or budget <= 0:
-            return 0
-        with self._cond:
-            if not self._lease_locked("unsent-checks"):
-                return 0
-        posts, listed = 0, {pr.get("number") for pr in prs}
-        try:
-            with svc.STATE_LOCK:  # under the lease: taking it from idle reads the state again
-                keys = list(svc.unsent_checks(svc.repo_state(self.state, repo)))
-            for key in keys:
-                if posts >= budget:
-                    break
-                with svc.STATE_LOCK:
-                    check = svc.unsent_checks(svc.repo_state(self.state, repo)).get(key)
-                if check is None:
-                    continue
-                number = check.get("pr")  # none in a ledger of v1.9.0: such a check is dropped
-                with self._cond:
-                    if (repo, number) in self._in_flight:
-                        continue
-                if number in listed:
-                    posts += 1
-                    try:
-                        client.create_commit_status(
-                            check["head"], check["state"], svc.status_description(check["description"]), check["url"], context=check["context"])
-                        _log("%s pr #%d: %s %s on %s, which could not be sent when its review ended" % (
-                            repo, number, check["context"], check["state"], check["head"][:12]))
-                    except Exception as exc:  # noqa: BLE001 - one check never stops the watcher
-                        _log("%s pr #%d: WARNING sending the %s status again failed: %s" % (repo, number, check["context"], exc))
-                        if _rate_limit_refusal(exc):
-                            self._status_rate_limited = True
-                            break
-                        if getattr(exc, "request_sent", True) is False or svc.post_outcome_is_uncertain(exc):
-                            continue
-                with svc.STATE_LOCK:
-                    kept = svc.unsent_checks(svc.repo_state(self.state, repo))
-                    if kept.get(key) == check:
-                        del kept[key]
-                        svc.save_state(self.state_path, self.state)
-        except Exception as exc:  # noqa: BLE001 - with the next watch
-            _log("%s: WARNING sending unsent statuses failed: %s" % (repo, exc))
-        finally:
-            with self._cond:
-                self._unlease_locked()
-        return posts
-
-    def _post_reviewed_statuses(self, repo: str, prs: List[Dict[str, Any]], budget: int) -> int:
-        """Set the reviewed status on the listed PRs that need it; returns the POSTs made.
-
-        The one-time backfill of PRs reviewed before the status existed, every
+        The required check of a review that could not set it. And the reviewed
+        status: the one-time backfill of PRs reviewed before it existed, every
         new head of a reviewed PR, which must not wait for its own update
-        review, and a reviewed PR moved to another base. Each base and head is
-        recorded in the ledger once set, so it is not set again. Up to
-        ``budget`` POSTs, with the watcher's GitHub client. A failed POST stops
-        this repository's POSTs for poll_interval_seconds (one WARNING until a
-        batch ends without a refusal), so a lasting refusal cannot spend the
-        shared token every tick.
+        review, and a reviewed PR moved to another base. Each is noted in the
+        ledger once set, so it is not set again. Up to ``budget`` POSTs, with the
+        watcher's GitHub client. A failed POST stops this repository's POSTs for
+        poll_interval_seconds (one WARNING until a batch ends without a
+        refusal), so a lasting refusal cannot spend the shared token every tick.
         """
-        if not svc.reviewed_status_enabled(self.config):
-            return 0
         resume = self._reviewed_status_backoff.get(repo.lower())
         backing_off = resume is not None and self._monotonic() < resume
         if backing_off:
             budget = 0
+        with self._cond:
+            busy = set(self._in_flight)
         with svc.STATE_LOCK:
-            due, gone = self._reviewed_status_due(repo, prs)
+            due, gone = self._statuses_due(repo, prs, busy)
         if not gone and (not due or budget <= 0):
             if not due and not backing_off:
                 # Nothing left to set (the PRs it failed on closed, say).
@@ -1267,29 +1231,20 @@ class ReviewScheduler:
             return 0
         # A ledger write: under a lease of the executor lock, like the baseline.
         with self._cond:
-            if not self._lease_locked("reviewed-status"):
+            if not self._lease_locked("statuses"):
                 return 0  # paused, or a once holds the lock: next tick
+            busy = set(self._in_flight)
         posts = 0
-        set_on: List[Tuple[int, str, str, str, str]] = []
+        told: List[DueStatus] = []
         refused = False  # a POST of this batch failed: the backoff it set stands
         try:
             with svc.STATE_LOCK:
                 # Again: taking the lock from idle re-reads the state.
-                due, gone = self._reviewed_status_due(repo, prs)
-            for number, head, last, pr in due[: max(budget, 0)]:
+                due, gone = self._statuses_due(repo, prs, busy)
+            for item in due[: max(budget, 0)]:
                 posts += 1
-                context = svc.reviewed_status_context(pr)
                 try:
-                    client.create_commit_status(
-                        head,
-                        "success",
-                        svc.status_description(
-                            "reviewed at least once (last review %s); this head's own review runs separately"
-                            % last[:12]
-                        ),
-                        svc.required_status_target(self.config, None, pr),
-                        context=context,
-                    )
+                    client.create_commit_status(item.head, item.state, item.description, item.url, context=item.context)
                 except Exception as exc:  # noqa: BLE001 - one status never stops the watcher
                     refused = True
                     if _rate_limit_refusal(exc):
@@ -1298,32 +1253,37 @@ class ReviewScheduler:
                     if repo.lower() not in self._reviewed_status_failing:
                         self._reviewed_status_failing.add(repo.lower())
                         _log(
-                            "%s pr #%d: WARNING %s status on %s failed; no reviewed statuses for this "
+                            "%s pr #%d: WARNING %s status on %s failed; no statuses for this "
                             "repository for %gs at a time until one works: %s"
-                            % (repo, number, context, head[:12], self.slow_interval, exc)
+                            % (repo, item.number, item.context, item.head[:12], self.slow_interval, exc)
                         )
                     break
-                set_on.append((number, head, last, svc.reviewed_status_key(pr), context))
-            if set_on or gone:
+                told.append(item)
+            if told or gone:
                 with svc.STATE_LOCK:
                     bucket = svc.repo_state(self.state, repo)
-                    for number, _, _, key, _ in set_on:
-                        svc.record_reviewed_status(bucket, number, key)
+                    for item in told:
+                        entry = (bucket.get("reviewed") or {}).get(str(item.number))
+                        if item.key:
+                            svc.record_reviewed_status(bucket, item.number, item.key)
+                        elif isinstance(entry, dict) and entry.get(svc.VERDICT) == item.verdict:
+                            del entry[svc.VERDICT]
                     heads = svc.reviewed_status_heads(bucket)
                     for key in gone:
                         heads.pop(key, None)
                     svc.save_state(self.state_path, self.state)
         except Exception as exc:  # noqa: BLE001 - retried next tick
-            _log("%s: WARNING setting the reviewed status failed: %s" % (repo, exc))
+            _log("%s: WARNING setting a status failed: %s" % (repo, exc))
         finally:
             with self._cond:
                 self._unlease_locked()
         # Only a batch that ended without a refusal settles: an earlier success
         # in a batch whose later POST failed must not lift its backoff.
         if not refused and not backing_off and (posts or not due):
-            self._reviewed_status_settled(repo, posted=bool(set_on))
-        for number, head, last, _, context in set_on:
-            _log("%s pr #%d: %s success on %s (last review %s)" % (repo, number, context, head[:12], last[:12]))
+            self._reviewed_status_settled(repo, posted=bool(told))
+        for item in told:
+            _log("%s pr #%d: %s %s on %s" % (repo, item.number, item.context, item.state, item.head[:12]) + (
+                ", which could not be set when its review ended" if item.verdict else ""))
         return posts
 
     def _reviewed_status_settled(self, repo: str, posted: bool) -> None:

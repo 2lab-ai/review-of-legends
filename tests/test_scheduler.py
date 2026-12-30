@@ -2407,63 +2407,64 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
 
     REQUIRED = "review-of-legends/required/main"
 
-    def with_unsent(self, *numbers: int, reviewed_set: bool = True) -> sched_mod.ReviewScheduler:
-        """A scheduler whose ledger holds a check of commit OLD that never left, for each of ``numbers``."""
-        self.unsent = {f"{self.REQUIRED}@{number}": {"pr": number, "context": self.REQUIRED, "state": "failure", "description": "correctness: P1", "head": self.OLD,
-                                     "url": f"https://rol.company.example/#run/{number}"} for number in numbers}
-        reviewed = {str(number): {"head_sha": self.OLD} for number in numbers}
-        state = self.reviewed_state({number: "main@" + self.OLD for number in reviewed if reviewed_set}, reviewed=reviewed,
-                                    **{svc.UNSENT_CHECKS: dict(self.unsent)})
-        return self.started(self.make(state=state))
+    def with_verdict(self, *numbers: int, **bucket: Any) -> sched_mod.ReviewScheduler:
+        """A scheduler whose ledger holds, for each of ``numbers``, what the required check of the reviewed commit OLD has yet to say."""
+        self.verdict = {"context": self.REQUIRED, "state": "failure", "description": "correctness: P1", "url": "https://rol.company.example/#run/1"}
+        state = self.reviewed_state(bucket.pop("memo", {str(number): "main@" + self.OLD for number in numbers}), reviewed={
+            str(number): {"head_sha": self.OLD, svc.VERDICT: dict(self.verdict)} for number in numbers})
+        return self.started(self.make(state=state, **bucket))
 
-    def test_a_required_check_that_never_left_is_sent_by_the_next_watch(self) -> None:
-        scheduler = self.with_unsent(1, 3)
+    def left(self) -> Dict[str, bool]:
+        return {number: svc.VERDICT in entry for number, entry in self.saved()["reviewed"].items()}
+
+    def test_a_required_check_that_was_not_set_is_set_by_a_later_watch(self) -> None:
+        clock = [1000.0]
+        scheduler = self.with_verdict(1, 3, monotonic=lambda: clock[0], store_opener=lambda: None)
         self.listing.prs[REPO] = [pr(1, self.OLD)]
-        self.listing.status_error = svc.ServiceError("still no network")
-        self.listing.status_error.request_sent = False
+        self.listing.status_error = OSError("still no network")
         scheduler.tick()
-        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], {self.REQUIRED + "@1": self.unsent[self.REQUIRED + "@1"]}, "with the watch after it; that of a closed pull request goes")
+        self.assertEqual((len(self.listing.statuses), self.left()), (1, {"1": True, "3": True}))
         self.listing.status_error = None
         self.listing.statuses.clear()
+        clock[0] += scheduler.slow_interval + 1
         scheduler.tick()
         self.assertEqual(self.listing.statuses, [(REPO, self.OLD, "failure", "correctness: P1", "https://rol.company.example/#run/1", self.REQUIRED)])
-        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], {})
+        self.assertEqual(self.left(), {"1": False, "3": True}, "one that is not on the list is left alone: the list may be the older of the two")
         scheduler.tick()
         self.assertEqual(len(self.listing.statuses), 1)
 
-    def test_an_attempt_under_way_says_the_last_word_itself(self) -> None:
-        scheduler = self.with_unsent(1)
+    def test_it_is_set_before_the_other_status_and_also_where_that_is_switched_off(self) -> None:
+        for more, contexts in (({}, [self.REQUIRED, self.MAIN]), ({"reviewed_status": False}, [self.REQUIRED])):
+            with self.subTest(more=more):
+                self.listing.statuses.clear()
+                scheduler = self.with_verdict(1, memo={}, **more)
+                self.listing.prs[REPO] = [pr(1, self.OLD)]
+                scheduler.tick()
+                self.assertEqual([context for *_, context in self.listing.statuses], contexts)
+                scheduler.stop()
+
+    def test_an_attempt_under_way_says_itself_what_its_check_is(self) -> None:
+        scheduler = self.with_verdict(1)
         self.listing.prs[REPO] = [pr(1, self.OLD)]
         with mock.patch.dict(scheduler._in_flight, {(REPO, 1): "retry"}):
             scheduler.tick()
-        self.assertEqual((self.listing.statuses, self.saved()[svc.UNSENT_CHECKS]), ([], self.unsent))
+        self.assertEqual((self.listing.statuses, self.left()), ([], {"1": True}))
+
+    def test_a_new_commit_has_a_check_of_its_own(self) -> None:
+        scheduler = self.with_verdict(1)
+        self.listing.prs[REPO] = [pr(1, self.NEW, draft=True)]
+        scheduler.tick()
+        self.assertEqual((self.listing.statuses, self.left()), ([], {"1": True}))
 
     def test_what_another_process_wrote_meanwhile_counts(self) -> None:
         """Taking the lock from idle reads the state again: a ``once`` may have reviewed the commit since."""
-        scheduler = self.with_unsent(1)
+        scheduler = self.with_verdict(1)
         self.listing.prs[REPO] = [pr(1, self.OLD)]
         newer = json.loads(self.state_path.read_text(encoding="utf-8"))
-        newer["repositories"][REPO][svc.UNSENT_CHECKS] = {}
+        newer["repositories"][REPO]["reviewed"]["1"] = {"head_sha": self.OLD}
         self.state_path.write_text(json.dumps(newer), encoding="utf-8")
         scheduler.tick()
         self.assertEqual(self.listing.statuses, [])
-
-    def test_one_that_github_refuses_for_good_does_not_hold_up_the_others(self) -> None:
-        scheduler = self.with_unsent(1, 2)
-        self.listing.prs[REPO] = [pr(1, self.OLD), pr(2, self.OLD)]
-        self.listing.status_error = svc.ServiceError("422 No commit found")
-        self.listing.status_error.status_code = 422
-        scheduler.tick()
-        self.assertEqual((len(self.listing.statuses), self.saved()[svc.UNSENT_CHECKS]), (2, {}))
-
-    def test_a_rate_limit_ends_the_statuses_of_this_watch(self) -> None:
-        scheduler = self.with_unsent(1, 2, reviewed_set=False)  # the other status is due as well
-        self.listing.prs[REPO] = [pr(1, self.OLD), pr(2, self.OLD)]
-        self.listing.status_error = svc.ServiceError("429")
-        self.listing.status_error.status_code = 429
-        scheduler.tick()
-        self.assertEqual([context for *_, context in self.listing.statuses], [self.REQUIRED])
-        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], self.unsent)
 
     def test_a_retargeted_pr_gets_the_new_bases_context(self) -> None:
         scheduler = self.started(self.make(state=self.reviewed_state({"1": "main@" + self.OLD})))

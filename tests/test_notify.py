@@ -123,6 +123,22 @@ class RecipientsTest(Stored):
         self.assertEqual({number: person.emails for number, person in notify.everyone(self.config, self.store).items()}, {HUB: ("hub@company.example",)},
                          "the address before the last one does not come back")
 
+    def test_a_store_of_an_earlier_version_keeps_only_the_newest_address_and_can_go_back(self) -> None:
+        with self.store._write() as conn:
+            conn.executemany(
+                "INSERT INTO contributor_identities (login, display_login, email, user_id, verified_at) VALUES (?, ?, ?, ?, ?)",
+                [("a", "a", "old@company.example", OCTO, "2026-01-01T00:00:00+00:00"), ("b", "b", "new@company.example", OCTO, "2026-02-01T00:00:00+00:00"),
+                 ("c", "c", "c@company.example", 0, "2026-01-01T00:00:00+00:00"), ("d", "d", "d@company.example", 0, "2026-02-01T00:00:00+00:00")])
+        store = DashboardStore(self.store.path)
+        with store._connect() as conn:
+            self.assertEqual([row["login"] for row in conn.execute("SELECT login FROM contributor_identities ORDER BY login")], ["b", "c", "d"],
+                             "without a number nobody knows whose it is")
+        # v1.9.0 asked GitHub about a message only when this said 1.
+        store.add_notice("r1", OCTO, "b", "done", "slack", "acme-corp/app", 1, "hello")
+        store.add_test_notice(OCTO, "b", "slack", "hello", 60)
+        with store._connect() as conn:
+            self.assertEqual([row["private"] for row in conn.execute("SELECT private FROM notices ORDER BY id")], [1, 0])
+
 
 class ChoiceTest(Stored):
     def test_who_never_chose_gets_slack_when_they_can_be_found_there(self) -> None:

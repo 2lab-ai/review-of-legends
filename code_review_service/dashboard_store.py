@@ -288,6 +288,7 @@ CREATE TABLE IF NOT EXISTS notices (
     repo         TEXT NOT NULL,
     pr           INTEGER NOT NULL,
     text         TEXT NOT NULL,
+    private      INTEGER NOT NULL DEFAULT 1, -- only v1.9.0 reads it: 0 for a test message, which is about no repository
     status       TEXT NOT NULL,
     attempts     INTEGER NOT NULL DEFAULT 0,
     due_at       REAL NOT NULL DEFAULT 0,
@@ -453,6 +454,11 @@ class DashboardStore:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             self._add_missing_columns(conn)
+            # v1.9.0 and before kept every login an account was linked under: only the newest speaks for it.
+            conn.execute(
+                "DELETE FROM contributor_identities WHERE user_id > 0 AND EXISTS (SELECT 1 FROM contributor_identities AS newer"
+                " WHERE newer.user_id = contributor_identities.user_id"
+                " AND (newer.verified_at, newer.login) > (contributor_identities.verified_at, contributor_identities.login))")
         self._harden_permissions()
 
     @staticmethod
@@ -2017,11 +2023,11 @@ class DashboardStore:
         self, conn: sqlite3.Connection, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str,
     ) -> bool:
         added = conn.execute(
-            "INSERT INTO notices (run_id, user_id, login, event, channel, repo, pr, text, status, queued_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, user_id, event, channel) DO NOTHING",
+            "INSERT INTO notices (run_id, user_id, login, event, channel, repo, pr, text, private, status, queued_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, user_id, event, channel) DO NOTHING",
             (_require_text(run_id, "run_id"), _require_pr(user_id), _require_login(login), _require_text(event, "event"),
              _require_text(channel, "channel"), _require_text(repo, "repo"), _require_pr(pr), self._bounded_text(text),
-             time.time(), _now()),
+             0 if event == "test" else 1, time.time(), _now()),
         ).rowcount > 0
         conn.execute(
             "DELETE FROM notices WHERE status NOT IN ('queued', 'sending')"

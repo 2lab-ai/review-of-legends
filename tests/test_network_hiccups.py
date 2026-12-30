@@ -137,6 +137,14 @@ class RequestTest(unittest.TestCase):
                     self.assertTrue(scheduler._rate_limit_refusal(error))
                     self.assertFalse(getattr(error, "transport_error", False), "it is not asked again at once")
 
+    def test_a_limit_in_other_words_is_one_too(self) -> None:
+        headers = Message()
+        headers["Retry-After"] = "60"
+        said = {"message": "You have triggered an abuse detection mechanism"}
+        for given, limited in ((headers, True), (Message(), False)):
+            error = self.refused("POST", urllib.error.HTTPError("https://api.github.com", 403, "no", given, Answer(said)))
+            self.assertEqual((scheduler._rate_limit_refusal(error), "abuse detection" in str(error)), (limited, True))
+
     def test_a_refused_read_whose_text_breaks_off_is_no_answer(self) -> None:
         """Its text tells a missing file from a missing commit, and a limit from a lost permission."""
         for code in (403, 404):
@@ -328,36 +336,55 @@ class PostedOnceTest(unittest.TestCase):
         self.assertTrue(ledger["reviewed"]["3"]["post_outcome_unknown"], "on disk before anything else goes over the network")
         self.assertTrue(saved_first[0]["reviewed"]["3"]["post_outcome_unknown"], "before the first status too")
         required = [state for context, state in statuses if "required" in context]
-        self.assertEqual(required, ["pending", "error", "error"], "the one that never left is sent once more")
+        self.assertEqual(required, ["pending", "error"])
         self.assertEqual([context.split("/")[1] for context, state in shown if state != "pending"][:2], ["required", "reviewed"],
                          "first what a merge waits for: nothing sets it later")
         self.assertTrue(svc.head_already_reviewed(state, 3, "abc123456789"), "the poll loop leaves this commit alone")
-        self.assertEqual({key: (check["pr"], check["state"]) for key, check in ledger[svc.UNSENT_CHECKS].items()},
-                         {"review-of-legends/required@abc123456789": (3, "error")},
-                         "a daemon that starts again at this moment knows what to send")
-        self.assertEqual(state[svc.UNSENT_CHECKS], {}, "and it is forgotten once it is there")
 
-    def test_an_attempt_takes_back_what_an_earlier_one_could_not_send(self) -> None:
-        # That of another pull request with the same commit and base: GitHub has one check for both.
-        key = svc.required_status_context({"base": {"ref": "main"}}) + "@abc123456789"
-        old = {"pr": 2, "head": "abc123456789", "context": key.split("@")[0], "state": "success", "description": "passed", "url": ""}
-        state: dict = {"reviewed": {}, svc.UNSENT_CHECKS: {key: old}}
-        seen: list = []
+    def attempt(self, state: dict, set_status, base: str = "main", **patches) -> _FakeClient:
+        """A review of PR 3 whose first agent is a required one; ``set_status(state_name)`` may raise."""
         client = _FakeClient()
         client.repo = "owner/repo"
-
-        def set_status(sha, state_name, *args, **kwargs):
-            seen.append((state_name, dict(state[svc.UNSENT_CHECKS])))
-            raise TimeoutError("timed out")
-
-        client.create_commit_status = set_status
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(svc, "list_files_of_base", side_effect=svc.ServiceError("away")), \
-             self.assertRaises(svc.ServiceError):
+        client.create_commit_status = lambda sha, name, description, url="", context="": set_status(name) if "required" in context else None
+        pr = {"number": 3, "head": {"sha": "abc123456789"}, "base": {"ref": base}, "title": "t", "body": "", "user": {"login": "x"}}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
+             mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {"agent": agent["id"], "summary": "", "findings": []}):
+            self.state_path = Path(tmp) / "state.json"
             config = _make_config(Path(tmp) / "work")
             config["agents"][0]["required"] = True
-            svc.review_pr(client, config, ROOT / "config" / "reviewer.json",
-                          {"number": 3, "head": {"sha": "abc123456789"}, "base": {"ref": "main"}, "title": "t", "body": "", "user": {"login": "x"}}, state)
-        self.assertEqual(seen[0], ("pending", {}), "an old success must not go out over the check of this attempt")
+            svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, state, state_path=self.state_path, full_state=state)
+        return client
+
+    def test_what_a_merge_waits_for_is_on_disk_with_the_review_until_github_has_it(self) -> None:
+        state: dict = {"reviewed": {}}
+        on_disk: list = []
+
+        def set_status(name: str) -> None:
+            if name != "pending":
+                on_disk.append(svc.load_state(self.state_path)["reviewed"]["3"].get(svc.VERDICT))
+                raise TimeoutError("timed out")
+
+        self.attempt(state, set_status)
+        (kept,) = on_disk
+        self.assertEqual((kept["context"], kept["state"]), ("review-of-legends/required/main", "success"), "a stop at this moment leaves it to the watcher")
+        self.assertEqual(state["reviewed"]["3"][svc.VERDICT], kept, "and so does a lost connection")
+        with mock.patch.object(svc, "head_already_reviewed", return_value=False):
+            self.attempt(state, lambda name: None)
+        self.assertNotIn(svc.VERDICT, state["reviewed"]["3"])
+
+    def test_an_attempt_takes_back_what_an_earlier_one_could_not_say(self) -> None:
+        state: dict = {"reviewed": {"3": {"head_sha": "abc123456789", svc.VERDICT: {"state": "success"}}}}
+        seen: list = []
+
+        def set_status(name: str) -> None:
+            seen.append((name, dict(state["reviewed"]["3"])))
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(svc, "list_files_of_base", side_effect=svc.ServiceError("away")), mock.patch.object(svc, "head_already_reviewed", return_value=False), \
+             self.assertRaises(svc.ServiceError):
+            self.attempt(state, set_status)
+        self.assertEqual(seen[0], ("pending", {"head_sha": "abc123456789"}), "an old success must not go out over this attempt's check")
 
 
 class CloneTest(unittest.TestCase):

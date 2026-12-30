@@ -1352,7 +1352,9 @@ class SettleTest(unittest.TestCase):
     def test_what_later_reviews_are_told_is_approved_by_a_person(self) -> None:
         moved = {"filename": ".rol/orchestrator.md", "previous_filename": "docs/notes.md", "status": "renamed", "changes": 0}
         gone = {"filename": "docs/old.md", "previous_filename": ".rol/reviewers/money.md", "status": "renamed", "changes": 0}
-        self.assertEqual([review_scope.instructs_reviews(item) for item in (moved, gone, {"filename": ".rol/README.md"}, {})], [True, True, False, False])
+        self.assertEqual([review_scope.instructs_reviews(item) for item in (moved, gone, {"filename": ".rol/README.md"}, {},
+                                                                             {"filename": "security.txt", "previous_filename": "rules/api/security.md"},
+                                                                             {"filename": ".github/rol.config"})], [True, True, False, False, True, True])
         self.assertEqual(approver.blockers(all_agents_succeeded=True, blocking_findings=False, required_failed=False, not_read=[], instructions=2),
                          ["2 file(s) that instruct later reviews changed: a person decides"])
 
