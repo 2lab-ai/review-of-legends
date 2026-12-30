@@ -428,9 +428,11 @@ and of no other.
 
 **What it keeps itself.** With the tools `read_memory`, `save_memory` and `delete_memory` it opens,
 writes and drops pages while it works: a name, one line for the index and up to 4,000 characters. It
-is told to save only what cost it a search and a later review will need again. The posted review says
-what was saved, and the dashboard page **Memory** shows every page with who changed it, when and why. An
-admin can correct or delete one there.
+is told to save only what it opened in the code, what cost it a search and what a later review will need
+again. The posted review lists what it is about to write, the final progress note says what was written,
+and the dashboard page **Memory** shows every page with who changed it, when and why. An admin can delete
+one there. To correct the orchestrator, write it into `.rol/orchestrator.md`, where the change is
+reviewed like any other.
 
 **What keeps it honest.** The orchestrator reads text that strangers wrote, so these rules are code
 (`code_review_service/repo_memory.py`):
@@ -441,11 +443,19 @@ admin can correct or delete one there.
   release notes along.
 - Nothing is saved before the review is posted, and at most three pages in one review; a repository has
   at most 40. Text that looks like a credential is refused.
+- A write names the version of the page the review read. When another review or an admin changed or deleted
+  it meanwhile, the write is left out and the progress note says so.
+- Pages belong to GitHub's number of the repository, not to its name: they stay with a repository that is
+  renamed, and one that gets an old name starts with none.
 - Memory is information, never a rule. The checks of the report, the merge status and auto-approve do
   not read it: a P0/P1 is left out for what the code shows, not for what a page says.
 
 `memory` in `config/reviewer.json`: `enabled` (default `true`) and `read_only_authors`. Saved pages need
 the dashboard store (`dashboard.enabled`); the files under `.rol/` do not.
+
+**Who can read it.** Everybody who may sign in to the dashboard, viewers included, reads the pages, the
+reviewers' instructions and the changes of every repository. Open the dashboard to a domain only when all
+of its people may know what is written about each repository under review.
 
 ### Reviewers made for a repository
 
@@ -456,12 +466,16 @@ it, and can keep it for the repository.
   instructions. It can call it in the same review, at most three new ones in one review.
 - With `keep` the reviewer is registered for this repository and offered in later reviews beside the
   configured ones, up to twelve. `retire_reviewer` takes one off the list again. When it is registered
-  follows the rules of memory above: not from a fork, and only once the review is posted.
+  follows the rules of memory above: not from a fork, only once the review is posted, and not over a change
+  somebody made meanwhile.
+- One that was called keeps its instructions until the review ends: a second answer under the same name
+  must not make up for a failed look at something else.
 - A repository brings its own in `.rol/reviewers/<id>.md`, read at the base commit. The first heading is
   the subject.
 - Such a reviewer gets the same tools, model, answer format and checks as a configured one and nothing
-  more. It cannot take the name of a configured one, and it is never a required one. Its earlier review
-  threads are left to people: the next one of that name may look for something else.
+  more. It cannot take the name of a configured one, also of one that is switched off, and it is never a
+  required one. The next one of its name may look for something else, so its earlier review threads are
+  left to people, and a dashboard retry runs it again instead of taking over its answer.
 - The review names the ones made for it and says which were kept. The page **Memory** lists them with
   their instructions and how often they were called; an admin can switch one off, and then the
   orchestrator cannot bring it back.

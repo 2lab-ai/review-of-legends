@@ -2,7 +2,7 @@
 
 - **made**: the orchestrator writes a subject and instructions with the tool
   ``create_reviewer`` and may call it at once. With ``keep`` it is registered
-  for the repository (store table ``repo_reviewers``) and offered in later
+  for the repository (store table ``repo_notes``) and offered in later
   reviews;
 - **own**: ``.rol/reviewers/<id>.md`` at the base commit.
 
@@ -11,7 +11,9 @@ review tools, answer format, model and checks. It is never a required one, it
 cannot take the name of a configured one, and its instructions come before the
 rules of the answer, which it cannot change. What is registered follows the
 rules of memory (repo_memory.why_read_only): not for a pull request from a
-fork, and only once the review is posted.
+fork, and only once the review is posted. One that has been called in a review
+keeps its instructions to its end (review_session): a second answer under the
+same name must not make up for a failed look at something else.
 
 This module does no I/O. Standard library only (macOS's stock Python 3.9).
 """
@@ -26,6 +28,7 @@ from . import repo_memory, timing
 
 CREATE, RETIRE = "create_reviewer", "retire_reviewer"
 TOOLS = (CREATE, RETIRE)
+KIND = "reviewer"  # in the store
 
 FOLDER = ".rol/reviewers/"
 ID = re.compile(r"[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?")
@@ -73,7 +76,7 @@ def check(name: Any, subject: Any, instructions: Any, taken: Iterable[str] = ())
         raise ValueError(f"the subject is one line of up to {MAX_SUBJECT_CHARS} characters: what it looks at")
     if not MIN_INSTRUCTIONS_CHARS <= len(text) <= MAX_INSTRUCTIONS_CHARS:
         raise ValueError(f"the instructions have {MIN_INSTRUCTIONS_CHARS} to {MAX_INSTRUCTIONS_CHARS} characters; yours have {len(text)}")
-    if repo_memory.credential_in(line, text):
+    if repo_memory.credential_in(reviewer, line, text):
         raise ValueError("that looks like a credential: no reviewer holds one")
     return reviewer, line, text
 
@@ -103,25 +106,29 @@ def own_reviewers(files: Mapping[str, str], taken: Iterable[str]) -> Tuple[List[
 class Roster:
     """Who can be called beside the configured reviewers in one review, and what it registers for later ones.
 
-    ``taken`` are the ids of every configured agent, also of those this
-    repository does not use. ``read_only`` says why nothing can be registered.
-    ``on_made`` is told of each reviewer before it can be called.
+    ``kept`` are the registered ones, ``{"name", "hook", "text", "revision",
+    "enabled", "pr"}``. ``taken`` are the ids of every configured agent, also
+    of those that are switched off or that this repository does not use.
+    ``read_only`` says why nothing can be registered. Without ``can_make`` it
+    offers the reviewers it has and no tool. ``on_made`` is told of each
+    reviewer before it can be called.
     """
 
     def __init__(
         self, kept: Sequence[Mapping[str, Any]] = (), own: Sequence[Reviewer] = (), taken: Iterable[str] = (), read_only: str = "",
-        on_made: Callable[[Reviewer], None] = lambda reviewer: None,
+        can_make: bool = True, on_made: Callable[[Reviewer], None] = lambda reviewer: None,
     ) -> None:
         self._taken = frozenset(taken)
         self.read_only = read_only
+        self.can_make = can_make
         self.on_made = on_made
         self._reviewers: Dict[str, Reviewer] = {item.id: item for item in own if item.id not in self._taken}
-        self._kept = {str(row["id"]) for row in kept}
-        self._off = {str(row["id"]) for row in kept if not row.get("enabled", True)}
+        self._kept = {str(row["name"]): int(row.get("revision") or 0) for row in kept}
+        self._off = {str(row["name"]) for row in kept if not row.get("enabled", True)}
         for row in kept:
-            if row.get("enabled", True) and str(row["id"]) not in self._reviewers and str(row["id"]) not in self._taken | RESERVED:
-                self._reviewers[str(row["id"])] = Reviewer(
-                    str(row["id"]), str(row["subject"]), str(row["instructions"]), KEPT, pr=int(row.get("pr") or 0))
+            name = str(row["name"])
+            if name not in self._off and name not in self._reviewers and name not in self._taken | RESERVED:
+                self._reviewers[name] = Reviewer(name, str(row["hook"]), str(row["text"]), KEPT, pr=int(row.get("pr") or 0))
         self._made: Dict[str, Reviewer] = {}
         self._retired: Dict[str, str] = {}
 
@@ -137,19 +144,18 @@ class Roster:
     def retired(self) -> Dict[str, str]:
         return dict(self._retired)
 
-    def ids(self) -> frozenset:
-        return frozenset(self._reviewers) | frozenset(self._retired)
-
     def edits(self) -> List[Dict[str, Any]]:
-        """What to register once the review is posted (dashboard_store.write_reviewers)."""
-        return [
-            *({"id": name, "delete": True, "why": why} for name, why in self._retired.items()),
-            *({"id": item.id, "subject": item.subject, "instructions": item.instructions, "why": item.why}
-              for item in self._made.values() if item.keep),
-        ]
+        """What to register once the review is posted (dashboard_store.write_repo_notes)."""
+        def row(name: str, why: str, **what: Any) -> Dict[str, Any]:
+            return {"kind": KIND, "name": name, "revision": self._kept.get(name, 0), "why": why, **what}
+
+        return [*(row(name, why, delete=True) for name, why in self._retired.items()),
+                *(row(item.id, item.why, hook=item.subject, text=item.instructions) for item in self._made.values() if item.keep)]
 
     # ------------------------------------------------------------------ tools
     def definitions(self) -> List[Dict[str, Any]]:
+        if not self.can_make:
+            return []
         create = {
             "name": CREATE,
             "description": (
@@ -192,6 +198,8 @@ class Roster:
 
     def call(self, name: str, args: Mapping[str, Any]) -> Tuple[str, bool]:
         """``(answer, is_error)`` of one of ``TOOLS``."""
+        if not self.can_make:
+            return "no reviewer can be made or changed in this review", True
         try:
             return (self._retire(args) if name == RETIRE else self._create(args)), False
         except ValueError as exc:
@@ -201,9 +209,7 @@ class Roster:
         reviewer, subject, instructions = check(args.get("id"), args.get("subject"), args.get("instructions"), self._taken)
         if reviewer in self._off:
             raise ValueError(f"{reviewer} was switched off by an admin of this repository: do without it")
-        why = " ".join(repo_memory.clean(args.get("why")).split())[:repo_memory.MAX_WHY_CHARS]
-        if not why:
-            raise ValueError("say why: what would the reviewers on the list miss")
+        why = repo_memory.reason(args.get("why"), "what would the reviewers on the list miss")
         known = self._reviewers.get(reviewer)
         if known is not None and known.origin == OWN:
             raise ValueError(f"{reviewer} is the repository's own reviewer: call it, or choose another id")
@@ -211,12 +217,13 @@ class Roster:
             raise ValueError(f"a review makes at most {MAX_MADE} reviewers")
         keep = args.get("keep") is True
         if keep and not self.read_only:
-            kept = (self._kept - set(self._retired)) | {item.id for item in self._made.values() if item.keep}
-            if reviewer not in kept and len(kept) >= MAX_KEPT:
+            kept = (set(self._kept) - set(self._retired)) | {item.id for item in self._made.values() if item.keep} | {reviewer}
+            if len(kept) > MAX_KEPT:
                 raise ValueError(f"this repository keeps {MAX_KEPT} reviewers already: retire one first, or make this one without keep")
         made = Reviewer(reviewer, subject, instructions, MADE, keep=keep and not self.read_only, why=why)
         self.on_made(made)
-        self._retired.pop(reviewer, None)
+        if made.keep:
+            self._retired.pop(reviewer, None)  # it takes the place of the one that was retired
         self._made[reviewer] = self._reviewers[reviewer] = made
         if made.keep:
             return f"{reviewer} can be called now; it is registered for later reviews when this one is posted"
@@ -226,19 +233,18 @@ class Roster:
         if self.read_only:
             raise ValueError(f"nothing can be changed for later reviews: {self.read_only}")
         reviewer = str(args.get("id") or "").strip()
-        why = " ".join(repo_memory.clean(args.get("why")).split())[:repo_memory.MAX_WHY_CHARS]
-        if reviewer not in self._kept or reviewer in self._made:
+        known = self._reviewers.get(reviewer)
+        # One an admin switched off, or whose name a configured or an own one has now, is not on the list: it is left to people.
+        if known is None or known.origin != KEPT:
             raise ValueError(f"{reviewer[:60]!r} is not a reviewer kept from an earlier review")
-        if not why:
-            raise ValueError("say why in one sentence")
-        self._retired[reviewer] = why
-        self._reviewers.pop(reviewer, None)
+        self._retired[reviewer] = repo_memory.reason(args.get("why"), "what does it cost to keep it")
+        del self._reviewers[reviewer]
         return f"{reviewer} is no longer offered; it is unregistered when this review is posted"
 
 
 def made_lines(roster: Roster, plain: Callable[[str], str] = lambda text: text) -> List[str]:
     """What the posted review says about the reviewers it made or retired; nothing when there are none."""
-    lines = [f"- `{item.id}`: {plain(item.subject.rstrip('.'))}. " + ("It is kept for later reviews of this repository." if item.keep else "For this review only.")
+    lines = [f"- `{item.id}`: {plain(item.subject.rstrip('.'))}. " + ("To be kept for later reviews of this repository." if item.keep else "For this review only.")
              for item in roster.made]
-    lines += [f"- `{name}` was retired: {plain(why)}" for name, why in roster.retired.items()]
+    lines += [f"- `{name}` is to be retired: {plain(why)}" for name, why in roster.retired.items()]
     return ["Reviewers the orchestrator made or changed:", *lines] if lines else []

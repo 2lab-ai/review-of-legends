@@ -472,9 +472,6 @@ def project_agents(entries: Any) -> List[Dict[str, Any]]:
     return projected
 
 
-MEMORY_REPO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,99}/[A-Za-z0-9._-]{1,100}")
-
-
 def _seconds(value: Any) -> Optional[float]:
     number = _finite_number(value)
     return None if number is None or number < 0 else round(float(number), 1)
@@ -3094,98 +3091,60 @@ def create_app(
 
     # --------------------------------------------------- memory per repository
     # What the orchestrator keeps about each repository: pages (repo_memory.py)
-    # and reviewers it made (made_reviewers.py). Everybody signed in reads it, an
-    # admin corrects it. The texts were checked when they were written and are
+    # and reviewers it made (made_reviewers.py). Everybody who may sign in reads
+    # it; an admin takes something out. Nobody writes a text here: what people
+    # want to tell the orchestrator goes into the repository's .rol folder, where
+    # it is reviewed. The texts were checked when they were written and are
     # rendered as text, so they go out as they are.
 
     async def list_memory(request: Request) -> Response:
         await require_session(request)
-        active_store = require_store()
-        pages = await run_in_threadpool(active_store.memory_repositories)
-        reviewers = await run_in_threadpool(active_store.reviewer_repositories)
-        try:
-            configured = await run_in_threadpool(svc.review_repositories, await current_config(), active_store)
-        except (svc.ServiceError, ValueError):
-            configured = []  # what is kept is still worth reading
-        names = {repo.lower(): repo for repo in [*pages, *reviewers, *configured]}  # the configured spelling wins
+        found = await run_in_threadpool(require_store().repo_note_counts)
         return _json({"repositories": [
-            {"repo": sanitize_text(names[key], 140), "pages": pages.get(key, 0), "reviewers": reviewers.get(key, 0)} for key in sorted(names)]})
+            {"repo_id": row["repo_id"], "repo": row["repo"], "pages": row["page"], "reviewers": row["reviewer"]} for row in found]})
 
-    def _memory_repo(request: Request) -> str:
-        repo = f"{request.path_params['owner']}/{request.path_params['name']}"
-        if not MEMORY_REPO_PATTERN.fullmatch(repo) or request.path_params["name"] in (".", ".."):
-            raise _bad_request("that is no repository name")
-        return repo
-
-    async def _memory_payload(repo: str, session: Mapping[str, Any]) -> Dict[str, Any]:
+    async def _memory_payload(repo_id: int, session: Mapping[str, Any]) -> Dict[str, Any]:
         active_store = require_store()
         admin = session.get("role") == dashboard_auth.ADMIN_ROLE
 
-        def shown(row: Dict[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
+        def shown(row: Dict[str, Any], *keys: str) -> Dict[str, Any]:
             by = row["updated_by"]
             # Which admin it was is for admins.
-            return {**{key: row[key] for key in keys}, "updated_by": by if admin or by == "orchestrator" else "an admin"}
+            return {**{key: row[key] for key in ("kind", "name", "pr", "updated_at", *keys)},
+                    "updated_by": by if admin or by == "orchestrator" else "an admin"}
 
-        pages = await run_in_threadpool(active_store.memory_pages, repo)
-        reviewers = await run_in_threadpool(active_store.repo_reviewers, repo)
-        log = await run_in_threadpool(active_store.memory_log, repo)
+        notes = await run_in_threadpool(active_store.repo_notes, repo_id)
+        log = await run_in_threadpool(active_store.repo_notes_log, repo_id)
         return {
-            "repo": repo,
-            "pages": [shown(row, ("page", "hook", "text", "pr", "updated_at")) for row in pages],
-            "reviewers": [shown(row, ("id", "subject", "instructions", "enabled", "pr", "uses", "last_used_at", "updated_at")) for row in reviewers],
+            "repo_id": repo_id,
+            "notes": [shown(row, "hook", "text", "enabled", "revision", "uses", "last_used_at") for row in notes],
             # What a change replaced stays on the server; the page says who changed what and why.
-            "log": [shown(row, ("page", "action", "why", "pr", "updated_at")) for row in log],
-            "limits": {"pages": repo_memory.MAX_PAGES, "hook": repo_memory.MAX_HOOK_CHARS, "text": repo_memory.MAX_TEXT_CHARS, "reviewers": made_reviewers.MAX_KEPT},
+            "log": [shown(row, "action", "why") for row in log],
+            "limits": {"pages": repo_memory.MAX_PAGES, "reviewers": made_reviewers.MAX_KEPT},
         }
 
     async def get_memory(request: Request) -> Response:
         session = await require_session(request)
-        return _json(await _memory_payload(_memory_repo(request), session))
+        return _json(await _memory_payload(request.path_params["repo_id"], session))
 
-    async def _memory_change(request: Request) -> Tuple[Dict[str, Any], str]:
+    async def change_memory(request: Request) -> Response:
+        """``{"change": "delete" | "switch on" | "switch off", "revision": n}``; only a reviewer can be switched."""
         session = await require_admin(request)
         require_mutation_guards(request, session)
-        return session, _memory_repo(request)
-
-    async def put_memory_page(request: Request) -> Response:
-        session, repo = await _memory_change(request)
         body = await _read_json_object(request)
-        try:
-            if set(body) - {"hook", "text"}:
-                raise ValueError("a page has a hook and a text")
-            page, hook, text = repo_memory.check_page(request.path_params["page"], body.get("hook"), body.get("text"))
-        except ValueError as exc:
-            raise _bad_request(sanitize_text(str(exc), 300)) from None
-        written = await run_in_threadpool(
-            require_store().write_memory, repo, [{"page": page, "hook": hook, "text": text, "why": "edited on the dashboard"}],
-            session["email"], repo_memory.MAX_PAGES)
-        if not written:
-            raise HTTPException(status_code=409, detail=f"this repository has {repo_memory.MAX_PAGES} pages already: delete one first")
-        return _json(await _memory_payload(repo, session))
-
-    async def delete_memory_page(request: Request) -> Response:
-        session, repo = await _memory_change(request)
-        await run_in_threadpool(
-            require_store().write_memory, repo, [{"page": str(request.path_params["page"]), "delete": True, "why": "deleted on the dashboard"}],
-            session["email"], repo_memory.MAX_PAGES)
-        return _json(await _memory_payload(repo, session))
-
-    async def put_repo_reviewer(request: Request) -> Response:
-        session, repo = await _memory_change(request)
-        body = await _read_json_object(request)
-        if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
-            raise _bad_request('send {"enabled": true} or {"enabled": false}')
-        return await _write_reviewer(session, repo, {"id": str(request.path_params["reviewer"]), "enabled": body["enabled"], "why": "on the dashboard"})
-
-    async def delete_repo_reviewer(request: Request) -> Response:
-        session, repo = await _memory_change(request)
-        return await _write_reviewer(session, repo, {"id": str(request.path_params["reviewer"]), "delete": True, "why": "deleted on the dashboard"})
-
-    async def _write_reviewer(session: Mapping[str, Any], repo: str, edit: Dict[str, Any]) -> Response:
-        written = await run_in_threadpool(require_store().write_reviewers, repo, [edit], session["email"], made_reviewers.MAX_KEPT)
-        if not written:
-            raise HTTPException(status_code=404, detail="this repository keeps no reviewer of that name")
-        return _json(await _memory_payload(repo, session))
+        kind, repo_id = request.path_params["kind"], request.path_params["repo_id"]
+        changes = {"delete": {"delete": True}, **({"switch on": {"enabled": True}, "switch off": {"enabled": False}} if kind == made_reviewers.KIND else {})}
+        revision = body.get("revision")
+        if kind not in (repo_memory.KIND, made_reviewers.KIND) or set(body) != {"change", "revision"} or body["change"] not in list(changes) \
+                or not isinstance(revision, int) or isinstance(revision, bool):
+            raise _bad_request(f"send a change ({', '.join(changes)}) and the revision you saw")
+        edit = {"kind": kind, "name": str(request.path_params["name"]), "revision": revision, "why": "on the dashboard", **changes[body["change"]]}
+        (problem,) = await run_in_threadpool(
+            require_store().write_repo_notes, repo_id, [edit], session["email"],
+            {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT})
+        if problem:
+            raise HTTPException(status_code=409, detail=f"{problem}; read it again before you change it")
+        return _json(await _memory_payload(repo_id, session))
 
     async def add_admin(request: Request) -> Response:
         session = await require_owner(request)
@@ -3686,11 +3645,8 @@ def create_app(
         Route("/api/settings/admins/{email:path}", remove_admin, methods=["DELETE"]),
         Route("/api/contributor/code", contributor_code, methods=["POST"]),
         Route("/api/memory", list_memory, methods=["GET"]),
-        Route("/api/memory/{owner}/{name}", get_memory, methods=["GET"]),
-        Route("/api/memory/{owner}/{name}/pages/{page}", put_memory_page, methods=["PUT"]),
-        Route("/api/memory/{owner}/{name}/pages/{page}", delete_memory_page, methods=["DELETE"]),
-        Route("/api/memory/{owner}/{name}/reviewers/{reviewer}", put_repo_reviewer, methods=["PUT"]),
-        Route("/api/memory/{owner}/{name}/reviewers/{reviewer}", delete_repo_reviewer, methods=["DELETE"]),
+        Route("/api/memory/{repo_id:int}", get_memory, methods=["GET"]),
+        Route("/api/memory/{repo_id:int}/{kind}/{name}", change_memory, methods=["PUT"]),
         Route("/api/notifications", get_notifications, methods=["GET"]),
         Route("/api/notifications/{login}", put_notifications, methods=["PUT"]),
         Route("/api/notifications/{login}/test", test_notification, methods=["POST"]),

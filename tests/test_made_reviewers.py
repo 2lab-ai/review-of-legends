@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from code_review_service import dashboard_store
 from code_review_service import made_reviewers as made
 from code_review_service import orchestrator as orc
 from code_review_service import service as svc
@@ -22,7 +24,9 @@ from tests.test_orchestrated_review import LOST, Review, call, report
 INSTRUCTIONS = "FOCUS OF rule-order.\n\nRules are sent in the order of mode, address, country. Check that every caller of send() keeps it."
 NEW = {"id": "rule-order", "subject": "Whether rules are sent in the order the device needs", "instructions": INSTRUCTIONS, "keep": True,
        "why": "Nobody on the list knows the order."}
-KEPT = {"id": "wire-format", "subject": "The wire format", "instructions": "FOCUS OF wire-format.\n\n" + "Look at bytes. " * 10, "enabled": True, "pr": 12}
+KEPT = {"kind": "reviewer", "name": "wire-format", "hook": "The wire format", "text": "FOCUS OF wire-format.\n\n" + "Look at bytes. " * 10, "enabled": True,
+        "revision": 5, "pr": 12}
+ROW = {"kind": "reviewer", "name": "rule-order", "revision": 0, "hook": NEW["subject"], "text": INSTRUCTIONS, "why": NEW["why"]}
 
 
 class RosterTest(unittest.TestCase):
@@ -40,9 +44,9 @@ class RosterTest(unittest.TestCase):
         self.assertEqual(roster.call("create_reviewer", NEW), ("rule-order can be called now; it is registered for later reviews when this one is posted", False))
         self.assertIn("in this review only", roster.call("create_reviewer", {**NEW, "id": "once", "keep": False})[0])
         self.assertEqual([item.id for item in self.told], ["rule-order", "once"])
-        self.assertEqual(roster.edits(), [{"id": "rule-order", "subject": NEW["subject"], "instructions": INSTRUCTIONS, "why": NEW["why"]}])
+        self.assertEqual(roster.edits(), [ROW])
         self.assertEqual(made.made_lines(roster)[1:], [
-            "- `rule-order`: Whether rules are sent in the order the device needs. It is kept for later reviews of this repository.",
+            "- `rule-order`: Whether rules are sent in the order the device needs. To be kept for later reviews of this repository.",
             "- `once`: Whether rules are sent in the order the device needs. For this review only."])
 
     def test_a_fork_can_have_one_made_but_not_registered(self) -> None:
@@ -58,7 +62,8 @@ class RosterTest(unittest.TestCase):
                              ({"id": "security"}, "configured reviewer"), ({"id": "orchestrator"}, "configured reviewer"), ({"id": "checking"}, "part of the review"),
                              ({"id": "money"}, "repository's own"), ({"subject": ""}, "subject"), ({"subject": "x" * 201}, "subject"),
                              ({"instructions": "Look."}, "80 to 6000"), ({"instructions": "x" * 6001}, "80 to 6000"), ({"why": " "}, "say why"),
-                             ({"instructions": INSTRUCTIONS + " token: ghp_" + "a" * 36}, "credential")):
+                             ({"instructions": INSTRUCTIONS + " token: ghp_" + "a" * 36}, "credential"),
+                             ({"why": "The old one had password=hunter2hunter2."}, "credential"), ({"id": "sk-" + "a" * 20}, "credential")):
             with self.subTest(change=change):
                 roster = self.roster()
                 text, failed = roster.call("create_reviewer", {**NEW, **change})
@@ -72,17 +77,44 @@ class RosterTest(unittest.TestCase):
             self.assertFalse(roster.call("create_reviewer", {**NEW, "id": f"r{number}"})[1])
         self.assertIn("at most 3", roster.call("create_reviewer", {**NEW, "id": "r3"})[0])
         self.assertFalse(roster.call("create_reviewer", {**NEW, "id": "r1", "subject": "Better"})[1], "one can be improved")
-        full = made.Roster([{**KEPT, "id": f"k{number}"} for number in range(made.MAX_KEPT)])
+        full = made.Roster([{**KEPT, "name": f"k{number}"} for number in range(made.MAX_KEPT)])
         self.assertIn("retire one first", full.call("create_reviewer", NEW)[0])
         self.assertFalse(full.call("create_reviewer", {**NEW, "keep": False})[1])
         self.assertFalse(full.call("retire_reviewer", {"id": "k1", "why": "Finds nothing."})[1])
         self.assertFalse(full.call("create_reviewer", {**NEW, "id": "other"})[1])
         self.assertNotIn("k1", [item.id for item in full.reviewers])
+        self.assertIn("retire one first", full.call("create_reviewer", {**NEW, "id": "k1"})[0], "its place is taken: it cannot come back as well")
 
     def test_one_an_admin_switched_off_stays_off(self) -> None:
         roster = made.Roster([{**KEPT, "enabled": False}])
         self.assertEqual(roster.reviewers, [])
         self.assertIn("switched off by an admin", roster.call("create_reviewer", {**NEW, "id": "wire-format"})[0])
+        self.assertTrue(roster.call("retire_reviewer", {"id": "wire-format", "why": "Finds nothing."})[1], "the row says that it is off: it stays")
+        self.assertEqual(roster.edits(), [])
+
+    def test_a_kept_one_is_replaced_or_retired_as_the_review_read_it(self) -> None:
+        for name, args, edit in (("create_reviewer", {**NEW, "id": "wire-format"}, {**ROW, "name": "wire-format", "revision": 5}),
+                                 ("retire_reviewer", {"id": "wire-format", "why": "Finds nothing."},
+                                  {"kind": "reviewer", "name": "wire-format", "revision": 5, "why": "Finds nothing.", "delete": True})):
+            with self.subTest(name=name):
+                roster = self.roster()
+                self.assertFalse(roster.call(name, args)[1])
+                self.assertEqual(roster.edits(), [edit])
+        roster.call("create_reviewer", {**NEW, "id": "wire-format", "keep": False})
+        self.assertEqual(roster.edits(), [edit], "one for this review only does not bring it back")
+
+    def test_only_a_kept_one_that_is_offered_can_be_retired(self) -> None:
+        for own, taken in (([], ["wire-format"]), ([made.Reviewer("wire-format", "s", "t", made.OWN)], [])):
+            with self.subTest(taken=taken):
+                roster = made.Roster([KEPT], own, taken)
+                self.assertTrue(roster.call("retire_reviewer", {"id": "wire-format", "why": "Finds nothing."})[1])
+                self.assertEqual((len(roster.reviewers), roster.edits()), (len(own), []))
+        self.assertIn("credential", self.roster().call("retire_reviewer", {"id": "wire-format", "why": "password=hunter2hunter2"})[0])
+
+    def test_without_the_right_to_make_one_it_has_no_tools(self) -> None:
+        roster = self.roster(can_make=False)
+        self.assertEqual((roster.definitions(), len(roster.reviewers)), ([], 2))
+        self.assertTrue(roster.call("create_reviewer", NEW)[1])
 
     def test_the_repositorys_own_files(self) -> None:
         found, notes = made.own_reviewers({
@@ -101,18 +133,35 @@ class StoreTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.store = DashboardStore(Path(folder.name) / "d.sqlite3")
 
+    LIMITS = {"page": 40, "reviewer": 1}
+
+    def write(self, *edits, by: str = "orchestrator", **more) -> list:
+        return self.store.write_repo_notes(7, list(edits), by, self.LIMITS, **more)
+
     def test_registering_using_switching_off_and_removing(self) -> None:
-        edit = {key: NEW[key] for key in ("id", "subject", "instructions", "why")}
-        self.assertEqual(self.store.write_reviewers("Acme-Corp/App", [edit], "orchestrator", 12, pr=7), ["rule-order"])
-        self.store.write_reviewers("acme-corp/app", [], "orchestrator", 12, used=["rule-order", "gone"])
-        (row,) = self.store.repo_reviewers("acme-corp/APP")
-        self.assertEqual((row["enabled"], row["pr"], row["uses"], row["instructions"]), (True, 7, 1, INSTRUCTIONS))
-        self.store.write_reviewers("acme-corp/app", [{"id": "rule-order", "enabled": False}], "owner@company.example", 12)
-        self.assertFalse(self.store.repo_reviewers("acme-corp/app")[0]["enabled"])
-        self.assertEqual(self.store.write_reviewers("acme-corp/app", [{**edit, "id": "second"}], "orchestrator", 1), [], "there is room for one")
-        self.store.write_reviewers("acme-corp/app", [{"id": "rule-order", "delete": True}], "owner@company.example", 12)
-        self.assertEqual(self.store.repo_reviewers("acme-corp/app"), [])
-        self.assertEqual([row["action"] for row in self.store.memory_log("acme-corp/app")], ["deleted", "switched off", "added"])
+        self.assertEqual(self.write(ROW, repo="acme-corp/app", pr=7), [""])
+        self.write(repo="acme-corp/renamed", used=["rule-order", "gone"])
+        (row,) = self.store.repo_notes(7)
+        self.assertEqual((row["repo"], row["enabled"], row["pr"], row["uses"], row["text"]), ("acme-corp/renamed", True, 7, 1, INSTRUCTIONS))
+        self.assertEqual(self.write({**ROW, "name": "second"}), ["the repository has 1 already"])
+        seen = row["revision"]
+        switch = {"kind": "reviewer", "name": "rule-order", "revision": seen, "enabled": False}
+        self.assertEqual(self.write(switch, by="owner@company.example"), [""])
+        self.assertFalse(self.store.repo_notes(7)[0]["enabled"])
+        delete = {"kind": "reviewer", "name": "rule-order", "revision": seen, "delete": True, "why": "x"}
+        self.assertEqual(self.write(delete), ["it was changed meanwhile"], "a review that saw it on does not undo an admin's switch")
+        self.assertEqual(self.write({**ROW, "revision": seen}), ["it was changed meanwhile"])
+        self.assertEqual(self.write({**delete, "revision": self.store.repo_notes(7)[0]["revision"]}), [""])
+        self.assertEqual((self.store.repo_notes(7), self.write(delete)), ([], ["it was deleted meanwhile"]))
+        self.assertEqual([row["action"] for row in self.store.repo_notes_log(7)], ["deleted", "switched off", "added"])
+
+    def test_the_log_is_bounded_whatever_is_written(self) -> None:
+        self.write(ROW)
+        for number in range(6):
+            with mock.patch.object(dashboard_store, "MAX_NOTES_LOG", 4):
+                self.write({"kind": "reviewer", "name": "rule-order", "revision": self.store.repo_notes(7)[0]["revision"], "enabled": bool(number % 2)})
+        with self.store._connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM repo_notes_log").fetchone()[0], 4)
 
 
 class InTheReviewTest(Review):
@@ -121,15 +170,17 @@ class InTheReviewTest(Review):
         self.reviewers.update({"rule-order": [LOST], "wire-format": [], "money": []})
         self.kept: list = []
         self.files: dict = {}
-        self.head = "owner/repo"
+        self.reading = None
+        self.head = 7
 
     def review(self, *args, **config):
         store = review_tests.FakeStore()
-        store.reviewers["owner/repo"] = list(self.kept)
+        store.notes[7] = list(self.kept)
+        store.repo_notes = mock.Mock(side_effect=self.reading or store.repo_notes)
         original, extra = svc.review_pr, ("rule-order", "wire-format", "money")
 
         def inside(client, given, path, pr, *more, **kwargs):
-            pr["head"]["repo"], pr["base"]["repo"] = {"full_name": self.head}, {"full_name": "owner/repo"}
+            pr["head"]["repo"], pr["base"]["repo"] = {"id": self.head}, {"id": 7}
             given["agents"] = [agent for agent in given["agents"] if agent["id"] not in extra]
             return original(client, given, path, pr, *more, **kwargs)
 
@@ -149,10 +200,10 @@ class InTheReviewTest(Review):
         self.assertEqual([tool["name"] for tool in ran[0]["tools"]], ["changed_files", "diff", "read_file", "search", "list_files"])
         self.assertIn("Return only valid JSON matching this schema", ran[0]["messages"][0]["content"].split("FOCUS OF rule-order.")[1])
         self.assertIn("Reviewers: correctness, rule-order; not called: security, tests.", self.body)
-        self.assertIn("- `rule-order`: Whether rules are sent in the order the device needs. It is kept for later reviews", self.body)
+        self.assertIn("- `rule-order`: Whether rules are sent in the order the device needs. To be kept for later reviews", self.body)
+        self.assertIn("Written for later reviews: reviewer rule-order.", self.client.progress_bodies[-1])
         self.assertIn("**rule-order · P1 · Address rules are lost on save**", self.comments[0]["body"])
-        ((repo, (edit,), number, used),) = self.store.reviewer_writes
-        self.assertEqual((repo, edit["id"], number, used), ("owner/repo", "rule-order", 3, []))
+        self.assertEqual(self.store.note_writes, [{"repo_id": 7, "repo": "owner/repo", "edits": [ROW], "pr": 3, "run_id": "run-1", "used": []}])
         self.assertIn("rule-order", {row["id"] for row in self.run_row["agents"]})
 
     def test_a_kept_one_and_the_repositorys_own_are_offered(self) -> None:
@@ -165,7 +216,14 @@ class InTheReviewTest(Review):
         self.assertTrue(self.review())
         self.assertIn("- wire-format: The wire format (kept from an earlier review, #12)", seen[0])
         self.assertIn("- money: Amounts (the repository's own, .rol/reviewers/money.md)", seen[0])
-        self.assertEqual(self.store.reviewer_writes, [("owner/repo", [], 3, ["wire-format"])], "the use of a kept one is counted")
+        self.assertEqual([(write["edits"], write["used"]) for write in self.store.note_writes], [([], ["wire-format"])], "the use of a kept one is counted")
+
+    def test_a_fork_can_call_a_kept_one_and_leaves_no_trace_of_it(self) -> None:
+        self.kept, self.head = [KEPT], 8
+        self.lead = [[("diff", {})], [call("correctness", "wire-format")], [report([review_tests.KEEP])]]
+        self.assertTrue(self.review())
+        self.assertIn("Reviewers: correctness, wire-format;", self.body)
+        self.assertEqual(self.store.note_writes, [], "not even that it was used")
 
     def test_a_blocker_only_a_made_reviewer_raised_does_not_fail_the_merge_check(self) -> None:
         self.reviewers["correctness"] = []
@@ -174,12 +232,42 @@ class InTheReviewTest(Review):
         self.assertTrue(self.review())
         self.assertEqual(self.status(), "success", "it is never a required reviewer")
         self.assertIn("patch is incorrect", self.body)
-        self.assertEqual(self.store.reviewer_writes, [])
+        self.assertEqual(self.store.note_writes, [])
 
-    def test_a_review_that_is_not_posted_registers_nothing(self) -> None:
-        self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("rule-order")]]
+    def test_a_review_that_is_not_posted_registers_nothing_and_its_answer_is_not_kept_for_a_retry(self) -> None:
+        self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("correctness", "rule-order")]]
         self.assertFalse(self.review())
-        self.assertEqual(self.store.reviewer_writes, [])
+        self.assertEqual(self.store.note_writes, [])
+        self.assertEqual([item["agent"] for item in json.loads(json.dumps(self.run_row["agent_results"]))], ["correctness"])
+
+    def test_one_that_was_called_stays_as_it_is(self) -> None:
+        self.reviewers["rule-order"] = []
+        answers = []
+        self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("correctness", "rule-order")],
+                     [("create_reviewer", {**NEW, "instructions": INSTRUCTIONS + " Or names."})],
+                     lambda request: (answers.append(request["messages"][-1]["content"][0]["content"]), [report([review_tests.KEEP])])[1]]
+        self.assertTrue(self.review())
+        self.assertIn("was called in this review already", answers[0])
+        self.assertEqual(self.store.note_writes[0]["edits"], [ROW])
+
+    def test_when_it_is_not_known_who_is_switched_off_none_is_made(self) -> None:
+        self.reading = RuntimeError("down")
+        self.lead = [[("diff", {})], [("create_reviewer", NEW)], [call("correctness")], [report([review_tests.KEEP])]]
+        self.assertTrue(self.review())
+        self.assertNotIn("create_reviewer", [tool["name"] for tool in self.lead_requests[0]["tools"]])
+        self.assertEqual(self.store.note_writes, [])
+
+    def test_the_name_of_a_configured_one_that_is_switched_off_is_taken(self) -> None:
+        self.kept = [KEPT]
+        self.lead = [[("diff", {})], [call("correctness")], [report([review_tests.KEEP])]]
+        self.assertTrue(self.review(**{svc.DECLARED_AGENTS: ["wire-format"]}))
+        self.assertNotIn("wire-format", self.body)
+        config = json.loads((ROOT / "config" / "reviewer.json").read_text(encoding="utf-8"))
+        config["agents"][-1]["enabled"] = False
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "reviewer.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            self.assertIn(config["agents"][-1]["id"], svc.load_config(path)[svc.DECLARED_AGENTS])
 
     def test_switched_off_it_cannot_make_any_but_the_repositorys_own_stay(self) -> None:
         self.files = {".rol/reviewers/money.md": "# Amounts\n\nFOCUS OF money. Cents, never floats.\n"}

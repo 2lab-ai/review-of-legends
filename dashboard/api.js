@@ -103,25 +103,15 @@ export class ApiClient {
     return this.request('/api/memory', { method: 'GET' });
   }
 
-  memory(repo, rest = '', options = { method: 'GET' }) {
-    const path = [...repo.split('/'), ...(rest ? rest.split('/') : [])].map(encodeURIComponent).join('/');
-    return this.request(`/api/memory/${path}`, options);
+  memory(repoId) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}`, { method: 'GET' });
   }
 
-  putMemoryPage(repo, page, body) {
-    return this.memory(repo, `pages/${page}`, { method: 'PUT', body, csrf: true });
-  }
-
-  deleteMemoryPage(repo, page) {
-    return this.memory(repo, `pages/${page}`, { method: 'DELETE', csrf: true });
-  }
-
-  switchReviewer(repo, id, enabled) {
-    return this.memory(repo, `reviewers/${id}`, { method: 'PUT', body: { enabled }, csrf: true });
-  }
-
-  deleteReviewer(repo, id) {
-    return this.memory(repo, `reviewers/${id}`, { method: 'DELETE', csrf: true });
+  /** `change` is delete, switch on or switch off; `revision` the one shown, so nothing newer is lost. */
+  changeMemory(repoId, note, change) {
+    return this.request(`/api/memory/${encodeURIComponent(repoId)}/${encodeURIComponent(note.kind)}/${encodeURIComponent(note.name)}`, {
+      method: 'PUT', body: { change, revision: note.revision }, csrf: true,
+    });
   }
 
   /** Your own accounts and, for an admin, everybody (notifications.js). */

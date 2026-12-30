@@ -91,7 +91,7 @@ import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
 import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
 import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
-import { createMemoryHandlers, emptyMemoryModel } from './memory.js';
+import { MEMORY_EVENT_KIND, createMemoryHandlers, emptyMemoryModel } from './memory.js';
 import { createNotificationsHandlers, emptyNotificationsModel } from './notifications.js';
 import { createOrchestratorHandlers, emptyOrchestratorModel as emptyOrchestrator } from './orchestrator.js';
 import { renderQueue } from './view-queue.js';
@@ -431,6 +431,7 @@ const refreshers = {
   active: createCoalescer(() => refreshBucket('active')),
   attention: createCoalescer(() => refreshBucket('attention')),
   history: createCoalescer(() => refreshBucket('history')),
+  memory: createCoalescer(() => memoryHandlers.loadMemory()),
   retries: createCoalescer(() => loadRetries()),
   detail: createCoalescer(() => (state.detail.runId ? loadRun(state.detail.runId, { silent: true }) : null)),
   retrigger: createCoalescer(() => (retriggerRefreshWanted(state.route, state.retrigger) ? loadRetrigger(state.retrigger.target, { silent: true }) : null)),
@@ -1419,6 +1420,8 @@ function onStreamEvent(event) {
   if (isAdminsEvent(event)) refreshers.identity.schedule();
   // An author set a language, got the welcome comment, or sent feedback.
   if (isAuthorEvent(event)) refreshers.authors.schedule();
+  // A review has written what it keeps, or another tab took something out.
+  if (event && event.kind === MEMORY_EVENT_KIND && state.route.view === 'memory') refreshers.memory.schedule();
 
   // Batched: a replay burst must not rebuild <main> once per event.
   renderScheduler.schedule();
@@ -1456,6 +1459,7 @@ function resyncFromDurableData() {
   if (state.detail.runId) refreshers.detail.schedule();
   if (retriggerRefreshWanted(state.route, state.retrigger)) refreshers.retrigger.schedule();
   if (state.route.view === 'accounts') refreshers.usage.schedule();
+  if (state.route.view === 'memory') refreshers.memory.schedule();
   refreshers.settings.schedule();
   refreshers.agents.schedule();
   refreshers.orchestrator.schedule();

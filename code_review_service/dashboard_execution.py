@@ -506,48 +506,40 @@ class DashboardRecorder:
             self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
             return []
 
-    def memory(self, repo: str) -> Tuple[List[Dict[str, Any]], str]:
-        """The saved pages about ``repo`` and, when they cannot be kept or read, why."""
-        if self._store is None:
-            return [], "there is no store to keep it in"
+    def notes(self, repo_id: int) -> Tuple[List[Dict[str, Any]], str]:
+        """The pages and reviewers kept for a repository and, when they cannot be read, why."""
+        if self._store is None or not repo_id:
+            return [], "there is no store to keep it in" if repo_id else "GitHub did not say which repository this is"
         try:
-            return self._store.memory_pages(repo), ""
+            return self._store.repo_notes(repo_id), ""
         except Exception as exc:  # noqa: BLE001 - a review without its memory is still a review
-            self._log("WARNING dashboard: reading the memory of %s failed: %r" % (repo, exc))
-            return [], "the saved pages could not be read"
+            self._log("WARNING dashboard: reading what is kept for repository %d failed: %r" % (repo_id, exc))
+            return [], "what is kept for this repository could not be read"
 
-    def remember(self, repo: str, pr: int, edits: List[Dict[str, Any]], max_pages: int) -> None:
-        """Keep what this review staged. Best effort: the review is posted already."""
-        if self._store is None or not edits:
-            return
-        try:
-            written = self._store.write_memory(repo, edits, "orchestrator", max_pages, pr=pr, run_id=self.run_id)
-        except Exception as exc:  # noqa: BLE001
-            self._log("WARNING dashboard: writing the memory of %s failed: %r" % (repo, exc))
-            return
-        self._log("%s pr #%d: memory written: %s" % (repo, pr, ", ".join(written) or "nothing, it is full"))
+    def keep_notes(
+        self, repo_id: int, repo: str, pr: int, edits: List[Dict[str, Any]], limits: Dict[str, int], used: List[str],
+    ) -> str:
+        """Write what this review staged and count the kept reviewers it called; what became of it, in a sentence.
 
-    def kept_reviewers(self, repo: str) -> List[Dict[str, Any]]:
-        """The reviewers registered for ``repo``; none when the store cannot say."""
-        if self._store is None:
-            return []
-        try:
-            return self._store.repo_reviewers(repo)
-        except Exception as exc:  # noqa: BLE001 - the configured ones are still there
-            self._log("WARNING dashboard: reading the reviewers of %s failed: %r" % (repo, exc))
-            return []
-
-    def register(self, repo: str, pr: int, edits: List[Dict[str, Any]], max_kept: int, used: List[str]) -> None:
-        """Register what the orchestrator made with ``keep``, drop what it retired, count who was called. Best effort."""
+        Best effort: the review is posted already.
+        """
         if self._store is None or not (edits or used):
-            return
+            return ""
+        names = ["%s %s" % (edit["kind"], edit["name"]) for edit in edits]
         try:
-            written = self._store.write_reviewers(repo, edits, "orchestrator", max_kept, pr=pr, run_id=self.run_id, used=used)
-        except Exception as exc:  # noqa: BLE001 - the review is posted already
-            self._log("WARNING dashboard: registering reviewers for %s failed: %r" % (repo, exc))
-            return
-        if edits:
-            self._log("%s pr #%d: reviewers registered or retired: %s" % (repo, pr, ", ".join(written) or "none, there are enough"))
+            problems = self._store.write_repo_notes(repo_id, edits, "orchestrator", limits, repo=repo, pr=pr, run_id=self.run_id, used=used)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARNING dashboard: writing what is kept for %s failed: %r" % (repo, exc))
+            return "Nothing was written for later reviews (%s): the store refused it." % ", ".join(names) if edits else ""
+        written = [name for name, problem in zip(names, problems) if not problem]
+        left_out = ["%s (%s)" % (name, problem) for name, problem in zip(names, problems) if problem]
+        note = " ".join(filter(None, [
+            "Written for later reviews: %s." % ", ".join(written) if written else "",
+            "Not written: %s." % ", ".join(left_out) if left_out else "",
+        ]))
+        if note:
+            self._log("%s pr #%d: %s" % (repo, pr, note))
+        return note
 
     def tell(self, config: Dict[str, Any], config_dir: Path, event: str, pr: Dict[str, Any], facts: Dict[str, Any]) -> None:
         """Queue a message about this attempt for the people the pull request belongs to (notify.tell). Best effort.

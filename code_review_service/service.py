@@ -159,6 +159,8 @@ REVIEWED_STATUS_CONTEXT = "review-of-legends/reviewed"
 # leave on the bot's findings are counted per agent in the next review body.
 # Threads are read and resolved through GraphQL; the App's bot login there has
 # no "[bot]" suffix.
+#: Every agent id of the config file, also of those that are switched off (load_config adds it).
+DECLARED_AGENTS = "_declared_agents"
 FINDING_LIFECYCLE_KEYS = ("merge_same_line", "skip_open_duplicates", "resolve_outdated_threads", "feedback_tally")
 REVIEW_THREAD_PAGE_LIMIT = 30
 # What a thread is read with, in the listing and in the one-thread read right
@@ -365,6 +367,8 @@ def load_config(path: Path) -> dict[str, Any]:
     if len(agents) < 3:
         raise ServiceError("at least 3 enabled agents are required")
     config["agents"] = agents
+    # Also those that are switched off: no reviewer of a repository may take such a name (made_reviewers.py).
+    config[DECLARED_AGENTS] = sorted(declared_ids)
     validate_repository_agents(config, declared_ids)
     for key in ("auto_retry_attempts", "auto_retry_backoff_seconds"):
         # Absent means the default; null is refused like any other non-integer,
@@ -3354,32 +3358,45 @@ MAX_ROL_FILES = 80
 MAX_ROL_BYTES = 400_000
 
 
-def load_rol_files(source_dir: Path, trusted_ref: str) -> dict[str, str]:
-    """The Markdown files under ``.rol/`` at the base commit: path -> text (repo_memory.own_files reads them).
+def load_rol_files(change: review_tools.Change, trusted_ref: str, memory: bool = True) -> dict[str, str]:
+    """What a repository tells its reviews, at the base commit: path -> text.
+
+    ``.rol/orchestrator.md`` and the Markdown files right in ``.rol/memory/``
+    (repo_memory.own_files; not without ``memory``) and ``.rol/reviewers/``
+    (made_reviewers.own_reviewers), and nothing else that is under ``.rol/``.
 
     At the base commit, never the head: a pull request cannot instruct its own
-    review. Like the rules, a clone that cannot be read fails the review
-    instead of passing for a repository that brings nothing.
+    review. A path the review may not show, also under the other name of a
+    rename, is left out. Like the rules, a clone that cannot be read fails the
+    review instead of passing for a repository that brings nothing.
     """
-    listed = run_command(
-        ["git", "-C", str(source_dir), "ls-tree", "-r", "-l", "-z", trusted_ref, "--", repo_memory.FOLDER], timeout=60)
-    if listed.returncode != 0:
-        raise ServiceError(f"failed to list {repo_memory.FOLDER}/ at {trusted_ref}: {(listed.stderr or listed.stdout).strip()[:300]}")
-    found: dict[str, str] = {}
-    left = MAX_ROL_BYTES
-    for entry in listed.stdout.split("\0"):
-        meta, _, path = entry.partition("\t")
-        parts = meta.split()
-        if len(parts) < 4 or parts[1] != "blob" or parts[0] == "120000" or not parts[3].isdigit():
-            continue
-        if not path.endswith(".md") or review_scope.is_secret_path(path) or int(parts[3]) > left or len(found) >= MAX_ROL_FILES:
-            continue
-        shown = run_command(["git", "-C", str(source_dir), "show", f"{trusted_ref}:{path}"], timeout=60)
-        if shown.returncode != 0:
-            raise ServiceError(f"failed to read {path} at {trusted_ref}: {(shown.stderr or shown.stdout).strip()[:300]}")
-        found[path] = shown.stdout
-        left -= int(parts[3])
-    return found
+    folders = ([repo_memory.PAGE_FOLDER] if memory else []) + [made_reviewers.FOLDER]
+    names = ([repo_memory.LEAD_FILE] if memory else []) + folders
+    try:
+        code, listed, cut = change.git(["ls-tree", "-r", "-l", "-z", trusted_ref, "--", *names])
+        if code != 0 or cut:
+            raise ServiceError(f"failed to list {repo_memory.FOLDER}/ at {trusted_ref}")
+        sizes: dict[str, int] = {}
+        for entry in listed.decode("utf-8", errors="replace").split("\0"):
+            meta, _, path = entry.partition("\t")
+            parts = meta.split()
+            if len(parts) < 4 or parts[1] != "blob" or parts[0] == "120000" or not parts[3].isdigit() or change.secret(path):
+                continue
+            if path == repo_memory.LEAD_FILE or path.endswith(".md") and path.rpartition("/")[0] + "/" in folders:
+                sizes[path] = int(parts[3])
+        found: dict[str, str] = {}
+        left = MAX_ROL_BYTES
+        for path in sorted(sizes, key=lambda path: (path != repo_memory.LEAD_FILE, path)):  # the lead file first: it matters most
+            if sizes[path] > left or len(found) >= MAX_ROL_FILES:
+                continue
+            code, text, _ = change.git(["cat-file", "blob", f"{trusted_ref}:{path}"], limit=MAX_ROL_BYTES)
+            if code != 0:
+                raise ServiceError(f"failed to read {path} at {trusted_ref}")
+            found[path] = text.decode("utf-8", errors="replace")
+            left -= sizes[path]
+        return found
+    except (review_tools.ToolError, OSError) as exc:
+        raise ServiceError(f"failed to read {repo_memory.FOLDER}/ at {trusted_ref}: {exc}") from exc
 
 
 def _tree_bytes(path: Path) -> int:
@@ -6433,6 +6450,9 @@ class ReviewEvidence:
     # The instructions key of this review (review_instructions_key; "" when it
     # could not be read, which matches no thread).
     instructions: str | None = None
+    # Reviewers that may look for something else under the same name in the next
+    # review (made_reviewers.py): what people answered one says nothing about this one.
+    changing: frozenset = frozenset()
     # The PR author's login, whose reply answers a finding whatever its
     # association (answered_by_person); "" when unknown or a bot.
     pr_author: str = ""
@@ -6616,7 +6636,7 @@ def plan_thread_lifecycle(
             # like it. It matches the agent, the file and the line or the
             # words, not the finding, so the review body lists each one with
             # its text. A P0/P1 is always posted.
-            if finding_rank(finding) < 2:
+            if finding_rank(finding) < 2 or finding.agent in evidence.changing:
                 continue
             earlier = [
                 other for other in answered_on_line.get((finding.path, finding.line), ())
@@ -8024,7 +8044,8 @@ def review_pr(
         # ``ladder`` is what every runner argv receives; ``policy`` is what the PR
         # and the attempt publish, and it is withheld unless every argv runs it.
         ladder = policy
-        if not policy_applies_everywhere(config, policy, agents, outline_enabled=outline_settings["enabled"]):
+        # {}: a reviewer of the repository, on the default runner (made_reviewers.py).
+        if not policy_applies_everywhere(config, policy, [*agents, {}], outline_enabled=outline_settings["enabled"]):
             # e.g. the Codex CLI rollback argv on any agent: it runs its own model.
             # Publishing the resolved ladder would name a model that never ran.
             log(f"{client.repo} pr #{number}: a runner argv does not take a model policy; not publishing one")
@@ -8187,36 +8208,49 @@ def review_pr(
 
         try:
             repository_rules = load_repository_rules(source_dir, trusted_ref=base_sha)
+            change = open_change(source_dir, base_sha, str(head_sha))
+            # GitHub may see a rename where this clone's git sees two files.
+            change.hide(name for item in files for name in (item.get("filename"), item.get("previous_filename")) if name
+                        and item.get("previous_filename") and any(
+                            review_scope.is_secret_path(str(item.get(key))) for key in ("filename", "previous_filename")))
             memory_settings = repo_memory.settings(config)
             memory: repo_memory.Memory | None = None
-            rol_files = load_rol_files(source_dir, base_sha) if base_sha else {}
-            read_only = repo_memory.why_read_only(pr, memory_settings["read_only_authors"])
+            rol_files = load_rol_files(change, base_sha, memory_settings["enabled"]) if base_sha else {}
+            repo_id = repo_memory.repository_id(pr)
+            # What the orchestrator kept for this repository in earlier reviews, and why this one may keep nothing.
+            notes, notes_problem = recorder.notes(repo_id)
+            read_only = repo_memory.why_read_only(pr, memory_settings["read_only_authors"]) or notes_problem
             if memory_settings["enabled"]:
-                pages, unkept = recorder.memory(repo)
-                memory = repo_memory.Memory(pages, repo_memory.own_files(rol_files), read_only=read_only or unkept)
+                pages = [note for note in notes if note["kind"] == repo_memory.KIND]
+                memory = repo_memory.Memory(pages, repo_memory.own_files(rol_files), read_only=read_only)
                 log(f"{repo} pr #{number}: memory: {len(pages)} page(s), {len(memory.own.pages)} of the repository's own"
                     + (f", {repo_memory.LEAD_FILE}" if memory.own.lead else "")
                     + (f"; read only: {memory.read_only}" if memory.read_only else ""))
                 for left_out in memory.own.notes:
                     log(f"{repo} pr #{number}: {left_out}")
             by_id = {str(agent["id"]): agent for agent in agents}
-            configured_ids = frozenset(by_id)
             # Beside the configured reviewers: the repository's own, and those the orchestrator makes or
             # registered in earlier reviews (made_reviewers.py). To the rest of this function they are
             # reviewers like the others, on the attempt's model and never required.
-            taken = {str(agent.get("id")) for agent in config.get("agents") or []} | set(by_id)
+            taken = {str(agent.get("id")) for agent in config.get("agents") or []} | set(by_id) | set(config.get(DECLARED_AGENTS) or [])
             own_reviewers, unused = made_reviewers.own_reviewers(rol_files, taken)
             for left_out in unused:
                 log(f"{repo} pr #{number}: {left_out}")
 
+            repository_ids: set[str] = set()
+
             def add_reviewer(reviewer: made_reviewers.Reviewer) -> None:
+                repository_ids.add(reviewer.id)
                 agent_settings[reviewer.id] = {"required": False, "prompt": None, "model": None}
                 prompt_kwargs[reviewer.id] = {"prompt_text": reviewer.instructions}
                 by_id[reviewer.id] = {"id": reviewer.id, "focus": reviewer.subject}
 
+            # An admin may have switched one off: when the store that says so cannot be read, none is made.
+            unknown = bool(notes_problem) and (recorder.has_store or dashboard_execution.dashboard_configured(config))
             roster = made_reviewers.Roster(
-                recorder.kept_reviewers(repo), own_reviewers, taken, read_only=read_only or ("" if recorder.has_store else "there is no store to keep it in"),
-                on_made=add_reviewer) if lead_settings["make_reviewers"] else None
+                [note for note in notes if note["kind"] == made_reviewers.KIND] if lead_settings["make_reviewers"] else [],
+                own_reviewers, taken, read_only=read_only, can_make=lead_settings["make_reviewers"] and not unknown, on_made=add_reviewer)
+
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
                 if visual_meta:
@@ -8233,7 +8267,7 @@ def review_pr(
             prompt_kwargs = {
                 agent_id: {"prompt_text": text} for agent_id, text in prompt_texts.items() if text is not None
             }
-            for reviewer in roster.reviewers if roster else own_reviewers:
+            for reviewer in roster.reviewers:
                 add_reviewer(reviewer)
             lead_instructions = orchestrator_instructions(lead_settings, config_path.parent)
             # The repository's own note to the orchestrator is an instruction like the rules; its memory is not.
@@ -8288,16 +8322,10 @@ def review_pr(
                 recorder.agents(progress_entries, stage="agents", llm=attempt_llm())
                 progress("Reviewer agents running")
 
-            change = open_change(source_dir, base_sha, str(head_sha))
-            # GitHub may see a rename where this clone's git sees two files.
-            change.hide(name for item in files for name in (item.get("filename"), item.get("previous_filename")) if name
-                        and item.get("previous_filename") and any(
-                            review_scope.is_secret_path(str(item.get(key))) for key in ("filename", "previous_filename")))
             session = review_session.ReviewSession(
                 change,
-                [{"id": agent_id, "about": reviewer_subject(by_id[agent_id], prompt_texts.get(agent_id))}
-                 for agent_id in by_id if agent_id in configured_ids]
-                + [{"id": reviewer.id, "about": reviewer.about()} for reviewer in (roster.reviewers if roster else own_reviewers)],
+                [{"id": agent_id, "about": reviewer_subject(agent, prompt_texts.get(agent_id))}
+                 for agent_id, agent in by_id.items() if agent_id not in repository_ids],
                 call_reviewer,
                 in_review=in_review,
                 outside={path: review_scope.REASON_TEXT.get(reason, reason) for path, reason in scope.excluded},
@@ -8507,9 +8535,10 @@ def review_pr(
                     [{**{key: value for key, value in result.items() if key != review_session.UNFINISHED}, **stamp,
                       **({review_session.UNFINISHED: session.unfinished()[str(result.get("agent"))]}
                          if result.get("agent") in unfinished else {})}
-                     for result in orchestrator.merge_runs(successful_agents)])
+                     # The next attempt may give the name of a repository's reviewer to another one: those run again.
+                     for result in orchestrator.merge_runs(successful_agents) if result.get("agent") not in repository_ids])
                 kept_ids = {item["agent"] for item in kept}
-                left_out = sorted(answered_by - kept_ids)
+                left_out = sorted(answered_by - kept_ids - repository_ids)
                 if left_out:
                     log(f"{repo} pr #{number}: not keeping the results of {', '.join(left_out)} for a retry "
                         "(over the store's size limits); a retry runs them again")
@@ -8664,7 +8693,8 @@ def review_pr(
                 # same name: that it raised nothing again does not show that its earlier finding is fixed.
                 succeeded=frozenset(
                     str(result.get("agent")) for result in successful_agents if result.get("reused") is not True
-                ) - ({str(agent_id) for agent_id in by_id} - configured_ids),
+                ) - repository_ids,
+                changing=frozenset(repository_ids),
                 # Only files under review whose diff is GitHub's: a rename in the clone also counts its old
                 # name as read, and a model may open files the review leaves out.
                 seen={agent: read & ({str(item.get("filename")) for item in scope.reviewed} - differing)
@@ -8888,11 +8918,10 @@ def review_pr(
                 total_agents=len(called),
                 llm=attempt_llm(),
             )
-            if roster:
-                kept_ids = {item.id for item in roster.reviewers if item.origin == made_reviewers.KEPT}
-                recorder.register(repo, number, roster.edits(), made_reviewers.MAX_KEPT, sorted(kept_ids & set(called)))
-            if memory:
-                recorder.remember(repo, number, [dataclasses.asdict(edit) for edit in memory.edits], repo_memory.MAX_PAGES)
+            kept_note = "" if read_only else recorder.keep_notes(
+                repo_id, repo, number, [*(edit.row() for edit in (memory.edits if memory else [])), *roster.edits()],
+                {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT},
+                used=[item.id for item in roster.reviewers if item.origin == made_reviewers.KEPT and item.id in called])
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
@@ -8961,7 +8990,7 @@ def review_pr(
             # lifecycle, the approval and any status trouble.
             posted_notes = " ".join(
                 ([f"{required_note}."] if required_note else [])
-                + [note for note in (report_note, threads_note, resolved_note, stale_note, approval_note) if note]
+                + [note for note in (report_note, threads_note, resolved_note, stale_note, approval_note, kept_note) if note]
                 + status_notes
             )
             if summary_body:

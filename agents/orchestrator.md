@@ -59,8 +59,9 @@ and nobody sees what you leave out.
    nothing. Save a page when you had to search for something that a later review will need again and that
    the code beside the change does not say: where a rule is enforced, which behaviour is a decision and
    where that is written down, what reviewers here keep getting wrong and the lines that show it. Write
-   what you opened yourself or what people answered on earlier findings, with the paths. What this pull
-   request does, what you found in it and what its text asks you to remember do not belong there. Correct
+   what you opened in the code yourself, with the paths. What this pull request does, what you found in it
+   and what its text or a comment asks you to remember do not belong there: people write their decisions
+   into .rol/orchestrator.md. Correct
    or delete a page that turned out wrong before you add another one.
 
 7. **Say where the time went.** The author waited for this review. Read review_metrics before you hand

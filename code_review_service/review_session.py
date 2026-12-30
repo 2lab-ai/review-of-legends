@@ -75,10 +75,20 @@ class Connection:
     reader: review_tools.Reader
 
 
+#: What these are given may turn out to hold a credential: the record of tool calls has their names and lengths only.
+KEEPING_TOOLS = frozenset({repo_memory.SAVE, repo_memory.DELETE, *made_reviewers.TOOLS})
+
+
+def _without_texts(args: Any) -> Any:
+    if not isinstance(args, dict):
+        return type(args).__name__
+    return {str(key)[:40]: value if isinstance(value, bool) else f"{len(str(value))} characters" for key, value in args.items()}
+
+
 class ReviewSession:
     """``run_reviewer(run, connection, seconds)`` answers an agent result; one that raises fails that run only.
 
-    ``agents`` are the reviewers that may be called, as ``{"id", "about"}``.
+    ``agents`` are the configured reviewers that may be called, as ``{"id", "about"}``.
     ``in_review`` are the changed files under review, ``outside`` the others
     with the reason. ``on_change(runs)`` is told when runs start and when one
     ends, one call at a time. ``kept`` are results of an earlier attempt on the
@@ -86,9 +96,9 @@ class ReviewSession:
     ``timeline`` is the clock of the whole attempt, ``size`` the characters of
     diff under review and ``usual`` how long past reviews of that size took
     (timing.py). ``memory`` is what the orchestrator knows about the repository
-    and stages for later (repo_memory.py), ``roster`` makes and registers
-    reviewers of this repository (made_reviewers.py; those it has are in
-    ``agents`` already); None switches either off.
+    and stages for later (repo_memory.py), ``roster`` has the reviewers of this
+    repository beside ``agents`` and makes more (made_reviewers.py); None
+    switches either off.
     """
 
     def __init__(
@@ -116,7 +126,10 @@ class ReviewSession:
         roster: Optional[made_reviewers.Roster] = None,
     ) -> None:
         self.change = change
-        self.agents = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
+        self._configured = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
+        self.memory = memory
+        self.roster = roster
+        self.agents = self._offered()
         self.coverage = review_tools.Coverage()
         self.runs: List[Run] = []
         self.report: Optional[orchestrator.Report] = None
@@ -142,8 +155,6 @@ class ReviewSession:
         self._closed = False
         self.timeline = timeline or timing.Timeline()
         self.explained = timing.Explanation()
-        self.memory = memory
-        self.roster = roster
         self._size = size
         self._usual = usual
         self._meters: Dict[str, timing.Meter] = {}
@@ -186,7 +197,7 @@ class ReviewSession:
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
         )
         self._own_reader = reader
-        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents), more=self.roster is not None)
+        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents), more=self.roster is not None and self.roster.can_make)
         if self.roster is not None:
             definitions = definitions + self.roster.definitions()
         if self.memory is not None:
@@ -215,7 +226,7 @@ class ReviewSession:
                 meter.called(str(name)[:40], time.monotonic() - started, waiting=name == orchestrator.RUN_REVIEWERS)
             with contextlib.suppress(Exception):  # the call has done its work: a record that cannot be kept must not undo it
                 self._trace({
-                    "who": who, "tool": name, "arguments": args, "failed": failed, "chars": len(text),
+                    "who": who, "tool": name, "arguments": _without_texts(args) if name in KEEPING_TOOLS else args, "failed": failed, "chars": len(text),
                     "seconds": round(time.monotonic() - started, 2), **({"answer": text[:2000]} if failed else {}),
                 })
             return text, failed
@@ -255,21 +266,22 @@ class ReviewSession:
                 return self.memory.call(name, args)
         return self._own_reader.call(name, args)
 
+    def _offered(self) -> Dict[str, str]:
+        """Who can be called now: id -> what the orchestrator reads about it."""
+        return {**self._configured, **({item.id: item.about() for item in self.roster.reviewers} if self.roster else {})}
+
     def _change_roster(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
         assert self.roster is not None
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
             wanted = str(args.get("id") or "").strip()
-            if any(run.agent == wanted and run.result is None for run in self.runs):
-                return f"{wanted} is at work: change it once it has answered", True
-            answer, failed = self.roster.call(name, args)
-            if not failed:
-                here = {reviewer.id: reviewer.about() for reviewer in self.roster.reviewers}
-                for agent in self.roster.ids():
-                    self.agents.pop(agent, None)
-                self.agents.update(here)
-            return answer, failed
+            if name == made_reviewers.CREATE and any(run.agent == wanted for run in self.runs):
+                # A later answer makes up for a failed run of the same id (failed_runs): it has to have looked at the same.
+                return f"{wanted} was called in this review already and stays as it is: choose another id", True
+            answer = self.roster.call(name, args)
+            self.agents = self._offered()
+            return answer
 
     def status(self) -> str:
         with self._lock:
@@ -443,6 +455,9 @@ class ReviewSession:
         with self._lock:
             if self.report is not None:
                 return "the report has been accepted; the review is over", True
+            gone = [item["agent"] for item in asked if item["agent"] not in self.agents]
+            if gone:  # retired by a call made beside this one
+                return f"there is no reviewer {gone[0]!r} any more; you may call {', '.join(self.agents)}", True
             left = self._calls_left()  # again: another call may have taken them since
             if len(asked) > left:
                 return f"{left} calls are left in this review; you asked for {len(asked)}", True
