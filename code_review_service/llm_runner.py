@@ -464,6 +464,8 @@ class McpTools:
         self.definitions: list = []
         self._ids = 0
         self.calls = 0
+        #: Sent with every call (``_meta``): the model and the tokens so far, for the time account of the review.
+        self.told: dict = {}
 
     def _post(self, message: dict, timeout: float) -> dict:
         request = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
@@ -507,7 +509,9 @@ class McpTools:
         self.calls += 1
         if not any(tool["name"] == name for tool in self.definitions):
             return f"there is no tool {str(name)[:60]!r}", True
-        answer = self._request("tools/call", {"name": name, "arguments": arguments or {}}, timeout)
+        answer = self._request("tools/call", {
+            "name": name, "arguments": arguments or {}, **({"_meta": self.told} if self.told else {}),
+        }, timeout)
         if "error" in answer:
             return str((answer["error"] or {}).get("message") or "the tool failed"), True
         result = answer.get("result")
@@ -568,6 +572,7 @@ def converse(
         text, response_meta = ask(turn)
         _add_usage(usage, response_meta.get("usage"))
         response_meta.update(usage=usage, tool_calls=tools.calls)
+        tools.told = {"model": model, "usage": dict(usage)}
         if "content" not in turn:
             if not final:
                 return text, response_meta

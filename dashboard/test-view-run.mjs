@@ -78,3 +78,29 @@ describe('the models of an attempt', () => {
     assert.ok(!hasText(render(run({ llm: { policy } })), 'Orchestrator'));
   });
 });
+
+describe('where the time went', () => {
+  const timing = {
+    total: 1500,
+    queued: 480,
+    usual: { low: 1080, middle: 1300, high: 1800 },
+    phases: [{ id: 'reading', label: 'Orchestrator reads the change', seconds: 240 }, { id: 'reviewers', label: 'Reviewers at work', seconds: 900 }],
+    participants: [],
+    explained: 'The change moves a lock.',
+    causes: [{ who: 'security', why: 'It followed twelve callers.' }],
+  };
+
+  it('shows the total beside what is usual, the words and a bar per phase', () => {
+    const tree = render(run({ timing }));
+    for (const text of ['took 25m', 'usually 18m to 30m', 'waited 8m before it started', 'The change moves a lock.', 'security: It followed twelve callers.', 'Reviewers at work']) {
+      assert.ok(hasText(tree, text), text);
+    }
+    const bars = [...walkElements(tree)].filter((node) => String(node.tagName).toLowerCase() === 'progress');
+    assert.deepEqual(bars.map((bar) => [bar.value ?? bar.getAttribute('value'), bar.getAttribute('max')]), [['240', '900'], ['900', '900']]);
+  });
+
+  it('is left out for an attempt without a time account', () => {
+    assert.ok(!hasText(render(run()), 'Where the time went'));
+    assert.ok(!hasText(render(run({ timing: null })), 'Where the time went'));
+  });
+});

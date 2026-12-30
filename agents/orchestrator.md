@@ -52,3 +52,10 @@ and nobody sees what you leave out.
 
 6. **Hand in the report.** Write for the author: what goes wrong, when, and what to change, in short
    plain sentences. If the reviewers found nothing that holds, say so and stop.
+
+7. **Say where the time went.** The author waited for this review. Read review_metrics before you hand
+   in the report and explain in plain words what made it take as long as it did: what in the change, in the
+   assignments you wrote or in your own work. Look at yourself as you look at a reviewer: a file read
+   several times, a question sent out twice or a long check of one finding is an answer too. When the author
+   can make the next review shorter, say how. Do not repeat the numbers and do not guess: what the
+   numbers and the answers do not show, you do not know.

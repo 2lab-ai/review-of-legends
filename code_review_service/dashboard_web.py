@@ -68,6 +68,7 @@ from . import mentions
 from . import orchestrator
 from . import review_limits
 from . import service as svc
+from . import timing
 from . import ui_diff
 from .dashboard_store import (
     ADMINS_SETTING,
@@ -148,6 +149,8 @@ RUN_FIELDS = (
     # Ids of the agents whose results a failed attempt kept: what a "failed
     # agents" retry reuses. The results themselves never reach the browser.
     "reusable_agents",
+    # Where the time of the attempt went (timing.record), numbers and the orchestrator's words.
+    "timing",
 )
 RUN_TEXT_FIELDS = ("title", "stage", "error")
 RUN_INT_FIELDS = ("pr", "successful_agents", "total_agents")
@@ -465,6 +468,40 @@ def project_agents(entries: Any) -> List[Dict[str, Any]]:
     return projected
 
 
+def _seconds(value: Any) -> Optional[float]:
+    number = _finite_number(value)
+    return None if number is None or number < 0 else round(float(number), 1)
+
+
+def project_timing(value: Any) -> Optional[Dict[str, Any]]:
+    """The time account of an attempt: known phases and scalars only; None for an attempt without one."""
+    if not isinstance(value, dict) or _seconds(value.get("total")) is None:
+        return None
+    phases = value.get("phases") if isinstance(value.get("phases"), dict) else {}
+    expected = value.get("usual") if isinstance(value.get("usual"), dict) else {}
+    people = [item for item in value.get("participants") or [] if isinstance(item, dict)][: timing.MAX_PARTICIPANTS]
+    causes = [item for item in value.get("causes") or [] if isinstance(item, dict)][: timing.MAX_CAUSES]
+    return {
+        "total": _seconds(value.get("total")),
+        "queued": _seconds(value.get("queued")),
+        "usual": {key: _seconds(expected.get(key)) for key in ("low", "middle", "high")} if expected else None,
+        "phases": [
+            {"id": phase, "label": label, "seconds": _seconds(phases[phase])}
+            for phase, label in timing.PHASES.items() if _seconds(phases.get(phase)) is not None
+        ],
+        "participants": [{
+            "name": sanitize_text(item.get("name", ""), 64),
+            **{key: _seconds(item.get(key)) or 0.0 for key in ("seconds", "waited", "tools", "others", "model_seconds")},
+            "calls": sum(count for count in (item.get("calls") or {}).values() if isinstance(count, int)),
+        } for item in people],
+        "explained": sanitize_text(value.get("explained") or "", timing.MAX_EXPLAINED_CHARS),
+        "causes": [{
+            "who": timing.PHASES.get(str(item.get("who")), sanitize_text(item.get("who", ""), 64)),
+            "why": sanitize_text(item.get("why", ""), timing.MAX_CAUSE_CHARS),
+        } for item in causes],
+    }
+
+
 def project_agent_ids(value: Any) -> List[str]:
     """A bounded list of agent ids (the agents a retry can reuse); anything else is dropped."""
     if not isinstance(value, list):
@@ -583,6 +620,8 @@ def project_run(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             projected[field] = project_llm(value)
         elif field == "reusable_agents":
             projected[field] = project_agent_ids(value)
+        elif field == "timing":
+            projected[field] = project_timing(value)
         elif field in RUN_TEXT_FIELDS:
             projected[field] = sanitize_text(value)
         elif field in RUN_INT_FIELDS:

@@ -389,8 +389,12 @@ class DashboardRecorder:
         strict: bool = False,
         logger: Optional[Logger] = None,
         seen_at: Optional[str] = None,
+        waited: Optional[float] = None,
+        requested_at: Optional[str] = None,
     ) -> None:
         self._store = store
+        self._waited = waited
+        self._requested_at = requested_at
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -414,6 +418,16 @@ class DashboardRecorder:
     def seen_at(self) -> Optional[str]:
         """When the page read the snapshot this request was made against, or None."""
         return self._seen_at
+
+    def waited(self) -> Optional[float]:
+        """Seconds from when this review was wanted until now: the queue's own count, else since the request."""
+        if self._waited is not None:
+            return self._waited
+        try:
+            asked = dt.datetime.fromisoformat(str(self._requested_at).replace("Z", "+00:00"))
+            return max((dt.datetime.now(dt.timezone.utc) - asked).total_seconds(), 0.0)
+        except (TypeError, ValueError):  # nobody asked, or in a form without a time zone
+            return None
 
     def begin(
         self,
@@ -463,6 +477,25 @@ class DashboardRecorder:
         if stage is not None:
             fields["stage"] = stage
         self._update("running", **fields)
+
+    def timing(self, record: Dict[str, Any]) -> None:
+        """Keep the time account of the attempt. Best effort: it is a record of the review, not a part of it."""
+        if self._store is None or self.run_id is None:
+            return
+        try:
+            self._store.set_run_timing(self.run_id, record)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARNING dashboard: keeping the time account failed: %r" % (exc,))
+
+    def review_times(self) -> List[Dict[str, Any]]:
+        """How long past reviews took (timing.usual); nothing when the store cannot say."""
+        if self._store is None:
+            return []
+        try:
+            return self._store.review_times()
+        except Exception as exc:  # noqa: BLE001 - an estimate must never cost the review
+            self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
+            return []
 
     @property
     def has_store(self) -> bool:
@@ -1610,6 +1643,7 @@ def _execute_retry_request(
         # The rereview's late check compares the ledger's review time with the
         # page's snapshot; a request queued without one, with its queue time.
         seen_at=_request_seen_at(request),
+        requested_at=str(request.get("created_at") or "") or None,
         # Fail closed: a claimed request that cannot be recorded durably must
         # not run, or the operator sees a claimed request while an untracked
         # review executes without the crash/duplicate-POST guard.

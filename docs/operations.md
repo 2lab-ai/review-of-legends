@@ -313,6 +313,20 @@ The review body opens with its summary, whom it called and why, and how many fin
 posted and left out. A collapsed list names every finding it left out, every P0/P1 it lowered and every
 finding it merged into one on another file, with the reason.
 
+**How long it took, and why.** The section of that name gives the time from the start of the attempt to
+the post, beside what is usual for a change of this size here, and how long the pull request waited in
+the queue before. Below that: the orchestrator's explanation, a bar for each phase, and a folded table
+with the time, the tool calls and the tokens of the orchestrator and of every reviewer it called.
+
+- The numbers are measured by the service, never written by a model. The dashboard shows them on the
+  attempt's page, also for an attempt that posted nothing.
+- The orchestrator reads them while it works (tool `review_metrics`), its own among them, and explains
+  them in its report. In a review of ten minutes or more its explanation has to name the phase or the
+  reviewer that took the longest. If it does not, it is asked once more, with the numbers; after that the
+  review is posted with what it said.
+- *Usual* is the range of the 15 posted reviews of the most similar size, the same repository first,
+  without the fastest and the slowest fifth. With fewer than five there is none.
+
 **What the service checks.** The report is a model's answer, so these rules are code
 (`code_review_service/orchestrator.py`):
 
@@ -372,7 +386,7 @@ reviewers answered for a dashboard retry.
 
 **What it costs.** Reviewers that open the repository read far more than a pasted diff. A 384-line
 pull request measured on 2026-12-29 took 17 minutes and 0.8M input tokens plus 7.9M cached ones for
-six reviewers, where the version before took 3 to 10 minutes. `effort`, `max_reviewer_runs` and the
+six reviewers; before, a review on the same host took 4 to 15 minutes (daily medians). `effort`, `max_reviewer_runs` and the
 model policy's effort are the levers.
 
 ### Review tools
@@ -1050,7 +1064,8 @@ looks:
   Tokens column per agent, running totals, and a collapsible "Model and usage metadata"
   block with every field above (including the fallback route, e.g.
   `gpt-6-astra[1m] ✗ quota (retry-after 3600s) → grok-4.6 ✓`);
-- the **posted review** header lists the policy, the models used and the token totals;
+- the **posted review** header lists the policy, the models used, the token totals and the time it
+  took; its section *How long this took, and why* says where that time went (*The orchestrator*);
 - the **dashboard** attempt detail shows the same per agent and per attempt.
 
 The record never contains the API key or the prompt; filesystem paths are scrubbed from

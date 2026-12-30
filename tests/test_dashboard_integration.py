@@ -65,6 +65,7 @@ class FakeStore:
         # Per instance: a setting one test stores must not leak into the next.
         self.settings: dict = {}
         self.fail_settings = False
+        self.past_reviews: list = []
 
     # -- events ---------------------------------------------------------
     def _emit(self, kind: str, run_id, payload) -> None:
@@ -81,6 +82,13 @@ class FakeStore:
 
     def events_after(self, cursor: int = 0, limit: int = 100) -> list:
         return [event for event in self.events if event["id"] > max(0, int(cursor))][: max(1, int(limit))]
+
+    # -- time account ---------------------------------------------------
+    def set_run_timing(self, run_id, record):
+        self.runs[run_id]["timing"] = record
+
+    def review_times(self):
+        return list(self.past_reviews)
 
     # -- settings -------------------------------------------------------
     def get_setting(self, key):

@@ -41,11 +41,13 @@ class Endpoint:
 
     def __init__(
         self, definitions: List[Dict[str, Any]], call: Callable[[Any, Any], Tuple[str, bool]],
-        reset: Optional[Callable[[], None]] = None,
+        reset: Optional[Callable[[], None]] = None, heard: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.definitions = definitions
         self.call = call
         self.reset = reset or (lambda: None)
+        #: Told the ``_meta`` of each tool call: what the client says of itself.
+        self.heard = heard or (lambda told: None)
 
 
 class ReviewServer:
@@ -121,6 +123,7 @@ class ReviewServer:
             if not isinstance(name, str):
                 return _error(request_id, _INVALID_PARAMS, "tools/call needs a name")
             try:
+                endpoint.heard(params.get("_meta"))
                 text, failed = endpoint.call(name, params.get("arguments") or {})
             except Exception as exc:  # noqa: BLE001 - one broken call must not end the conversation
                 self.log(f"review tool {name[:60]!r} failed: {type(exc).__name__}: {exc}")

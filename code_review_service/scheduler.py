@@ -1757,7 +1757,8 @@ class ReviewScheduler:
             state = self.state
             bucket = svc.repo_state(state, job.repo)
         svc.run_poll_review(
-            client, config, self.config_path, job.pr, job.repo, bucket, state, self.state_path, self.store
+            client, config, self.config_path, job.pr, job.repo, bucket, state, self.state_path, self.store,
+            waited=max(0.0, self._clock() - job.origin_at),
         )
 
     # ---------------------------------------------------------------- retries

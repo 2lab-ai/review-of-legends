@@ -19,6 +19,7 @@ import {
   agentProgress,
   agentStatusLabel,
   durationBetween,
+  formatDurationSeconds,
   formatTimestamp,
   prLabel,
   relativeTime,
@@ -332,6 +333,39 @@ function failureDetails(agent, runId) {
   ]);
 }
 
+/** Where the time of the attempt went: the orchestrator's words and one bar per phase. Attempts from
+ *  before the time account, and running ones, have none. */
+export function timeSection(run) {
+  const timing = run && run.timing && typeof run.timing === 'object' ? run.timing : null;
+  if (!timing || typeof timing.total !== 'number') return null;
+  const phases = Array.isArray(timing.phases) ? timing.phases : [];
+  const most = Math.max(...phases.map((phase) => phase.seconds), 1);
+  const usual = timing.usual ? `usually ${formatDurationSeconds(timing.usual.low)} to ${formatDurationSeconds(timing.usual.high)}` : null;
+  return el('section', { class: 'panel__section', 'aria-labelledby': 'time-heading' }, [
+    el('h2', { class: 'section__heading', id: 'time-heading', text: 'Where the time went' }),
+    el('p', { class: 'tablenote' }, [
+      el('span', { text: `took ${formatDurationSeconds(timing.total)}` }),
+      usual ? el('span', { text: usual }) : null,
+      typeof timing.queued === 'number' ? el('span', { text: `waited ${formatDurationSeconds(timing.queued)} before it started` }) : null,
+    ]),
+    timing.explained ? el('p', { text: timing.explained }) : null,
+    (timing.causes || []).length > 0
+      ? el('ul', {}, timing.causes.map((cause) => el('li', { text: `${cause.who}: ${cause.why}` })))
+      : null,
+    el('div', { class: 'tablewrap' }, [
+      el('table', { class: 'table' }, [
+        el('caption', { class: 'sr-only', text: 'Time per phase' }),
+        el('thead', {}, [el('tr', {}, [headerCell('Phase'), headerCell('Time', { mono: true }), headerCell('Share')])]),
+        el('tbody', {}, phases.map((phase) => el('tr', { class: 'row' }, [
+          cell('Phase', [el('span', { text: phase.label })]),
+          cell('Time', [el('span', { class: 'mono', text: formatDurationSeconds(phase.seconds) })], { mono: true }),
+          cell('Share', [el('progress', { max: String(most), value: String(phase.seconds), 'aria-label': `${phase.label}, share of the longest phase` })], { wide: true }),
+        ]))),
+      ]),
+    ]),
+  ]);
+}
+
 function agentsTable(run) {
   const agents = Array.isArray(run.agents) ? run.agents : [];
   const progress = agentProgress(run);
@@ -466,6 +500,7 @@ export function renderRunDetail({
         el('button', { class: 'button', type: 'button', text: 'Reload attempt', on: { click: onReload } }),
       ])
       : null,
+    timeSection(run),
     agentsTable(run),
     eventTrail({ events, sessionStartedAt, streamPhase }),
     loading ? el('p', { class: 'loading', role: 'status', text: 'Refreshing attempt...' }) : null,

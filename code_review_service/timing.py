@@ -1,0 +1,449 @@
+"""Where the time of a review went: measured here, explained by the orchestrator.
+
+A review runs through phases (``Timeline``) and is worked on by participants
+(``Meter``): the orchestrator and every reviewer it called. Both are read off
+the clock. The orchestrator gets them as ``metrics_text`` while it works, its
+own among them, and hands in its explanation with the report; ``check`` sends
+the explanation back when it names something else than what took the longest.
+``section`` is what the posted review says about it, ``usual`` what past
+reviews of this size took.
+
+This module does no I/O and imports nothing from the package. Standard library
+only (macOS's stock Python 3.9).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+SCHEMA = 1
+ORCHESTRATOR = "orchestrator"
+
+PREPARING = "preparing"
+OUTLINE = "outline"
+READING = "reading"
+REVIEWERS = "reviewers"
+CHECKING = "checking"
+WRITING = "writing"
+#: Every phase in the order it is first entered, and how a reader sees it.
+PHASES: Dict[str, str] = {
+    PREPARING: "Fetching the change",
+    OUTLINE: "Drafting the outline",
+    READING: "Orchestrator reads the change",
+    REVIEWERS: "Reviewers at work",
+    CHECKING: "Orchestrator checks the findings",
+    WRITING: "Writing it up",
+}
+#: What the runner tells with each tool call, and what it is called here.
+USAGE = {
+    "input_tokens": "input_tokens", "output_tokens": "output_tokens",
+    "cache_read_input_tokens": "cache_read_tokens", "cache_creation_input_tokens": "cache_write_tokens",
+}
+TOKENS = tuple(USAGE.values())
+
+#: A review shorter than this needs no explanation, and none is asked for twice.
+LONG_SECONDS = 600
+#: Phases or participants this close to the longest one explain a review as well as that one does.
+AS_LONG = 0.9
+MAX_EXPLAINED_CHARS = 900
+MAX_CAUSES = 5
+MAX_CAUSE_CHARS = 300
+MAX_PARTICIPANTS = 24
+BAR = 20
+
+#: Fewer past reviews than this say nothing about the next one.
+MIN_SAMPLES = 5
+#: The past reviews of the most similar size that make the range.
+NEAREST = 15
+OTHER_REPOSITORY = 0.5
+UNKNOWN_SIZE = 1.0
+
+
+# ---------------------------------------------------------------------- clock
+class Timeline:
+    """The phases of one attempt, one after the other; the clock runs from the start to ``stop``."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, queued: Optional[float] = None) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._spent: Dict[str, float] = {}
+        self._phase = PREPARING
+        self._since = self._begun = clock()
+        self._stopped: Optional[float] = None
+        #: Seconds the pull request waited for its turn; None when nobody measured it.
+        self.queued = queued
+
+    def _now(self) -> float:
+        return self._clock() if self._stopped is None else self._stopped
+
+    def enter(self, phase: str) -> None:
+        with self._lock:
+            now = self._now()
+            self._spent[self._phase] = self._spent.get(self._phase, 0.0) + now - self._since
+            self._phase, self._since = phase, now
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped is None:
+                self._stopped = self._clock()
+
+    def total(self) -> float:
+        return max(self._now() - self._begun, 0.0)
+
+    def phases(self) -> Dict[str, float]:
+        """Seconds per phase so far, in the order of ``PHASES``."""
+        with self._lock:
+            spent = dict(self._spent)
+            spent[self._phase] = spent.get(self._phase, 0.0) + self._now() - self._since
+        return {phase: spent[phase] for phase in PHASES if spent.get(phase, 0.0) > 0}
+
+
+class Meter:
+    """The clock of one participant. Its tool calls come one at a time, except where a reader looks on."""
+
+    def __init__(self, name: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.name = name
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._asked = clock()
+        self._began: Optional[float] = None
+        self._ended: Optional[float] = None
+        self._tools = self._others = 0.0
+        self._calls: Dict[str, int] = {}
+        self._usage: Dict[str, int] = {}
+        self._model = ""
+        self._attempts = 1
+
+    def began(self) -> None:
+        with self._lock:
+            self._began = self._clock()
+
+    def ended(self) -> None:
+        with self._lock:
+            if self._ended is None:
+                self._ended = self._clock()
+
+    def called(self, tool: str, seconds: float, *, waiting: bool = False) -> None:
+        """One tool call; ``waiting``: it was spent on other participants, not on the code."""
+        with self._lock:
+            self._calls[tool] = self._calls.get(tool, 0) + 1
+            if waiting:
+                self._others += seconds
+            else:
+                self._tools += seconds
+
+    def heard(self, told: Any) -> None:
+        """What the runner says of itself with a tool call: the model and the tokens so far. Not to be trusted with more."""
+        if not isinstance(told, dict):
+            return
+        usage = told.get("usage") if isinstance(told.get("usage"), dict) else {}
+        with self._lock:
+            if isinstance(told.get("model"), str):
+                self._model = told["model"][:120]
+            for key, name in USAGE.items():
+                if key in usage and _count(usage[key]) is not None:
+                    self._usage[name] = _count(usage[key]) or 0
+
+    def closed(self, llm: Any) -> None:
+        """The runner's own record at the end: it holds the last answer too, and the attempts that failed."""
+        if not isinstance(llm, dict):
+            return
+        with self._lock:
+            if isinstance(llm.get("model"), str) and llm["model"]:
+                self._model = llm["model"][:120]
+            self._attempts = max(_count(llm.get("attempts")) or 1, 1)
+            for name in TOKENS:
+                if _count(llm.get(name)) is not None:
+                    self._usage[name] = _count(llm.get(name)) or 0
+
+    def record(self) -> Dict[str, Any]:
+        with self._lock:
+            now = self._ended if self._ended is not None else self._clock()
+            began = self._began if self._began is not None else now
+            seconds = max(now - began, 0.0)
+            return {
+                "name": self.name,
+                "seconds": _round(seconds),
+                "waited": _round(max(began - self._asked, 0.0)),
+                "tools": _round(min(self._tools, seconds)),
+                "others": _round(min(self._others, seconds)),
+                "model_seconds": _round(max(seconds - self._tools - self._others, 0.0)),
+                "calls": dict(self._calls),
+                "model": self._model,
+                "attempts": self._attempts,
+                **self._usage,
+            }
+
+
+def of_run(name: str, llm: Any) -> Optional[Dict[str, Any]]:
+    """The record of a run that used no meter (the outline, the summary), from the runner's own; None without one."""
+    seconds = llm.get("elapsed_seconds") if isinstance(llm, dict) else None
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
+        return None
+    meter = Meter(name, lambda: 0.0)
+    meter.closed(llm)
+    return {**meter.record(), "seconds": _round(seconds), "model_seconds": _round(seconds)}
+
+
+def _count(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 12 else None
+
+
+def _round(seconds: float) -> float:
+    return round(float(seconds), 1)
+
+
+# --------------------------------------------------------------------- record
+def record(
+    timeline: Timeline, participants: Iterable[Mapping[str, Any]], *, batches: Sequence[Sequence[str]] = (),
+    size: Optional[int] = None, files: Optional[int] = None, expected: Optional["Range"] = None,
+) -> Dict[str, Any]:
+    """Everything measured, as it is kept with the attempt.
+
+    ``batches`` names the reviewers of each ``run_reviewers`` call; the one
+    that took the longest in a batch is the one its phase waited for.
+    """
+    people = sorted(participants, key=lambda item: (item["name"] != ORCHESTRATOR, -item["waited"] - item["seconds"]))
+    took = {item["name"]: item["waited"] + item["seconds"] for item in people}
+    waited_for = [max(batch, key=lambda name: took[name]) for batch in
+                  ([name for name in names if name in took] for names in batches) if batch]
+    return {
+        "schema": SCHEMA,
+        "queued": None if timeline.queued is None else _round(max(timeline.queued, 0.0)),
+        "total": _round(timeline.total()),
+        "phases": {phase: _round(seconds) for phase, seconds in timeline.phases().items()},
+        "participants": people[:MAX_PARTICIPANTS],
+        "waited_for": list(dict.fromkeys(waited_for)),
+        "size": size,
+        "files": files,
+        "usual": None if expected is None else dataclasses.asdict(expected),
+    }
+
+
+def longest(measured: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """The phase that took the most of the time, and every name that stands for it in an explanation."""
+    phases = {phase: seconds for phase, seconds in measured["phases"].items() if phase in PHASES}
+    if not phases:
+        return "", []
+    top = max(phases, key=lambda phase: phases[phase])
+    names: List[str] = []
+    for phase, seconds in phases.items():
+        if seconds < AS_LONG * phases[top]:
+            continue
+        names.append(phase)
+        if phase == REVIEWERS:
+            names += measured["waited_for"]
+        elif phase in (READING, CHECKING):
+            names.append(ORCHESTRATOR)
+    return top, list(dict.fromkeys(names))
+
+
+# ----------------------------------------------------------- the explanation
+@dataclasses.dataclass(frozen=True)
+class Explanation:
+    """The orchestrator's words on the time its review took."""
+
+    text: str = ""
+    causes: Tuple[Tuple[str, str], ...] = ()  # (who, why)
+
+
+#: The part of the report's schema that asks for it.
+SCHEMA_PROPERTIES: Dict[str, Any] = {
+    "time_explained": {
+        "type": "string",
+        "description": (
+            "one to three plain sentences for the author: what made this review take as long as it did, your own part "
+            "included. Read review_metrics first; the numbers are printed beside your words"
+        ),
+    },
+    "time_causes": {
+        "type": "array",
+        "description": "what took the time, longest first; the phase or reviewer that took the longest must be in it",
+        "items": {
+            "type": "object",
+            "properties": {
+                "who": {"type": "string", "description": "a reviewer, orchestrator, or a phase, as review_metrics names them"},
+                "why": {"type": "string", "description": "what it was busy with: name the code, the question or the failure"},
+            },
+            "required": ["who", "why"],
+        },
+    },
+}
+
+
+def check(answer: Any, measured: Mapping[str, Any]) -> Tuple[Explanation, List[str]]:
+    """``(what of the explanation holds, what is wrong with it)``; a cause that names nobody of this review is dropped."""
+    answer = answer if isinstance(answer, dict) else {}
+    known = {item["name"] for item in measured["participants"]} | set(measured["phases"])
+    causes: List[Tuple[str, str]] = []
+    problems: List[str] = []
+    given = answer.get("time_causes")
+    for item in (given if isinstance(given, list) else [])[:MAX_CAUSES]:
+        who, why = (_line(item.get(key)) for key in ("who", "why")) if isinstance(item, dict) else ("", "")
+        if who not in known:
+            problems.append(f"time_causes: {who[:60]!r} took no part in this review")
+        elif why and who not in (name for name, _ in causes):
+            causes.append((who, why[:MAX_CAUSE_CHARS]))
+    explained = Explanation(_line(answer.get("time_explained"))[:MAX_EXPLAINED_CHARS], tuple(causes))
+    if measured["total"] < LONG_SECONDS:
+        return explained, []
+    if not explained.text:
+        problems.append("time_explained is missing")
+    top, names = longest(measured)
+    if names and not any(who in names for who, _ in causes):
+        problems.append(
+            f"time_causes leaves out what took the longest: {top} ({PHASES[top].lower()}, {span(measured['phases'][top])}). "
+            f"Say why, under {' or '.join(names)}")
+    return explained, problems
+
+
+def _line(value: Any) -> str:
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+# ------------------------------------------------------- what past reviews took
+@dataclasses.dataclass(frozen=True)
+class Range:
+    """Seconds a review of this size usually takes: most of ``samples`` past ones took between low and high."""
+
+    low: float
+    middle: float
+    high: float
+    samples: int
+
+
+def usual(history: Iterable[Mapping[str, Any]], repo: str, size: Optional[int]) -> Optional[Range]:
+    """The range of the most similar past reviews (``{"repo", "seconds", "size"}``), None when there are too few.
+
+    Similar means a diff of about the same size, and rather the same
+    repository; how far apart two sizes are is a ratio, not a difference.
+    """
+    def apart(item: Mapping[str, Any]) -> float:
+        other = _count(item.get("size"))
+        distance = UNKNOWN_SIZE if other is None or size is None else abs(math.log((other + 2000) / (size + 2000)))
+        return distance + (0.0 if str(item.get("repo") or "").lower() == repo.lower() else OTHER_REPOSITORY)
+
+    known = [item for item in history if isinstance(item.get("seconds"), (int, float)) and item["seconds"] > 0]
+    took = sorted(float(item["seconds"]) for item in sorted(known, key=apart)[:NEAREST])
+    if len(took) < MIN_SAMPLES:
+        return None
+
+    def at(share: float) -> float:
+        place = share * (len(took) - 1)
+        below = int(place)
+        above = min(below + 1, len(took) - 1)
+        return took[below] + (took[above] - took[below]) * (place - below)
+
+    return Range(_round(at(0.2)), _round(at(0.5)), _round(at(0.8)), len(took))
+
+
+# ---------------------------------------------------------------------- words
+def span(seconds: float) -> str:
+    """"40 s", "12 min", "1 h 5 min"."""
+    seconds = max(float(seconds), 0.0)
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    minutes = int(round(seconds / 60))
+    return f"{minutes} min" if minutes < 90 else f"{minutes // 60} h {minutes % 60} min"
+
+
+def spans(low: float, high: float) -> str:
+    """"18 to 30 min": the unit once when both have the same."""
+    first, last = span(low), span(high)
+    if first == last:
+        return last
+    alike = first.count(" ") == 1 and first.split(" ")[1] == last.split(" ", 1)[1]
+    return f"{first.split(' ')[0] if alike else first} to {last}"
+
+
+def usual_text(measured: Mapping[str, Any]) -> str:
+    """"usually 18 to 30 min", or nothing when too little is known."""
+    expected = measured.get("usual")
+    if not isinstance(expected, dict):
+        return ""
+    return f"usually {spans(expected['low'], expected['high'])}"
+
+
+def _tokens(item: Mapping[str, Any]) -> str:
+    if not any(item.get(name) for name in TOKENS):
+        return ""
+    fresh = (item.get("input_tokens") or 0) + (item.get("cache_write_tokens") or 0)
+    return f"{_short(fresh)} read, {_short(item.get('cache_read_tokens') or 0)} read again, {_short(item.get('output_tokens') or 0)} written"
+
+
+def _short(number: int) -> str:
+    if number < 1000:
+        return str(number)
+    return f"{number / 1000:.0f}k" if number < 10 ** 6 else f"{number / 10 ** 6:.1f}M"
+
+
+def metrics_text(measured: Mapping[str, Any]) -> str:
+    """What the orchestrator reads about its own review."""
+    beside = usual_text(measured)
+    lines = [f"This review has run for {span(measured['total'])}" + (f" ({beside} for a change of this size)" if beside else "") + "."]
+    if measured.get("queued") is not None:
+        lines.append(f"Before that the pull request waited {span(measured['queued'])} for its turn.")
+    lines += ["", "Phases:"]
+    lines += [f"- {phase}: {span(seconds)} ({PHASES[phase].lower()})" for phase, seconds in measured["phases"].items()]
+    lines += ["", "Participants (you are the orchestrator):"]
+    for item in measured["participants"]:
+        bits = [f"{span(item['seconds'])} in all", f"{span(item['model_seconds'])} with the model", f"{span(item['tools'])} opening code"]
+        if item["others"]:
+            bits.append(f"{span(item['others'])} waiting for reviewers")
+        if item["waited"] >= 1:
+            bits.append(f"{span(item['waited'])} before that waiting for a free slot")
+        if item["calls"]:
+            bits.append("calls: " + ", ".join(f"{name} {count}" for name, count in sorted(item["calls"].items())))
+        if _tokens(item):
+            bits.append(f"tokens: {_tokens(item)}")
+        if item["attempts"] > 1:
+            bits.append(f"{item['attempts']} attempts")
+        lines.append(f"- {item['name']}: " + "; ".join(bits))
+    top, names = longest(measured)
+    if top:
+        lines += ["", f"What took the longest: {top}, {span(measured['phases'][top])}. In time_causes that is {' or '.join(names)}."]
+    return "\n".join(lines)
+
+
+def headline(measured: Mapping[str, Any]) -> str:
+    """One line: how long it took, beside what is usual, and how long it waited before."""
+    beside = usual_text(measured)
+    waited = measured.get("queued")
+    return (span(measured["total"]) + (f" ({beside})" if beside else "")
+            + (f", after {span(waited)} in the queue" if waited is not None and waited >= 60 else ""))
+
+
+def section(measured: Mapping[str, Any], explained: Explanation, plain: Callable[[str], str] = lambda text: text) -> List[str]:
+    """The lines of the posted review: the words, a bar per phase, and every participant folded away.
+
+    ``plain`` makes a model's words safe as Markdown.
+    """
+    lines = ["### How long this took, and why", f"**{headline(measured)}.**" + (f" {plain(explained.text)}" if explained.text else "")]
+    if measured["total"] >= LONG_SECONDS and explained.causes:
+        lines += ["", *(f"- **{who if who not in PHASES else PHASES[who]}**: {plain(why)}" for who, why in explained.causes)]
+    phases = measured["phases"]
+    most = max(phases.values(), default=0.0)
+    if most > 0:
+        width = max(len(PHASES[phase]) for phase in phases)
+        lines += ["", "```text"]
+        for phase, seconds in phases.items():
+            note = f"  waited longest for {', '.join(measured['waited_for'])}" if phase == REVIEWERS and measured["waited_for"] else ""
+            lines.append(f"{PHASES[phase]:<{width}}  {span(seconds):>10}  {'█' * max(round(BAR * seconds / most), 1)}{note}")
+        lines.append("```")
+    lines += [
+        "<details>", "<summary>Every participant: time, tool calls and tokens</summary>", "",
+        "| Who | Time | With the model | Opening code | Waited for a slot | Tool calls | Tokens | Model |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for item in measured["participants"]:
+        others = f", {span(item['others'])} of it waiting for reviewers" if item["others"] else ""
+        attempts = f", {item['attempts']} attempts" if item["attempts"] > 1 else ""
+        lines.append(
+            f"| {item['name']} | {span(item['seconds'])}{others} | {span(item['model_seconds'])} | {span(item['tools'])} "
+            f"| {span(item['waited']) if item['waited'] >= 1 else '—'} | {sum(item['calls'].values())} "
+            f"| {_tokens(item) or '—'} | {('`' + item['model'] + '`') if item['model'] else '—'}{attempts} |")
+    return lines + ["", "</details>"]

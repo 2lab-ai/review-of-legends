@@ -69,6 +69,8 @@ RUN_INT_FIELDS = ("successful_agents", "total_agents")
 MAX_AGENT_RESULT_CHARS = 32_000
 MAX_AGENT_RESULTS_CHARS = 128_000
 MAX_AGENT_RESULTS = 32
+#: A time account past this (some forty participants) keeps its phases and totals only.
+MAX_TIMING_CHARS = 24_000
 #: What a dashboard retry re-runs (``options["scope"]``): only the agents without
 #: a kept result, or every agent. A request without a scope runs every agent.
 RETRY_SCOPE_OPTION = "scope"
@@ -147,6 +149,7 @@ CREATE TABLE IF NOT EXISTS runs (
     llm               TEXT,
     agent_results     TEXT,
     reusable_agents   TEXT,
+    timing            TEXT,
     status            TEXT NOT NULL,
     stage             TEXT,
     agents            TEXT,
@@ -389,12 +392,14 @@ class DashboardStore:
         # ``options``: operator choices for a retry (JSON): the model policy and the scope.
         # ``agent_results``/``reusable_agents``: a failed attempt's successful
         # agent results (JSON, bounded) and their ids (bounded_agent_results).
+        # ``timing``: where the time of the attempt went (timing.record, JSON).
         for table, column in (
             ("runs", "request_id"),
             ("runs", "run_dir"),
             ("runs", "llm"),
             ("runs", "agent_results"),
             ("runs", "reusable_agents"),
+            ("runs", "timing"),
             ("retry_requests", "options"),
         ):
             DashboardStore._ensure_column(conn, table, column)
@@ -1211,6 +1216,39 @@ class DashboardStore:
                 tuple(values) + (run_id,),
             )
             self._emit(conn, "run_updated", run_id, run_event_payload(status, fields))
+
+    def set_run_timing(self, run_id: str, record: Dict[str, Any]) -> None:
+        """Keep an attempt's time account. No event: the attempt's next update, or its end, tells the pages."""
+        run_id = _require_text(run_id, "run_id")
+        encoded = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        if len(encoded) > MAX_TIMING_CHARS:
+            encoded = json.dumps({**record, "participants": [], "causes": [], "explained": ""}, sort_keys=True)
+        with self._write() as conn:
+            conn.execute("UPDATE runs SET timing = ? WHERE id = ?", (encoded, run_id))
+
+    def review_times(self, limit: int = 60) -> List[Dict[str, Any]]:
+        """``{"repo", "seconds", "size"}`` of the newest posted reviews, for timing.usual.
+
+        An attempt from before the time account counts from its first to its
+        last write, its size unknown, when an orchestrator led it: the reviews
+        before that worked another way.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT repo, timing, created_at, updated_at FROM runs"
+                " WHERE status = 'succeeded' AND (timing IS NOT NULL OR agents LIKE '%\"orchestrator\"%')"
+                " ORDER BY seq DESC LIMIT ?", (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        found = []
+        for row in rows:
+            kept = _decode_json(row["timing"])
+            if isinstance(kept, dict):
+                seconds, size = kept.get("total"), kept.get("size")
+            else:
+                seconds, size = _seconds_between(row["created_at"], row["updated_at"]), None
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0:
+                found.append({"repo": row["repo"], "seconds": float(seconds), "size": size})
+        return found
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -2086,6 +2124,7 @@ def _run_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "status": row["status"],
         "stage": row["stage"],
         "agents": _decode_json(row["agents"]),
+        "timing": _decode_json(row["timing"]),
         "review_url": row["review_url"],
         "error": row["error"],
         "successful_agents": row["successful_agents"],
@@ -2093,6 +2132,13 @@ def _run_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def _seconds_between(first: Any, last: Any) -> Optional[float]:
+    try:
+        return (dt.datetime.fromisoformat(str(last)) - dt.datetime.fromisoformat(str(first))).total_seconds()
+    except (TypeError, ValueError):
+        return None
 
 
 def _event_dict(row: sqlite3.Row) -> Dict[str, Any]:

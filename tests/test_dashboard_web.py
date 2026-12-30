@@ -432,6 +432,7 @@ class FakeDashboardStore:
             "retry_of": retry_of,
             # Ids of the agents whose results the attempt kept (the results stay in the store).
             "reusable_agents": [],
+            "timing": None,
         }
         self._runs[run["id"]] = run
         self._run_order.append(run["id"])
@@ -1691,12 +1692,33 @@ class RunsApiTest(AppTestCase):
                 "llm",
                 "retry_of",
                 "reusable_agents",
+                "timing",
             },
         )
         body = json.dumps(payload)
         self.assertNotIn("workspace", body)
         self.assertNotIn("raw agent prompt text", body)
         self.assertNotIn("/Users/ci", body)
+
+    def test_the_time_account_is_reduced_to_known_phases_numbers_and_words(self) -> None:
+        client = self.make_client()
+        self.login(client)
+        self.store.force_run(timing={
+            "total": 1500.04, "queued": 480, "size": 40_000, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3, "samples": 9},
+            "phases": {"reviewers": 900, "made-up": 3, "reading": float("nan")},
+            "participants": [{"name": "security", "seconds": 600, "waited": -3, "calls": {"diff": 2, "search": 3}, "model": "m"}, "?"],
+            "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
+        })
+        found = client.get("/api/runs").json()["runs"][0]["timing"]
+        self.assertEqual(found, {
+            "total": 1500.0, "queued": 480.0, "usual": {"low": 1.0, "middle": 2.0, "high": 3.0},
+            "phases": [{"id": "reviewers", "label": "Reviewers at work", "seconds": 900.0}],
+            "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5}],
+            "explained": found["explained"], "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
+        })
+        self.assertNotIn("/Users/ci", found["explained"])
+        self.store.force_run(timing={"total": "long"})
+        self.assertIn(None, [run["timing"] for run in client.get("/api/runs").json()["runs"]])
 
     def test_agent_entries_are_reduced_to_id_status_summary(self) -> None:
         client = self.make_client()
