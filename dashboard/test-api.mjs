@@ -23,6 +23,13 @@ function recorder(handler) {
 }
 
 describe('request construction', () => {
+  it('reads one attempt anew each time, whatever is on its way', async () => {
+    const { calls, fetchImpl } = recorder(() => jsonResponse(200, {}));
+    const api = new ApiClient({ fetchImpl });
+    await Promise.all([api.run('r1'), api.run('r1')]);
+    assert.equal(calls.length, 2, 'the first may have been read before the event the second is for');
+  });
+
   it('marks review-limits writes as taking the answer as an acknowledgement', async () => {
     const { calls, fetchImpl } = recorder(() => jsonResponse(200, {}));
     const api = new ApiClient({ fetchImpl });

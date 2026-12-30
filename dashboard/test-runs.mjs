@@ -230,6 +230,13 @@ describe('events applied to runs', () => {
     assert.equal('stage' in change.patch, false);
   });
 
+  it('leaves the time of the last change alone when only the time account came', () => {
+    const { patch } = runChangeFromEvent({
+      kind: 'run_updated', run_id: 'run-1', created_at: '2026-09-11T08:05:00+00:00', payload: { status: 'failed', timing: {}, updated_at: '2026-09-11T08:00:00+00:00' },
+    });
+    assert.equal(patch.updated_at, '2026-09-11T08:00:00+00:00');
+  });
+
   it('carries the llm record on run_updated so the header fills in live', () => {
     const llm = { policy: { model: 'grok-4.6', effort: 'xhigh', fallback_models: [], source: 'dashboard' }, totals: { input_tokens: 5, output_tokens: 1, models_used: ['grok-4.6'] } };
     const change = runChangeFromEvent({

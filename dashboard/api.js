@@ -103,12 +103,12 @@ export class ApiClient {
     return this.request('/api/notifications', { method: 'GET' });
   }
 
-  putNotifications(login, fields) {
-    return this.request(`/api/notifications/${encodeURIComponent(login)}`, { method: 'PUT', body: fields, csrf: true });
+  putNotifications(id, choice) {
+    return this.request(`/api/notifications/${id}`, { method: 'PUT', body: choice, csrf: true });
   }
 
-  testNotification(login) {
-    return this.request(`/api/notifications/${encodeURIComponent(login)}/test`, { method: 'POST', csrf: true });
+  testNotification(id) {
+    return this.request(`/api/notifications/${id}/test`, { method: 'POST', body: {}, csrf: true });
   }
 
   async me() {
@@ -137,8 +137,9 @@ export class ApiClient {
     return this.get(`/api/runs?${params.toString()}`);
   }
 
+  /** Not deduplicated: an answer that is on its way already may be older than the event this read is for. */
   run(runId) {
-    return this.get(`/api/runs/${encodeURIComponent(runId)}`);
+    return this.request(`/api/runs/${encodeURIComponent(runId)}`);
   }
 
   retries({ limit = DEFAULT_PAGE, offset = 0 } = {}) {

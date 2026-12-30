@@ -142,7 +142,7 @@ class Review(unittest.TestCase):
             config_path = root / "config" / "reviewer.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             pr = {"number": 3, "head": {"sha": head, "ref": "feature"}, "base": {"sha": base, "ref": "main"}, "title": "t", "body": "",
-                  "user": {"login": "x"}, "html_url": "https://github.invalid/pr/3"}
+                  "user": {"login": "x", "id": 5002}, "html_url": "https://github.invalid/pr/3"}
             self.client.pr = pr
             if reuse is not None:
                 reuse = reuse(head, base)

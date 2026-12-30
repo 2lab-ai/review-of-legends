@@ -25,6 +25,7 @@ transactions and concurrency of the store itself are tests/test_dashboard_store.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -97,7 +98,11 @@ class FakeStore:
     def verified_addresses(self):
         return []
 
-    def claim_notice(self, now, max_age):
+    @contextlib.contextmanager
+    def turn_to_send(self):
+        yield True
+
+    def claim_notice(self, now, max_age, channels):
         return None
 
     def close_interrupted_notices(self):

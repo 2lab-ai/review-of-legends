@@ -190,7 +190,7 @@ class ReviewSession:
                 reader.reset()
 
         token = self._server.add(review_mcp.Endpoint(
-            definitions, self._traced(orchestrator.ID, self.call), begins, meter.heard))
+            definitions, self._traced(orchestrator.ID, self.call), begins, meter.heard, accepted=lambda: self.report is not None))
         return Connection(self._server.client_config(token), token, reader)
 
     def _traced(self, who: str, call: Callable[[Any, Any], Tuple[str, bool]]) -> Callable[[Any, Any], Tuple[str, bool]]:
@@ -551,12 +551,12 @@ class ReviewSession:
             explained, unclear = timing.check(args, self.measured())
             if explained.text or explained.causes:
                 self.explained = explained
-            if problems and unclear and not self._told_time:
-                self._told_time = True
-                problems = unclear + problems  # first: only so many are shown
             # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
             if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):
                 self.repairs += 1
+                if unclear and not self._told_time:
+                    self._told_time = True
+                    problems = unclear + problems  # first: only so many are shown
                 return orchestrator.repair_message(problems), True
             if problems:
                 self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])

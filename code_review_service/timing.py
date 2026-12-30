@@ -62,7 +62,7 @@ AS_LONG = 0.9
 MAX_EXPLAINED_CHARS = 900
 MAX_CAUSES = 5
 MAX_CAUSE_CHARS = 300
-MAX_PARTICIPANTS = 24
+MAX_PARTICIPANTS = 40
 BAR = 20
 
 #: Fewer past reviews than this say nothing about the next one.
@@ -235,6 +235,7 @@ def record(
         "total": _round(timeline.total()),
         "phases": {phase: _round(seconds) for phase, seconds in timeline.phases().items()},
         "participants": people[:MAX_PARTICIPANTS],
+        "unlisted": max(len(people) - MAX_PARTICIPANTS, 0),
         "waited_for": list(dict.fromkeys(waited_for)),
         "size": size,
         "files": files,
@@ -463,7 +464,7 @@ def section(measured: Mapping[str, Any], explained: Explanation, plain: Callable
 def everybody(measured: Mapping[str, Any]) -> List[str]:
     """The lines that follow ``section``, folded: every participant with its time, tool calls and tokens."""
     lines = [
-        "<details>", "<summary>Every participant: time, tool calls and tokens</summary>", "",
+        "<details>", "<summary>The participants: time, tool calls and tokens</summary>", "",
         "| Who | Time | With the model | Opening code | Waited for a slot | Tool calls | Tokens | Model |",
         "|---|---|---|---|---|---|---|---|",
     ]
@@ -474,6 +475,8 @@ def everybody(measured: Mapping[str, Any]) -> List[str]:
             f"| {item['name']} | {span(item['seconds'])}{others} | {span(item['model_seconds'])} | {span(item['tools'])} "
             f"| {span(item['waited']) if item['waited'] >= 1 else '—'} | {sum(item['calls'].values())} "
             f"| {_tokens(item) or '—'} | {('`' + item['model'] + '`') if item['model'] else '—'}{attempts} |")
+    if measured.get("unlisted"):
+        lines += ["", f"{measured['unlisted']} more took part; these are the ones that took the longest."]
     return lines + ["", "</details>"]
 
 
@@ -568,7 +571,7 @@ _WORDS = {
         "unknown": "예상 완료 시각은 아직 말할 수 없습니다. 참고할 지난 리뷰가 부족합니다.",
         "late": "평소보다 오래 걸리고 있습니다.", "working": "지금 일하는 중: {names}.", "since": "{name} ({span}째)",
         "queued": "대기 중", "place": "앞에 {ahead}건이 기다리고 있습니다", "next": "다음 차례입니다", "running": "지금 {running}건을 리뷰하고 있습니다",
-        "start": "예상 시작", "about": "{time}쯤", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다. 초안으로 바꾸면 대기열에서 빠집니다.",
+        "start": "예상 시작", "about": "{time}쯤", "as_of": "{time} 기준입니다.", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다.",
         "broken": "커밋 `{head}`의 리뷰가 끝나기 전에 중단되었습니다. 게시된 리뷰는 없습니다.",
         "again": "{time} 이후에 자동으로 다시 시도합니다. 새 커밋을 올리면 바로 리뷰합니다.",
         "stopped": "이 커밋은 더 이상 자동으로 다시 시도하지 않습니다. 새 커밋을 올리면 리뷰합니다.",
@@ -580,7 +583,7 @@ _WORDS = {
         "unknown": "When it will finish cannot be said yet: there are too few past reviews to go by.",
         "late": "This is taking longer than usual.", "working": "At work now: {names}.", "since": "{name} (for {span})",
         "queued": "Queued", "place": "{ahead} ahead of this one", "next": "this one is next", "running": "{running} under review now",
-        "start": "Expected to start", "about": "about {time}", "becomes": "Once the review starts, this comment shows its progress. A draft leaves the queue.",
+        "start": "Expected to start", "about": "about {time}", "as_of": "As of {time}.", "becomes": "Once the review starts, this comment shows its progress.",
         "broken": "The review of commit `{head}` broke off before it was finished. No review was posted.",
         "again": "It is tried again automatically, not before {time}. A new push is reviewed right away.",
         "stopped": "This commit is not tried again automatically. A new push is reviewed as usual.",
@@ -621,13 +624,15 @@ def schedule_lines(
     return lines + [say["basis"].format(samples=expected.samples, range=spans(expected.low, expected.high, language))]
 
 
-def queue_lines(language: str, ahead: int, running: int, start: Optional[dt.datetime], where: dt.tzinfo) -> List[str]:
-    """The place of a pull request that waits, and when its review should start."""
+def queue_lines(
+    language: str, now: dt.datetime, ahead: int, running: int, start: Optional[dt.datetime], where: dt.tzinfo,
+) -> List[str]:
+    """The place of a pull request that waits, and when its review should start, as it stands ``now``."""
     say = words(language)
     parts = [f"**{say['queued']}**", say["place"].format(ahead=ahead) if ahead else say["next"], say["running"].format(running=running)]
     if start is not None:
         parts.append(f"**{say['start']}** " + say["about"].format(time=clock(start, where)))
-    return [" · ".join(parts), "", say["becomes"]]
+    return [" · ".join(parts), "", f"{say['as_of'].format(time=clock(now, where))} {say['becomes']}"]
 
 
 def broken_lines(language: str, head: str, again: str, link: str = "") -> List[str]:

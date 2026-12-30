@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from . import orchestrator
 from . import review_limits
@@ -166,6 +167,8 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_repo ON runs (repo, seq);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, seq);
+-- review_times: a repository's own, whatever the case of its name.
+CREATE INDEX IF NOT EXISTS idx_runs_repo_status ON runs (repo COLLATE NOCASE, status, seq);
 
 CREATE TABLE IF NOT EXISTS events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -226,34 +229,36 @@ CREATE TABLE IF NOT EXISTS contributor_identities (
     comment_url   TEXT NOT NULL DEFAULT ''
 );
 
+-- Both by GitHub's number of the account: a login can change hands.
 CREATE TABLE IF NOT EXISTS notify_people (
-    login         TEXT PRIMARY KEY,
-    display_login TEXT NOT NULL,
-    user_id       INTEGER NOT NULL DEFAULT 0,
+    user_id       INTEGER PRIMARY KEY,
+    login         TEXT NOT NULL,
     channels      TEXT,
     channels_at   REAL NOT NULL DEFAULT 0,
+    channels_by   TEXT NOT NULL DEFAULT '',
     events        TEXT,
-    events_at     REAL NOT NULL DEFAULT 0
+    events_at     REAL NOT NULL DEFAULT 0,
+    events_by     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS notices (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id       TEXT NOT NULL,
+    user_id      INTEGER NOT NULL,
     login        TEXT NOT NULL,
-    user_id      INTEGER NOT NULL DEFAULT 0,
     event        TEXT NOT NULL,
     channel      TEXT NOT NULL,
     repo         TEXT NOT NULL,
     pr           INTEGER NOT NULL,
     text         TEXT NOT NULL,
-    check_access INTEGER NOT NULL DEFAULT 0,
+    private      INTEGER NOT NULL DEFAULT 1,
     status       TEXT NOT NULL,
     attempts     INTEGER NOT NULL DEFAULT 0,
     due_at       REAL NOT NULL DEFAULT 0,
     queued_at    REAL NOT NULL,
     error        TEXT NOT NULL DEFAULT '',
     updated_at   TEXT NOT NULL,
-    UNIQUE (run_id, login, event, channel)
+    UNIQUE (run_id, user_id, event, channel)
 );
 CREATE INDEX IF NOT EXISTS idx_notices_status ON notices (status, due_at);
 
@@ -1264,7 +1269,8 @@ class DashboardStore:
                 raise ValueError("unknown run: %s" % run_id)
             conn.execute("UPDATE runs SET timing = ? WHERE id = ?", (encoded, run_id))
             self._emit(conn, "run_updated", run_id, {
-                "status": row["status"], "timing": self._timing_for_event(record, self.max_json_chars - 200)})
+                # The attempt itself did not change: its time of the last change stays.
+                "status": row["status"], "updated_at": row["updated_at"], "timing": self._timing_for_event(record, self.max_json_chars - 200)})
 
     @staticmethod
     def _timing_for_event(record: Dict[str, Any], limit: int) -> Dict[str, Any]:
@@ -1283,10 +1289,11 @@ class DashboardStore:
                 break
         return fitted
 
-    def review_times(self, repo: str = "", limit: int = 60) -> List[Dict[str, Any]]:
-        """``{"repo", "seconds", "size"}`` of the newest posted reviews, for timing.usual.
+    def review_times(self, repo: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        """``{"repo", "seconds", "size"}`` of the ``limit`` newest posted reviews, for timing.usual.
 
         ``repo``'s own newest ones are among them however busy the others are.
+        Newest is by when they were begun; older ones say little about today.
         An attempt from before the time account counts from its first to its last
         write, when an orchestrator led it: the reviews before that worked
         another way. One whose account was never finished is left out: its last
@@ -1776,11 +1783,15 @@ class DashboardStore:
             return None if row is None else dict(row)
 
     def verified_addresses(self) -> List[Dict[str, Any]]:
-        """``{"login", "email", "user_id"}`` of every GitHub account bound to an address its owner signed in with."""
+        """``{"login", "email", "user_id"}`` of every GitHub account bound to an address its owner signed in with.
+
+        An account that was linked again under a new name counts with its newest
+        address; one linked before its number was kept has to be linked again.
+        """
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT display_login AS login, email, user_id FROM contributor_identities ORDER BY login").fetchall()
-        return [dict(row) for row in rows]
+                "SELECT display_login AS login, email, user_id FROM contributor_identities WHERE user_id > 0 ORDER BY verified_at, login").fetchall()
+        return list({row["user_id"]: dict(row) for row in rows}.values())
 
     # ------------------------------------------------- notifications (notify.py)
     # ``notify_people``: what the holder of a GitHub account chose, checked by the caller
@@ -1790,69 +1801,82 @@ class DashboardStore:
 
     def notify_people(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM notify_people ORDER BY login").fetchall()
+            rows = conn.execute("SELECT * FROM notify_people ORDER BY user_id").fetchall()
         return [_person_dict(row) for row in rows]
 
-    def set_notify_choice(self, login: str, fields: Dict[str, Any], user_id: int = 0, at: Optional[float] = None) -> bool:
+    def set_notify_choice(self, user_id: int, login: str, fields: Dict[str, Any], at: Optional[float] = None, source: str = "~") -> bool:
         """Save ``channels`` and/or ``events``; False when a newer choice of the same person stands.
 
         ``at`` is when they said it, in seconds (a comment's time at GitHub; now for
-        the dashboard). Each field keeps its own, so a comment that is read late
-        or once more undoes nothing newer. An account that took over the login
-        starts without the choices of the one before.
+        the dashboard), and ``source`` which comment that was: GitHub's times are
+        whole seconds, and two comments of one second have to end the same way in
+        whatever order they are read. Each field keeps its own, so a comment that is
+        read late or once more undoes nothing newer.
         """
-        display = _require_login(login)
+        display, user_id = _require_login(login), _require_pr(user_id)
         if not fields or set(fields) - {"channels", "events"}:
             raise ValueError("channels and events can be saved, not %s" % ", ".join(sorted(fields)))
-        at = time.time() if at is None else float(at)
-        user_id = int(user_id or 0)
+        said = (time.time() if at is None else float(at), source)
         with self._write() as conn:
-            row = conn.execute("SELECT * FROM notify_people WHERE login = ?", (display.lower(),)).fetchone()
-            if row is not None and user_id and row["user_id"] and row["user_id"] != user_id:
-                conn.execute("DELETE FROM notify_people WHERE login = ?", (display.lower(),))
-                row = None
+            row = conn.execute("SELECT * FROM notify_people WHERE user_id = ?", (user_id,)).fetchone()
             if row is None:
-                count = conn.execute("SELECT COUNT(*) AS n FROM notify_people").fetchone()["n"]
-                if count >= MAX_NOTIFY_PEOPLE:
-                    raise ValueError("no more than %d people can have notification settings" % MAX_NOTIFY_PEOPLE)
-                conn.execute("INSERT INTO notify_people (login, display_login) VALUES (?, ?)", (display.lower(), display))
-            newer = {key: value for key, value in fields.items() if row is None or at >= row[key + "_at"]}
+                # Anybody who may comment can save a setting. Full, it lets go of the oldest one of
+                # somebody no message goes to: an account nobody has linked to an address.
+                conn.execute(
+                    "DELETE FROM notify_people WHERE (SELECT COUNT(*) FROM notify_people) >= ? AND user_id = (SELECT user_id FROM notify_people"
+                    " WHERE user_id NOT IN (SELECT user_id FROM contributor_identities) ORDER BY MAX(channels_at, events_at) LIMIT 1)",
+                    (MAX_NOTIFY_PEOPLE,))
+                conn.execute("INSERT INTO notify_people (user_id, login) VALUES (?, ?)", (user_id, display))
+            newer = {key: value for key, value in fields.items() if row is None or said >= (row[key + "_at"], row[key + "_by"])}
             for key, value in newer.items():
                 conn.execute(
-                    "UPDATE notify_people SET %s = ?, %s_at = ?, display_login = ?, user_id = MAX(user_id, ?) WHERE login = ?" % (key, key),
-                    (None if value is None else json.dumps(value), at, display, user_id, display.lower()))
+                    "UPDATE notify_people SET %s = ?, %s_at = ?, %s_by = ?, login = ? WHERE user_id = ?" % (key, key, key),
+                    (None if value is None else json.dumps(value), *said, display, user_id))
             return bool(newer)
 
+    @contextlib.contextmanager
+    def turn_to_send(self) -> Iterator[bool]:
+        """Whether this process may send now. The daemon and a ``once`` share the outbox; one of them sends at a time."""
+        fd = os.open("%s.sending" % self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+            else:
+                yield True
+        finally:
+            os.close(fd)  # which lets go of it, also when the process ends in between
+
     def add_notice(
-        self, run_id: str, login: str, event: str, channel: str, repo: str, pr: int, text: str, user_id: int = 0,
-        check_access: bool = False,
+        self, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str, private: bool = True,
     ) -> bool:
         """Put one message into the outbox; False when this attempt already has it.
 
-        ``check_access``: before it is sent, make sure that this person can read ``repo``.
+        ``private``: not everybody can read ``repo``, so before it is sent somebody makes sure that this account can.
         """
         with self._write() as conn:
-            return self._add_notice(conn, run_id, login, event, channel, repo, pr, text, user_id, check_access)
+            return self._add_notice(conn, run_id, user_id, login, event, channel, repo, pr, text, private)
 
-    def add_test_notice(self, login: str, channel: str, text: str, user_id: int, pause: float) -> bool:
+    def add_test_notice(self, user_id: int, login: str, channel: str, text: str, pause: float) -> bool:
         """A test message, unless one is waiting or was asked for within ``pause`` seconds."""
         with self._write() as conn:
             recent = conn.execute(
-                "SELECT 1 FROM notices WHERE login = ? COLLATE NOCASE AND run_id LIKE 'test-%'"
-                " AND (status IN ('queued', 'sending') OR queued_at > ?)", (_require_login(login), time.time() - pause)).fetchone()
+                "SELECT 1 FROM notices WHERE user_id = ? AND run_id LIKE 'test-%' AND (status IN ('queued', 'sending') OR queued_at > ?)",
+                (int(user_id), time.time() - pause)).fetchone()
             return recent is None and self._add_notice(
-                conn, "test-" + uuid.uuid4().hex, login, "test", channel, "test", 1, text, user_id, False)
+                conn, "test-" + uuid.uuid4().hex, user_id, login, "test", channel, "test", 1, text, False)
 
     def _add_notice(
-        self, conn: sqlite3.Connection, run_id: str, login: str, event: str, channel: str, repo: str, pr: int, text: str,
-        user_id: int, check_access: bool,
+        self, conn: sqlite3.Connection, run_id: str, user_id: int, login: str, event: str, channel: str, repo: str, pr: int, text: str,
+        private: bool,
     ) -> bool:
         added = conn.execute(
-            "INSERT INTO notices (run_id, login, user_id, event, channel, repo, pr, text, check_access, status, queued_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, login, event, channel) DO NOTHING",
-            (_require_text(run_id, "run_id"), _require_login(login), int(user_id or 0), _require_text(event, "event"),
+            "INSERT INTO notices (run_id, user_id, login, event, channel, repo, pr, text, private, status, queued_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, user_id, event, channel) DO NOTHING",
+            (_require_text(run_id, "run_id"), _require_pr(user_id), _require_login(login), _require_text(event, "event"),
              _require_text(channel, "channel"), _require_text(repo, "repo"), _require_pr(pr), self._bounded_text(text),
-             1 if check_access else 0, time.time(), _now()),
+             1 if private else 0, time.time(), _now()),
         ).rowcount > 0
         conn.execute(
             "DELETE FROM notices WHERE status NOT IN ('queued', 'sending')"
@@ -1864,40 +1888,50 @@ class DashboardStore:
             row = self._run_row(conn, run_id)
         return row is not None and row["status"] in TERMINAL_RUN_STATUSES
 
-    def claim_notice(self, now: float, max_age: float) -> Optional[Dict[str, Any]]:
-        """The oldest message that is due, marked as being sent; one older than ``max_age`` seconds expires unsent."""
+    def has_newer_result(self, notice: Mapping[str, Any]) -> bool:
+        """Whether a later review of the same pull request has a result for the same person on the same channel."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM notices WHERE id > ? AND user_id = ? AND channel = ? AND repo = ? COLLATE NOCASE AND pr = ?"
+                " AND event IN ('done', 'failed') AND status NOT IN ('dropped', 'expired') LIMIT 1",
+                (notice["id"], notice["user_id"], notice["channel"], notice["repo"], notice["pr"])).fetchone() is not None
+
+    def claim_notice(self, now: float, max_age: float, channels: Sequence[str]) -> Optional[Dict[str, Any]]:
+        """The oldest message for one of ``channels`` that is due, marked as being sent; one older than ``max_age`` seconds expires unsent."""
         with self._write() as conn:
             conn.execute(
                 "UPDATE notices SET status = 'expired', updated_at = ? WHERE status = 'queued' AND queued_at < ?", (_now(), now - max_age))
             row = conn.execute(
-                "SELECT id FROM notices WHERE status = 'queued' AND due_at <= ? ORDER BY id LIMIT 1", (now,)).fetchone()
+                "SELECT id FROM notices WHERE status = 'queued' AND due_at <= ? AND channel IN (%s) ORDER BY id LIMIT 1"
+                % ", ".join("?" * len(channels)), (now, *channels)).fetchone()
             if row is None:
                 return None
             conn.execute("UPDATE notices SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE id = ?", (_now(), row["id"]))
             return dict(conn.execute("SELECT * FROM notices WHERE id = ?", (row["id"],)).fetchone())
 
-    def finish_notice(self, notice_id: int, status: str, error: str = "", due_at: Optional[float] = None) -> None:
+    def finish_notice(self, notice_id: int, status: str, error: str = "", due_at: float = 0.0, counts: bool = True) -> None:
+        """What became of a message. ``counts`` False: the channel asked to wait, and this was no try of its own."""
         if status not in ("sent", "failed", "unknown", "dropped", "queued"):
             raise ValueError("unknown notice status %r" % (status,))
         with self._write() as conn:
             conn.execute(
-                "UPDATE notices SET status = ?, error = ?, due_at = ?, updated_at = ? WHERE id = ? AND status = 'sending'",
-                (status, self._bounded_text(error) or "", float(due_at or 0), _now(), int(notice_id)))
+                "UPDATE notices SET status = ?, error = ?, due_at = ?, attempts = attempts - ?, updated_at = ? WHERE id = ? AND status = 'sending'",
+                (status, self._bounded_text(error) or "", float(due_at), 0 if counts else 1, _now(), int(notice_id)))
 
     def close_interrupted_notices(self) -> int:
-        """At start: what was being sent when the last daemon stopped may have arrived, so it is not sent again."""
+        """What was being sent when its sender stopped may have arrived, so it is not sent again. For who has the turn now."""
         with self._write() as conn:
             return conn.execute(
                 "UPDATE notices SET status = 'unknown', error = 'the service stopped while it was being sent', updated_at = ?"
                 " WHERE status = 'sending'", (_now(),)).rowcount
 
-    def last_notices(self) -> Dict[str, Dict[str, Any]]:
-        """The newest message per login (lower case), without its text."""
+    def last_notices(self) -> Dict[int, Dict[str, Any]]:
+        """The newest message per account, without its text."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT login, event, channel, repo, pr, status, error, updated_at FROM notices"
-                " WHERE id IN (SELECT MAX(id) FROM notices GROUP BY LOWER(login))").fetchall()
-        return {str(row["login"]).lower(): dict(row) for row in rows}
+                "SELECT user_id, event, channel, repo, pr, status, error, updated_at FROM notices"
+                " WHERE id IN (SELECT MAX(id) FROM notices GROUP BY user_id)").fetchall()
+        return {row["user_id"]: dict(row) for row in rows}
 
     def record_pledge(
         self, repo: str, pr: int, login: str, user_id: int, comment_url: str, pledge_sha: str,

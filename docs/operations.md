@@ -86,8 +86,8 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   `required` status carries the same range, so the merge box shows it too, and so does the dashboard.
 - **While it waits.** A pull request that has waited 45 seconds for a free slot gets the same comment
   with its place in the queue and, when every running review has an estimate, the time it should start.
-  It is written again when that changes, at most every three minutes for one pull request and three
-  times in one watch. The slots are shared by all repositories of the service, so the comment counts reviews of
+  It says when it was written and is not updated while the queue moves: once for each commit, until the
+  review starts and takes the comment over. The slots are shared by all repositories of the service, so the comment counts reviews of
   other repositories too, as a number only: neither their names nor their pull requests. Turn the comment off
   (`progress_comment.enabled`) where even that number must not be seen.
 - **When it breaks off.** An attempt that ends without a review and without a word of its own (GitHub away,
@@ -339,13 +339,14 @@ with the time, the tool calls and the tokens of the orchestrator and of every re
 - The orchestrator reads them while it works (tool `review_metrics`), its own among them, and explains
   them in its report. In a review of ten minutes or more its explanation has to name the phase or the
   reviewer that took the longest. If it does not, its report is accepted as it is and it is asked once
-  for the explanation alone, with the numbers; the review is posted whatever comes of that.
+  for the explanation alone, with the numbers. That gets two minutes, and the review is posted whatever
+  comes of it.
 - What happens after the report (the executive summary, the post) cannot be in that explanation. When it
   took the longest, the section says so itself.
 - The tokens are those of every model a run used, one that failed before the fallback answered among them.
 - The section gives way when a review is close to GitHub's size limit: first the table, then the rest.
-- *Usual* is the range of the 15 posted reviews of the most similar size, the same repository first,
-  without the fastest and the slowest fifth. With fewer than five there is none. Reviews of all
+- *Usual* is the range of the 15 posted reviews of the most similar size among the newest 200 of the
+  service and the newest 200 of the repository, the same repository first, without the fastest and the slowest fifth. With fewer than five there is none. Reviews of all
   repositories of the service count, so the range on a public pull request may come from private ones:
   lengths only, never a name. It is on the comment, on the `required` status and in the review.
 
@@ -1605,13 +1606,17 @@ how everybody is told and what became of the last message, without the addresses
 
 **Whose pull request it is.** The author's. When a bot account opened it: the assignees and the
 co-authors of the commits under review, else the people `bot_authors` names for that bot. An address in a
-`Co-Authored-By` line is no proof of anything. It counts only when it belongs to a person known here, and
-unless the repository is public, only when GitHub says that this person can read it.
+`Co-Authored-By` trailer is no proof of anything. It counts only when it belongs to a person known here.
+
+**Who may read it.** Before a Slack message about a repository that is not public goes out, the service asks
+GitHub whether this account can read the repository now. Somebody who lost their access while the review
+ran gets nothing, and nobody else is told in their place.
 
 **How a Slack account is found.** By the address the person signed in to the dashboard with, once it is
-linked to their GitHub login with a one-time code (`#contributor`, then `@review-of-legends verify <code>`),
-or by what `people` in the config says about them. The link holds for the GitHub account, not for its
-name: somebody who takes over a login gets none of its messages.
+linked to their GitHub account with a one-time code (`#contributor`, then `@review-of-legends verify <code>`),
+or by what `people` in the config says about them. Everything here belongs to the number GitHub gives an
+account, not to its name: somebody who takes over a login gets none of its messages, choices or history. An
+account linked before the service kept that number has to be linked once more.
 
 **Setting up Slack.** Create a Slack app with a bot user and the bot scopes `chat:write`,
 `users:read` and `users:read.email`, install it to the workspace, and save its bot token (`xoxb-...`)
@@ -1631,19 +1636,25 @@ Then name the file in `config/reviewer.json`; the daemon reads both again by its
 `notifications` in `config/reviewer.json` (absent: on, without Slack):
 
 - `enabled` (default `true`).
-- `slack.token_file` — relative to the config file. A file other accounts can read is not used. A UI diff in
-  the sandbox cannot read it.
-- `people` — `[{"github", "emails", "slack", "channels", "events"}]`, all but `github` optional: where to reach
+- `slack.token_file` — relative to the config file itself, also when that is reached through a link. A file
+  other accounts can read is not used, nor is a link: replace the file to change the token. A UI diff in the
+  sandbox cannot read it.
+- `people` — `[{"github", "id", "emails", "slack", "channels", "events"}]`, all but `github` and `id` optional.
+  `id` is the number of the account: `gh api users/<login> --jq .id`. They say where to reach
   somebody who has not linked their account, and what they get until they choose themselves. `emails` are the
   person's own: whoever signs in to the dashboard with one can choose for this account.
-- `bot_authors` — `{"<bot login>": ["<github login>", ...]}`, the last resort described above.
+- `bot_authors` — `{"<bot login>": ["<github login>", ...]}`, the last resort described above; each of them is
+  listed in `people`.
 
 **Delivery.** A message is stored with the attempt and sent by a thread of the daemon (`once` sends its own
 after the cycle), at most once per attempt, person, event and channel, also across a restart: one whose
 outcome is unknown is not sent again. Right before it goes out, everything is asked again: whether the
-person still wants it, on that channel, and for a start message whether the review still runs. When Slack or
-GitHub ask to wait or cannot be reached it is tried up to five times; after six hours it is dropped as old
-news. Sending never delays or fails a review. This needs the dashboard store (`dashboard.enabled`).
+person still wants it, on that channel, whether a newer review of the pull request has a result already, and
+for a start message whether the review still runs. When Slack or GitHub ask to wait, that channel rests for
+as long as they said. What could not be sent for another reason is tried up to five times. After six hours a
+message is dropped as old news. At most three mentions are written in one round, so that the reviews keep their
+share of GitHub's limits, and none begins while the service is paused. Sending never delays or fails a review.
+This needs the dashboard store (`dashboard.enabled`).
 
 ## Contributor gate
 

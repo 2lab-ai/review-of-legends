@@ -20,6 +20,7 @@ from code_review_service import orchestrator as orc
 from code_review_service import review_session, timing
 from code_review_service import service as svc
 from code_review_service.dashboard_store import MAX_TIMING_CHARS, DashboardStore
+from tests.fake_model import turns
 from tests.test_orchestrated_review import KEEP, LOST, Review, call, report
 
 
@@ -213,6 +214,14 @@ class InTheReviewTest(Review):
     TIME = {"time_explained": "The one reviewer followed <b>every</b> caller.",
             "time_causes": [{"who": "correctness", "why": "It read src/caller.py twice."}]}
 
+    #: What the orchestrator's model answers once its script is over; None: it says that it is done.
+    gone = None
+
+    def play(self, request):
+        if self.gone and request["messages"][0]["content"].startswith("You lead") and turns(request) >= len(self.lead):
+            return self.gone
+        return super().play(request)
+
     def test_the_orchestrator_reads_its_own_numbers_and_the_review_carries_its_words(self) -> None:
         seen = []
         self.lead = [
@@ -252,17 +261,37 @@ class InTheReviewTest(Review):
         self.assertEqual(self.status(), "failure")
 
     def test_a_report_is_not_lost_because_nobody_explains_its_time(self) -> None:
-        # Asked for the reason, the model only talks until its run fails, and the next one only wants to go on reviewing.
-        self.assertTrue(self.long([report([KEEP])]))
-        self.assertIn("P1 - Address rules are lost on save", self.comments[0]["body"])
-        self.assertIn("### How long this took, and why", self.body)
+        # Asked for the reason, the model only talks, or its provider is gone.
+        for self.gone, turns_taken in ((None, 4), ((503, {"type": "error", "error": {"type": "api_error", "message": "gone"}}), 3)):
+            with self.subTest(gone=self.gone):
+                self.lead_requests.clear()
+                self.model.requests.clear()
+                self.assertTrue(self.long([report([KEEP])]))
+                self.assertIn("P1 - Address rules are lost on save", self.comments[0]["body"])
+                self.assertIn("### How long this took, and why", self.body)
+                self.assertEqual(len(self.lead_requests), turns_taken, "one more turn, no reminder")
+                self.assertEqual({request["model"] for request in self.model.requests}, {"m-lead", "m-1"}, "and no other model starts over")
+                leads = [request for request in self.model.requests if request["messages"][0]["content"].startswith("You lead")]
+                self.assertEqual({request["model"] for request in leads}, {"m-lead"})
+                self.assertIn("Files read in full: 2/3", self.body)
 
-    def test_what_was_opened_for_the_report_still_counts_when_the_next_model_takes_over(self) -> None:
-        self.lead = [[("diff", {})], [report()]]
-        with mock.patch.object(timing, "LONG_SECONDS", 0):
-            self.assertTrue(self.review(required=()))
-        self.assertGreater(len({request["model"] for request in self.lead_requests}), 1, "the fallback took over")
-        self.assertIn("Files read in full: 2/3", self.body)
+    def test_a_report_handed_in_twice_at_once_is_still_asked_for_its_reason(self) -> None:
+        answers = []
+        self.assertTrue(self.long(
+            [report([KEEP]), report([KEEP])],
+            lambda request: (answers.extend(block["content"] for block in request["messages"][-1]["content"]), [report([], **self.TIME)])[1]))
+        self.assertIn("time_explained is missing", answers[0])
+        self.assertEqual(answers[1:], ["not called: the call before it was the last one"])
+        self.assertIn("The one reviewer followed", self.body)
+
+    def test_a_report_settled_by_the_rules_is_asked_too(self) -> None:
+        answers = []
+        with mock.patch.object(orc, "MAX_REPAIRS", 0):
+            self.assertTrue(self.long(
+                [report([KEEP, {**KEEP, "title": ""}])],
+                lambda request: (answers.append(request["messages"][-1]["content"][0]["content"]), [report([], **self.TIME)])[1]))
+        self.assertIn("The report is accepted and does not change any more", answers[0])
+        self.assertIn("The one reviewer followed", self.body)
 
     def test_after_the_report_nobody_else_is_called(self) -> None:
         answers = []
@@ -281,11 +310,16 @@ class InTheReviewTest(Review):
 
     def test_the_account_is_complete_before_github_is_asked_to_take_the_review(self) -> None:
         self.lead = [[("diff", {})], [call("correctness")], [report([KEEP], **self.TIME)]]
+        asked = []
+
+        def refuse(*args, **kwargs):
+            asked.append(dict(next(iter(self.store.runs.values()))["timing"]))
+            raise svc.ServiceError("422 refused")
+
         with mock.patch.object(svc, "try_update_progress_comment"), \
-             mock.patch("tests.test_orchestrated_review._Client.create_review", side_effect=svc.ServiceError("422 refused")), \
-             self.assertRaises(svc.ServiceError):
+             mock.patch("tests.test_orchestrated_review._Client.create_review", side_effect=refuse), self.assertRaises(svc.ServiceError):
             self.review()
-        kept = next(iter(self.store.runs.values()))["timing"]
+        (kept,) = asked
         self.assertEqual((kept["running"], kept["explained"]), (False, self.TIME["time_explained"]))
         self.assertIn("reviewers", kept["phases"])
 
@@ -360,10 +394,10 @@ class InTheReviewTest(Review):
 
     def test_words_about_the_time_call_nobody_and_link_nowhere(self) -> None:
         self.lead = [[("diff", {})], [call("correctness")], [report([KEEP], **{
-            **self.TIME, "time_explained": "Ask @someone at https://login.example/."})]]
+            **self.TIME, "time_explained": "Ask @someone at https://login.example/ or WWW.example.com."})]]
         self.assertTrue(self.review())
         told = self.body[self.body.index("### How long"):]
-        self.assertIn("Ask @\u200bsomeone at https:\u200b//login.example/.", told)
+        self.assertIn("Ask @\u200bsomeone at https:\u200b//login.example/ or WWW\u200b.example.com.", told)
 
     def test_a_body_that_is_nearly_full_gives_up_the_table_then_the_section(self) -> None:
         def body(summary: str) -> str:
@@ -372,7 +406,7 @@ class InTheReviewTest(Review):
                 {}, {"number": 1, "head": {"sha": "a" * 40}}, [{"agent": "tests", "summary": summary, "findings": []}], [], 0, "v1",
                 time_account=measured, time_explained=timing.Explanation("Why."))
 
-        self.assertIn("Every participant", body(""))
+        self.assertIn("The participants: time", body(""))
         measured = account()
         table, section = (len("\n".join(part)) for part in (timing.everybody(measured), timing.section(measured, timing.Explanation("Why."))))
         free = svc.MAX_REVIEW_BODY_CHARS - len(body(""))
@@ -384,6 +418,9 @@ class InTheReviewTest(Review):
         for text in (without_table, full):
             self.assertLessEqual(len(text), svc.MAX_REVIEW_BODY_CHARS)
             self.assertIn("Time: 25 min", text)
+        tight = body("x" * (free + table + section // 2 + svc.MAX_REVIEW_BODY_CHARS - len(full) + 1))
+        self.assertNotIn("Time: 25 min", tight, "a review that fit without the time still fits")
+        self.assertLessEqual(len(tight), svc.MAX_REVIEW_BODY_CHARS)
 
     def test_a_review_that_is_not_posted_keeps_its_time_account(self) -> None:
         self.reviewers["correctness"] = say_nothing = (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
@@ -391,6 +428,22 @@ class InTheReviewTest(Review):
         self.lead = [[("diff", {})], [call("correctness")], [report()], [report()], [report()]]
         self.assertFalse(self.review())
         self.assertIn("reviewers", self.run_row["timing"]["phases"])
+
+
+class TextTest(unittest.TestCase):
+    def test_a_table_that_is_cut_says_so(self) -> None:
+        meters = []
+        for number in range(timing.MAX_PARTICIPANTS + 2):
+            meters.append({**timing.Meter(f"r{number}").record(), "seconds": float(number)})
+        kept = timing.record(timing.Timeline(), meters)
+        self.assertEqual((len(kept["participants"]), kept["unlisted"]), (timing.MAX_PARTICIPANTS, 2))
+        self.assertIn("2 more took part; these are the ones that took the longest.", timing.everybody(kept))
+        self.assertNotIn("more took part", "\n".join(timing.everybody(timing.record(timing.Timeline(), meters[:3]))))
+
+    def test_no_reviewer_takes_the_name_of_another_part_of_the_review(self) -> None:
+        for name in ("orchestrator", "visual-outline", "executive-summary"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "is taken"):
+                svc.validate_orchestrator_config({"agents": [{"id": name}]})
 
 
 class KeptTest(unittest.TestCase):
@@ -427,6 +480,29 @@ class KeptTest(unittest.TestCase):
         timed = self.store.events_after(0)[-1]["payload"]["timing"]
         self.assertEqual((timed["cut"], timed["participants"], timed["total"], len(timed["explained"])), (True, [], 1500, 900))
         self.assertEqual(len(self.store.get_run(run)["timing"]["participants"]), 24)
+
+    def test_an_event_about_the_time_does_not_move_the_attempts_last_change(self) -> None:
+        run = self.posted("o/r")
+        with self.store._write() as conn:
+            conn.execute("UPDATE runs SET updated_at = '2026-01-01T00:20:00+00:00' WHERE id = ?", (run,))
+        self.store.set_run_timing(run, account())
+        self.assertEqual(self.store.events_after(0)[-1]["payload"]["updated_at"], "2026-01-01T00:20:00+00:00")
+
+    def test_an_account_that_could_not_be_kept_is_kept_with_the_result(self) -> None:
+        for end in (lambda recorder: recorder.succeeded(), lambda recorder: recorder.failed("no")):
+            recorder = dx.DashboardRecorder(self.store, logger=lambda message: None)
+            recorder.begin(repo="o/r", pr=1, head_sha="a" * 40)
+            with mock.patch.object(self.store, "set_run_timing", side_effect=RuntimeError("locked")):
+                recorder.timing(account())
+            self.assertIsNone(self.store.get_run(recorder.run_id)["timing"])
+            end(recorder)
+            self.assertEqual(self.store.get_run(recorder.run_id)["timing"]["total"], 1500)
+
+    def test_a_repositorys_own_are_found_by_an_index(self) -> None:
+        with self.store._connect() as conn:
+            plan = " ".join(row["detail"] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE status = 'succeeded' AND repo = ? COLLATE NOCASE ORDER BY seq DESC LIMIT 5", ("o/r",)))
+        self.assertIn("idx_runs_repo_status", plan)
 
     def test_a_quiet_repositorys_own_reviews_are_among_them(self) -> None:
         self.store.set_run_timing(self.posted("O/Quiet"), account())

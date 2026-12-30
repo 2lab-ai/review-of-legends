@@ -403,6 +403,7 @@ class DashboardRecorder:
         self.co_authors = ()  # type: Tuple[str, ...]
         self.last_stage = ""
         self.end_told = False
+        self._unsaved_timing = None  # type: Optional[Dict[str, Any]]
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -491,9 +492,11 @@ class DashboardRecorder:
         """Keep the time account of the attempt. Best effort: it is a record of the review, not a part of it."""
         if self._store is None or self.run_id is None:
             return
+        self._unsaved_timing = None
         try:
             self._store.set_run_timing(self.run_id, record)
         except Exception as exc:  # noqa: BLE001
+            self._unsaved_timing = record  # once more when the attempt has its result
             self._log("WARNING dashboard: keeping the time account failed: %r" % (exc,))
 
     def review_times(self, repo: str = "") -> List[Dict[str, Any]]:
@@ -616,9 +619,15 @@ class DashboardRecorder:
         if review_url:
             fields["review_url"] = _clip(review_url, 500)
         self._update("succeeded", **fields)
+        self._keep_unsaved_timing()
 
     def failed(self, error: Any, **fields: Any) -> None:
         self._update("failed", error=_clip(error), **fields)
+        self._keep_unsaved_timing()
+
+    def _keep_unsaved_timing(self) -> None:
+        if self._unsaved_timing is not None:
+            self.timing(self._unsaved_timing)
 
     def _update(self, status: str, required: bool = False, **fields: Any) -> None:
         if self._store is None or self.run_id is None:

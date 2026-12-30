@@ -1,24 +1,25 @@
 """Telling people about the review of their pull request, on the channel each of them chose.
 
-A *person* is a GitHub account with what is known about it. Where a message
-goes comes from the owner of the service (``notifications.people`` in the
-config) or from the address the account's holder proved on the dashboard
+A *person* is a GitHub account, known by its number at GitHub. Its login is only
+how it is called now: a name that changes hands takes nothing along. Where a
+message goes comes from the owner of the service (``notifications.people`` in
+the config) or from the address the account's holder proved on the dashboard
 (``contributor_identities``); nobody else can say it. What a person chooses,
 channels and events, is theirs alone: in the config as a default, saved in the
-store (``notify_people``) with a comment or on the dashboard. Both are bound to
-the account's number at GitHub, so a login that changes hands takes neither.
+store (``notify_people``) with a comment or on the dashboard.
 
 ``recipients`` finds whom a pull request belongs to. A bot account opens many
 of them for somebody, so for a bot author these are the assignees and the
 co-authors of the commits under review, else the people configured for that
 bot. An address in a commit is not proof of anything: it only counts when it
-belongs to a person known here, and in a private repository only when that
-person can read it.
+belongs to a person known here.
 
 ``tell`` puts one row per person, event and channel into the store's outbox and
 does no network call; ``Notifier`` sends them, each at most once: a row is
 marked as being sent before the request, and one whose outcome is unknown is
-never sent again. Whether it is still wanted is asked again right before.
+never sent again. Right before, everything is asked again: whether it is still
+wanted, whether a newer message has taken its place, and for a Slack message
+about a private repository whether GitHub lets this very account read it.
 Nothing in here may cost a review.
 
 Standard library only (macOS's stock Python 3.9).
@@ -28,16 +29,18 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import http.client
 import json
 import os
 import re
+import socket
 import stat
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import mentions, timing
 
@@ -55,7 +58,7 @@ SLACK_ID = re.compile(r"[UW][A-Z0-9]{5,20}")
 MAX_EMAILS = 5
 MAX_RECIPIENTS = 5
 MAX_CO_AUTHORS = 50
-_CO_AUTHOR = re.compile(r"^[ \t]*Co-Authored-By:[^<\n]*<([^<>\s]+)>[ \t]*$", re.IGNORECASE | re.MULTILINE)
+_CO_AUTHOR = re.compile(r"<([^<>\s]+)>[ \t]*$", re.MULTILINE)
 
 SLACK_API = "https://slack.com/api/"
 HTTP_SECONDS = 20.0
@@ -63,8 +66,10 @@ HTTP_SECONDS = 20.0
 NOTICE_MARKER = "<!-- review-of-legends-notice %s -->"
 MAX_ATTEMPTS = 5
 RETRY_SECONDS = 60.0
-#: How long to wait after GitHub refused a comment for its rate limit.
+#: How long to wait after GitHub refused a comment for its rate limit and did not say until when.
 GITHUB_LIMIT_SECONDS = 180.0
+#: Mentions written in one round: the reviews write with the same account.
+MENTIONS_PER_ROUND = 3
 #: News older than this is none: a daemon that was off all night does not send yesterday's.
 MAX_AGE_SECONDS = 6 * 3600.0
 #: How long a Slack account found for an address is taken for that address's.
@@ -75,12 +80,12 @@ TEST_PAUSE_SECONDS = 60.0
 
 @dataclasses.dataclass(frozen=True)
 class Person:
+    user_id: int  #: the account's number at GitHub
     login: str
     channels: Optional[Tuple[str, ...]] = None  # None: never chosen
     events: Optional[Tuple[str, ...]] = None
     slack_id: str = ""
     emails: Tuple[str, ...] = ()
-    user_id: int = 0  #: the account's number at GitHub; 0 when only the config names this person
 
     def wants(self, event: str) -> bool:
         return event == TEST or event in (DEFAULT_EVENTS if self.events is None else self.events)
@@ -90,13 +95,6 @@ class Person:
         if self.channels is not None:
             return self.channels
         return (SLACK,) if slack_ready and (self.slack_id or self.emails) else ()
-
-
-@dataclasses.dataclass(frozen=True)
-class Recipient:
-    person: Person
-    user_id: int = 0
-    inferred: bool = False  #: only an address in a commit names this person
 
 
 # ------------------------------------------------------------------- settings
@@ -123,11 +121,17 @@ def settings(config: Mapping[str, Any]) -> Dict[str, Any]:
     people = block.get("people") if block.get("people") is not None else []
     if not isinstance(people, list):
         raise ValueError("config.notifications.people must be a list")
+    checked = [_configured(item, number) for number, item in enumerate(people)]
+    listed = {person["login"].lower() for person in checked}
+    missing = sorted({login for logins in bots.values() for login in logins if login.lower() not in listed})
+    if missing:
+        raise ValueError(f"config.notifications.bot_authors names {', '.join(missing)}: list them in people, with the number of their account")
     return {
         "enabled": enabled,
         "token_file": str(slack.get("token_file") or ""),
-        "bot_authors": {str(bot).lower(): list(logins) for bot, logins in bots.items()},
-        "people": [_configured(item, number) for number, item in enumerate(people)],
+        "bot_authors": {str(bot).lower(): [person["user_id"] for person in checked if person["login"].lower() in {login.lower() for login in logins}]
+                        for bot, logins in bots.items()},
+        "people": checked,
     }
 
 
@@ -135,13 +139,19 @@ def _configured(item: Any, number: int) -> Dict[str, Any]:
     where = f"config.notifications.people[{number}]"
     if not isinstance(item, dict) or not isinstance(item.get("github"), str) or not LOGIN.fullmatch(item["github"]):
         raise ValueError(f"{where}.github must be a GitHub login")
+    if account_number(item.get("id")) == 0:
+        raise ValueError(f"{where}.id must be the number of the account {item['github']}: gh api users/{item['github']} --jq .id")
     try:
-        return {"login": item["github"], **check_fields({
+        return {"login": item["github"], "user_id": item["id"], **check_fields({
             "channels": item.get("channels"), "events": item.get("events"), "slack_id": item.get("slack") or "",
             "emails": item.get("emails") or [],
         })}
     except ValueError as exc:
         raise ValueError(f"{where}: {exc}") from exc
+
+
+def account_number(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def check_fields(fields: Mapping[str, Any]) -> Dict[str, Any]:
@@ -179,64 +189,49 @@ def check_choice(fields: Mapping[str, Any]) -> Dict[str, Any]:
     return check_fields(fields)
 
 
-def everyone(config: Mapping[str, Any], store: Any) -> Dict[str, Person]:
-    """Every person known here, by lower-case login. What a person chose replaces the config field by field."""
-    found: Dict[str, Dict[str, Any]] = {item["login"].lower(): {**item, "user_id": 0} for item in settings(config)["people"]}
+def everyone(config: Mapping[str, Any], store: Any) -> Dict[int, Person]:
+    """Every person known here, by account number. What a person chose replaces the config field by field."""
+    found: Dict[int, Dict[str, Any]] = {item["user_id"]: dict(item) for item in settings(config)["people"]}
     for proved in store.verified_addresses() if store is not None else []:
-        known = found.setdefault(str(proved["login"]).lower(), {"login": proved["login"], "emails": []})
+        known = found.setdefault(int(proved["user_id"]), {"emails": []})
         # First: the one address somebody showed to be theirs.
-        known["emails"] = list(dict.fromkeys([str(proved["email"]).lower(), *known["emails"]]))
-        known["user_id"] = int(proved.get("user_id") or 0)
+        known.update(login=proved["login"], emails=list(dict.fromkeys([str(proved["email"]).lower(), *known["emails"]])))
     for row in store.notify_people() if store is not None else []:
-        known = found.setdefault(str(row["login"]).lower(), {"login": row["display_login"], "emails": []})
-        chose, holds = int(row.get("user_id") or 0), int(known.get("user_id") or 0)
-        if chose and holds and chose != holds:
-            continue  # chosen by whoever had this login before
-        known["user_id"] = holds or chose
-        for key in ("channels", "events"):
-            if row.get(key) is not None:
-                known[key] = row[key]
-    return {login: Person(
-        str(item["login"]), None if item.get("channels") is None else tuple(item["channels"]),
-        None if item.get("events") is None else tuple(item["events"]), str(item.get("slack_id") or ""), tuple(item.get("emails") or ()),
-        int(item.get("user_id") or 0),
-    ) for login, item in found.items()}
-
-
-def holder(known: Mapping[str, Person], login: str, user_id: int = 0) -> Person:
-    """The person behind ``login``; a stranger when the account with that number is not the one known by it."""
-    person = known.get(login.lower())
-    if person is None or (user_id and person.user_id and person.user_id != user_id):
-        return Person(login)
-    return person
+        known = found.setdefault(int(row["user_id"]), {"login": row["login"], "emails": []})
+        known.update({key: row[key] for key in ("channels", "events") if row.get(key) is not None})
+    return {user_id: Person(
+        user_id, str(item["login"]), None if item.get("channels") is None else tuple(item["channels"]),
+        None if item.get("events") is None else tuple(item["events"]), str(item.get("slack_id") or ""), tuple(item["emails"]),
+    ) for user_id, item in found.items()}
 
 
 # ----------------------------------------------------------------- recipients
-def co_authors(messages: str) -> Tuple[str, ...]:
-    """The addresses in the ``Co-Authored-By`` lines of these commit messages."""
-    return tuple(dict.fromkeys(address.lower() for address in _CO_AUTHOR.findall(messages)))[:MAX_CO_AUTHORS]
+def co_authors(trailers: str) -> Tuple[str, ...]:
+    """The addresses in these values of ``Co-Authored-By`` trailers, one a line."""
+    return tuple(dict.fromkeys(address.lower() for address in _CO_AUTHOR.findall(trailers)))[:MAX_CO_AUTHORS]
 
 
 def recipients(
-    pr: Mapping[str, Any], known: Mapping[str, Person], bot_authors: Mapping[str, Sequence[str]], addresses: Sequence[str] = (),
-) -> List[Recipient]:
+    pr: Mapping[str, Any], known: Mapping[int, Person], bot_authors: Mapping[str, Sequence[int]], addresses: Sequence[str] = (),
+) -> List[Person]:
     """Whom a pull request belongs to, at most MAX_RECIPIENTS; ``addresses`` are the co-authors of a bot's commits."""
-    def named(user: Mapping[str, Any]) -> Recipient:
-        number = user.get("id") if isinstance(user.get("id"), int) and not isinstance(user.get("id"), bool) else 0
-        return Recipient(holder(known, str(user["login"]), number), number)
+    def named(user: Mapping[str, Any]) -> Person:
+        number = account_number(user.get("id"))
+        return dataclasses.replace(known.get(number) or Person(number, ""), login=str(user["login"]))  # as it is called now
 
     login, bot = mentions.pr_author(dict(pr))
     if login and not bot:
-        return [named(pr["user"])]
-    found = [named(user) for user in pr.get("assignees") or []
-             if isinstance(user, dict) and user.get("login") and not mentions.is_bot_account(user)]
-    owners = {address: person for person in known.values() for address in person.emails}
-    found += [Recipient(owners[address], owners[address].user_id, inferred=True) for address in addresses if address in owners]
-    if not found:
-        found = [Recipient(holder(known, name)) for name in bot_authors.get(login.lower(), ())]
-    first: Dict[str, Recipient] = {}
-    for item in found:  # somebody who is assigned and a co-author is named, not inferred
-        first.setdefault(item.person.login.lower(), item)
+        found = [named(pr["user"])]
+    else:
+        found = [named(user) for user in pr.get("assignees") or []
+                 if isinstance(user, dict) and user.get("login") and not mentions.is_bot_account(user)]
+        owners = {address: person for person in known.values() for address in person.emails}
+        found += [owners[address] for address in addresses if address in owners]
+        found = found or [known[number] for number in bot_authors.get(login.lower(), ())]
+    first: Dict[int, Person] = {}
+    for person in found:
+        if person.user_id:  # without a number nobody can tell later whether it is the same account
+            first.setdefault(person.user_id, person)
     return list(first.values())[:MAX_RECIPIENTS]
 
 
@@ -300,8 +295,8 @@ def message(event: str, channel: str, language: str, facts: Mapping[str, Any]) -
         value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         if not slack:
             value = re.sub(r"([\\`*_\[\]|])", r"\\\1", value)
-        # Somebody else's words: "@channel" calls nobody, and an address does not become a link on either side.
-        return re.sub(r"(@|:(?=//)|\bwww(?=\.))", "\\1\u200b", value, flags=re.IGNORECASE)
+        # Somebody else's words: "@channel" calls nobody, and neither an address nor "owner/repo#1" becomes a link.
+        return re.sub(r"(@|:(?=//)|\bwww(?=\.)|#(?=\d))", "\\1\u200b", value, flags=re.IGNORECASE)
 
     def bold(value: str) -> str:
         return f"*{value}*" if slack else f"**{value}**"
@@ -314,8 +309,8 @@ def message(event: str, channel: str, language: str, facts: Mapping[str, Any]) -
 
     if event == TEST:
         return f"{bold(say[TEST])}. {say['works']}\n_{say['change']}_"
-    name = f"{facts['repo']} #{facts['number']}"
-    lines = [f"{bold(say[event])}: " + link(facts.get("url"), text(name) + (f" {text(facts.get('title'), 120)}" if facts.get("title") else ""))]
+    name = text(facts["repo"]) + f" #{facts['number']}"
+    lines = [f"{bold(say[event])}: " + link(facts.get("url"), name + (f" {text(facts.get('title'), 120)}" if facts.get("title") else ""))]
     measured = facts.get("time") if isinstance(facts.get("time"), dict) else None
     if event == STARTED:
         lines.append(say["expected"].format(until=facts["until"]) if facts.get("until") else say["unknown_end"])
@@ -361,16 +356,15 @@ def tell(
     base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
     public = isinstance(base.get("repo"), dict) and base["repo"].get("private") is False
     told = []
-    for item in recipients(pr, everyone(config, store), block["bot_authors"], addresses):
-        person = item.person
+    for person in recipients(pr, everyone(config, store), block["bot_authors"], addresses):
         if not person.wants(event):
             continue
         row = store.get_pr_author(person.login) or {}
         language = mentions.welcome_language(mentions.stored_language(row.get("lang")), dict(config))
         for channel in person.reached_on(slack_ready):
             if store.add_notice(
-                    run_id=run_id, login=person.login, user_id=item.user_id, event=event, channel=channel, repo=str(facts["repo"]),
-                    pr=int(facts["number"]), text=message(event, channel, language, facts), check_access=item.inferred and not public):
+                    run_id=run_id, user_id=person.user_id, login=person.login, event=event, channel=channel, repo=str(facts["repo"]),
+                    pr=int(facts["number"]), text=message(event, channel, language, facts), private=not public):
                 told.append((person.login, channel))
     return told
 
@@ -385,11 +379,12 @@ class Dropped(Exception):
 
 
 class TryAgain(Exception):
-    """It was not delivered; ``seconds`` until it may be tried again."""
+    """It was not delivered; ``seconds`` until it may be tried again. ``limited``: the whole channel has to wait that long."""
 
-    def __init__(self, reason: str, seconds: float = 0.0) -> None:
+    def __init__(self, reason: str, seconds: float = 0.0, limited: bool = False) -> None:
         super().__init__(reason)
         self.seconds = seconds
+        self.limited = limited
 
 
 class Unknown(Exception):
@@ -405,15 +400,19 @@ def token_path(config: Mapping[str, Any], config_dir: Path) -> Optional[Path]:
 
 
 def read_token(path: Optional[Path]) -> str:
-    """The Slack bot token; "" when none is set up. Refused for a file that other accounts can read or that holds none."""
+    """The Slack bot token; "" when none is set up. Refused for a file that other accounts can read or that holds none.
+
+    And for a link: where it points can change while a UI diff runs, whose
+    sandbox is closed for the file it was told of (ui_diff._secret_paths).
+    """
     if path is None:
         return ""
     try:
-        info = os.stat(str(path))
+        info = os.lstat(str(path))
     except FileNotFoundError:
         return ""
     if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-        raise Refused("the Slack token file must be a regular file that only its owner can read (chmod 600)")
+        raise Refused("the Slack token file must be a regular file, no link, that only its owner can read (chmod 600)")
     token = path.read_text(encoding="utf-8", errors="replace").strip()
     if not re.fullmatch(r"xoxb-[A-Za-z0-9-]{10,250}", token):
         raise Refused("the Slack token file does not hold a bot token (xoxb-...)")
@@ -445,22 +444,22 @@ class Slack:
             wait = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
             exc.close()
             if exc.code == 429:
-                raise TryAgain("Slack asked to wait", float(wait) if wait.isdigit() else 0.0) from None
+                raise TryAgain("Slack asked to wait", float(wait) if wait.isdigit() else RETRY_SECONDS, limited=True) from None
             if exc.code >= 500 and sends:
                 raise Unknown(f"Slack answered HTTP {exc.code}") from None
             raise TryAgain(f"Slack answered HTTP {exc.code}") from None
         except urllib.error.URLError as exc:
-            if sends and isinstance(exc.reason, TimeoutError):
+            if sends and isinstance(exc.reason, (TimeoutError, socket.timeout)):  # two classes until Python 3.10
                 raise Unknown("Slack did not answer in time") from None
             raise TryAgain(f"Slack could not be reached: {type(exc.reason).__name__}") from None
-        except (OSError, ValueError) as exc:  # the answer was lost on the way
+        except (OSError, http.client.HTTPException, ValueError) as exc:  # the answer was lost on the way
             raise (Unknown if sends else TryAgain)(f"Slack's answer could not be read: {type(exc).__name__}") from None
         if not isinstance(body, dict) or not body.get("ok"):
             error = str((body or {}).get("error") or "no reason given") if isinstance(body, dict) else "no answer"
             if error in ("internal_error", "service_unavailable", "fatal_error", "request_timeout", "no answer") and sends:
                 raise Unknown(f"Slack: {error}")  # by its own documentation the message may be there
             if error in ("ratelimited", "internal_error", "service_unavailable", "fatal_error", "request_timeout"):
-                raise TryAgain(f"Slack: {error}")
+                raise TryAgain(f"Slack: {error}", RETRY_SECONDS, limited=error == "ratelimited")
             raise Refused(f"Slack: {error}")
         return body
 
@@ -481,56 +480,49 @@ class Slack:
 
 
 class Notifier:
-    """Sends what is in the outbox. One thread at a time in a process: the daemon's own, or ``once`` at its end.
+    """Sends what is in the outbox: on a thread of the daemon, or at the end of ``once``.
 
-    ``owns``: this process is the one that sends all the time, so what is marked
-    as being sent when it first looks was left by one that has stopped.
+    ``halted()``: nothing new may begin (the service stops or is paused).
+    ``github_rests()``: GitHub refused something for its rate limit a moment ago.
     """
 
     def __init__(
         self, config: Callable[[], Mapping[str, Any]], config_dir: Path, store: Callable[[], Any],
         client: Callable[[str], Any], log: Callable[[str], None], slack: Callable[[str], Any] = Slack,
-        clock: Callable[[], float] = time.time, owns: bool = False,
+        clock: Callable[[], float] = time.time, halted: Callable[[], bool] = lambda: False, github_rests: Callable[[], bool] = lambda: False,
     ) -> None:
         self._config, self._config_dir, self._store = config, Path(config_dir), store
         self._client, self._log, self._slack, self._clock = client, log, slack, clock
-        self._recover = owns
+        self._halted, self._github_rests = halted, github_rests
+        self._rests: Dict[str, float] = {}  # channel -> until when it asked to be left alone
         self._found: Dict[Tuple[str, str], Tuple[str, float]] = {}  # (token, address) -> (member id, until when)
-        self._outcomes: List[Tuple[int, str, str, Optional[float]]] = []  # known here, not in the store yet
+        self._outcomes: List[Tuple[int, str, str, float, bool]] = []  # known here, not in the store yet
 
     def drain(self, limit: int = 20) -> int:
         """Send what is due; how many rows were handled. An error of the store propagates, and nothing is sent twice for it."""
         store = self._store()
         if store is None:
             return 0
-        if self._recover:
-            store.close_interrupted_notices()
-            self._recover = False
-        self._write_outcomes(store)
-        for handled in range(limit):
-            row = store.claim_notice(self._clock(), MAX_AGE_SECONDS)
-            if row is None:
-                return handled
-            status, error, again = "sent", "", None
-            try:
-                self._send(store, row)
-            except Dropped as exc:
-                status, error = "dropped", str(exc)
-            except Refused as exc:
-                status, error = "failed", str(exc)
-            except Unknown as exc:
-                status, error = "unknown", str(exc)
-            except TryAgain as exc:
-                status, error = "queued", str(exc)
-                again = self._clock() + max(exc.seconds, RETRY_SECONDS * 2 ** (int(row["attempts"]) - 1))
-                if int(row["attempts"]) >= MAX_ATTEMPTS:
-                    status, again = "failed", None
-            except Exception as exc:  # noqa: BLE001 - whatever it was, a second try could be a second message
-                status, error = "unknown", type(exc).__name__
-            self._log(f"{row['repo']} pr #{row['pr']}: notice '{row['event']}' to {row['login']} on {row['channel']}: {status}"
-                      + (f" ({error})" if error else ""))
-            self._outcomes.append((int(row["id"]), status, error, again))
+        with store.turn_to_send() as mine:
+            if not mine:
+                return 0  # another process is at it: the daemon, or a ``once``
             self._write_outcomes(store)
+            store.close_interrupted_notices()  # nobody else is sending: whoever began these has stopped
+            mentioned = 0
+            for handled in range(limit):
+                now = self._clock()
+                channels = [channel for channel in CHANNELS if self._rests.get(channel, 0.0) <= now]
+                if GITHUB in channels and (mentioned >= MENTIONS_PER_ROUND or self._github_rests()):
+                    channels.remove(GITHUB)
+                row = None if self._halted() else store.claim_notice(now, MAX_AGE_SECONDS, channels)
+                if row is None:
+                    return handled
+                mentioned += row["channel"] == GITHUB
+                status, error, due, counts = self._deliver(store, row)
+                self._log(f"{row['repo']} pr #{row['pr']}: notice '{row['event']}' to {row['login']} on {row['channel']}: {status}"
+                          + (f" ({error})" if error else ""))
+                self._outcomes.append((int(row["id"]), status, error, due, counts))
+                self._write_outcomes(store)
         return limit
 
     def _write_outcomes(self, store: Any) -> None:
@@ -538,23 +530,52 @@ class Notifier:
             store.finish_notice(*self._outcomes[0])
             self._outcomes.pop(0)
 
-    def _send(self, store: Any, row: Mapping[str, Any]) -> None:
+    def _deliver(self, store: Any, row: Mapping[str, Any]) -> Tuple[str, str, float, bool]:
+        """Send one; its status, why, when it is due again and whether this counts as a try."""
+        try:
+            try:
+                send = self._prepared(store, row)
+            except (Dropped, Refused, TryAgain):
+                raise
+            except Exception as exc:  # noqa: BLE001 - the store, the config, a lookup: nothing has left yet
+                raise TryAgain(f"it could not be prepared: {type(exc).__name__}") from exc
+            send()
+        except Dropped as exc:
+            return "dropped", str(exc), 0.0, True
+        except Refused as exc:
+            return "failed", str(exc), 0.0, True
+        except TryAgain as exc:
+            if exc.limited:
+                self._rests[str(row["channel"])] = until = self._clock() + exc.seconds
+                return "queued", str(exc), until, False
+            if int(row["attempts"]) >= MAX_ATTEMPTS:
+                return "failed", str(exc), 0.0, True
+            return "queued", str(exc), self._clock() + max(exc.seconds, RETRY_SECONDS * 2 ** (int(row["attempts"]) - 1)), True
+        except Exception as exc:  # noqa: BLE001 - Unknown, or what nobody thought of: a second try could be a second message
+            return "unknown", str(exc) if isinstance(exc, Unknown) else type(exc).__name__, 0.0, True
+        return "sent", "", 0.0, True
+
+    def _prepared(self, store: Any, row: Mapping[str, Any]) -> Callable[[], None]:
+        """What sends this message, once it is clear that it is still wanted and may be told."""
         config = self._config()
-        person = holder(everyone(config, store), str(row["login"]), int(row["user_id"] or 0))
+        if not settings(config)["enabled"]:
+            raise Dropped("notifications are switched off")
+        person = everyone(config, store).get(int(row["user_id"])) or Person(int(row["user_id"]), str(row["login"]))
         if row["event"] != TEST:
-            if not settings(config)["enabled"]:
-                raise Dropped("notifications are switched off")
             if not person.wants(str(row["event"])) or row["channel"] not in person.reached_on(True):
                 raise Dropped("not wanted any more")
             if row["event"] == STARTED and store.run_has_ended(str(row["run_id"])):
                 raise Dropped("the review has ended")
-            if row["check_access"] and not self._may_read(row):
-                raise Dropped("this person cannot read the repository")
+            if store.has_newer_result(row):
+                raise Dropped("a newer message about this pull request took its place")
         if row["channel"] == GITHUB:
-            return self._comment(row)
+            client = self._client(str(row["repo"]))
+            return lambda: self._comment(client, row)
         token = read_token(token_path(config, self._config_dir))
         if not token:
             raise Refused("Slack is not set up: notifications.slack.token_file names no token")
+        if row["private"] and not self._may_read(row):
+            raise Dropped("this account cannot read the repository")
         slack = self._slack(token)
         member = person.slack_id
         for address in person.emails if not member else ():
@@ -566,19 +587,14 @@ class Notifier:
                 break
         if not member:
             raise Refused("no Slack account is known for this person")
-        slack.send(member, str(row["text"]))
+        return lambda: slack.send(member, str(row["text"]))
 
     def _may_read(self, row: Mapping[str, Any]) -> bool:
-        """Whether GitHub lets this person read the repository: a line in a commit named them, nobody gave them access."""
-        try:
-            return str(self._client(str(row["repo"])).collaborator_permission(str(row["login"])) or "none") != "none"
-        except Exception as exc:  # noqa: BLE001 - the client's own errors
-            if getattr(exc, "status_code", None) == 404:
-                return False
-            raise TryAgain(f"access to the repository could not be checked: {type(exc).__name__}") from exc
+        """Whether GitHub lets this very account read the repository now: by its number, for the login may have a new holder."""
+        permission, number = self._client(str(row["repo"])).collaborator(str(row["login"]))
+        return permission not in (None, "none") and number == int(row["user_id"])
 
-    def _comment(self, row: Mapping[str, Any]) -> None:
-        client = self._client(str(row["repo"]))
+    def _comment(self, client: Any, row: Mapping[str, Any]) -> None:
         marker = NOTICE_MARKER % str(row["login"]).lower()
         try:
             posted = client.create_issue_comment(int(row["pr"]), f"{marker}\n@{row['login']} {row['text']}")
@@ -587,8 +603,8 @@ class Notifier:
             if getattr(exc, "request_sent", True) is False:
                 raise TryAgain("GitHub could not be reached") from exc
             if status == 429 or (status == 403 and "rate limit" in str(exc).lower()):
-                raise TryAgain("GitHub asked to wait", GITHUB_LIMIT_SECONDS) from exc
-            if status in (403, 404, 410, 422):
+                raise TryAgain("GitHub asked to wait", _github_wait(exc, self._clock()), limited=True) from exc
+            if status in (301, 403, 404, 410, 422):
                 raise Refused(f"GitHub refused the comment: HTTP {status}") from exc
             raise Unknown("GitHub's answer was lost") from exc
         try:
@@ -604,6 +620,17 @@ class Notifier:
             author, other = str((comment.get("user") or {}).get("login") or ""), _comment_id(comment)
             if other and other < mine and author == bot and str(comment.get("body") or "").startswith(marker):
                 client.delete_issue_comment(other)
+
+
+def _github_wait(exc: BaseException, now: float) -> float:
+    """How long GitHub wants to be left alone, from the answer behind the client's error."""
+    headers = getattr(exc.__cause__, "headers", None)
+    after, reset = (str(headers.get(name) or "") if headers is not None else "" for name in ("Retry-After", "X-RateLimit-Reset"))
+    if after.isdigit():
+        return max(float(after), 1.0)
+    if reset.isdigit() and str(headers.get("X-RateLimit-Remaining")) == "0":
+        return max(float(reset) - now, 1.0)
+    return GITHUB_LIMIT_SECONDS
 
 
 def _comment_id(comment: Any) -> Optional[int]:
@@ -674,15 +701,22 @@ def answer(store: Any, config: Mapping[str, Any], repo: str, request: Any, ready
     say = _REPLIES[language]
     if not settings(config)["enabled"]:
         return mentions.reply(request, say["disabled"])
-    person = holder(everyone(config, store), request.login, request.user_id)
+    if not account_number(request.user_id):
+        raise ValueError("the comment does not say whose account wrote it")
+
+    def asking() -> Person:
+        return everyone(config, store).get(request.user_id) or Person(request.user_id, request.login)
+
+    person = asking()
     fields = parse(request.command.value, DEFAULT_EVENTS if person.events is None else person.events)
     lead = ""
     if fields is None:
         lead = say["usage"].format(given=" ".join(request.command.value.replace("`", "'").split())[:80])
     elif fields:
-        applied = store.set_notify_choice(request.login, fields, user_id=request.user_id, at=_seconds(request.updated))
+        applied = store.set_notify_choice(
+            request.user_id, request.login, fields, at=_seconds(request.updated), source=mentions.source_key(repo, request))
         lead = say["saved"] if applied else say["superseded"]
-        person = holder(everyone(config, store), request.login, request.user_id)
+        person = asking()
     return mentions.reply(request, "\n".join([
         lead + describe(person, language, ready, dashboard_url(config)), "", say["commands"]]))
 
