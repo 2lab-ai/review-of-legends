@@ -336,13 +336,13 @@ function failureDetails(agent, runId) {
 
 /** Every model that worked on the attempt, the longest first after the orchestrator: how long it was with the
  *  model, opened code, or waited for a slot or for the reviewers it had called. */
-function participantsTable(people) {
+function participantsTable(people, unlisted = 0) {
   if (!Array.isArray(people) || people.length === 0) return null;
   const time = (label, seconds) => cell(label, [
     el('span', { class: 'mono', text: seconds > 0 ? formatDurationSeconds(seconds) : '—' }),
   ], { mono: true });
   return el('details', { class: 'why', id: 'time-participants' }, [
-    el('summary', { text: `Every participant (${people.length})` }),
+    el('summary', { text: unlisted > 0 ? `The ${people.length} participants that took the longest, of ${people.length + unlisted}` : `Every participant (${people.length})` }),
     el('div', { class: 'tablewrap', tabindex: '0', role: 'region', 'aria-label': 'Time per participant' }, [
       el('table', { class: 'table' }, [
         el('caption', { class: 'sr-only', text: 'Time per participant' }),
@@ -397,7 +397,7 @@ export function timeSection(run) {
         ]))),
       ]),
     ]),
-    participantsTable(timing.participants),
+    participantsTable(timing.participants, timing.unlisted),
   ]);
 }
 

@@ -124,8 +124,9 @@ export class ApiClient {
     return this.get(`/api/runs?${params.toString()}`);
   }
 
+  /** Not deduplicated: an answer that is on its way already may be older than the event this read is for. */
   run(runId) {
-    return this.get(`/api/runs/${encodeURIComponent(runId)}`);
+    return this.request(`/api/runs/${encodeURIComponent(runId)}`);
   }
 
   retries({ limit = DEFAULT_PAGE, offset = 0 } = {}) {

@@ -293,6 +293,7 @@ EVENT_PAYLOAD_FIELDS = (
     "kind",
     "reusable_agents",
     "timing",
+    "updated_at",
     # author_updated / feedback_added (PR authors' own settings): who, never what.
     "login",
     "feedback_id",
@@ -497,6 +498,7 @@ def project_timing(value: Any) -> Optional[Dict[str, Any]]:
             "calls": sum(count for count in (item.get("calls") or {}).values() if isinstance(count, int)),
             **{key: _optional_int(item.get(key)) for key in timing.TOKENS},
         } for item in people],
+        "unlisted": _optional_int(value.get("unlisted")) or 0,
         "cut": value.get("cut") is True,  # an event without the participants: the attempt itself has them
         "explained": sanitize_text(value.get("explained") or "", timing.MAX_EXPLAINED_CHARS),
         "causes": [{

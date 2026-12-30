@@ -86,8 +86,8 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   `required` status carries the same range, so the merge box shows it too, and so does the dashboard.
 - **While it waits.** A pull request that has waited 45 seconds for a free slot gets the same comment
   with its place in the queue and, when every running review has an estimate, the time it should start.
-  It is written again when that changes, at most every three minutes for one pull request and three
-  times in one watch. The slots are shared by all repositories of the service, so the comment counts reviews of
+  It says when it was written and is not updated while the queue moves: once for each commit, until the
+  review starts and takes the comment over. The slots are shared by all repositories of the service, so the comment counts reviews of
   other repositories too, as a number only: neither their names nor their pull requests. Turn the comment off
   (`progress_comment.enabled`) where even that number must not be seen.
 - **When it breaks off.** An attempt that ends without a review and without a word of its own (GitHub away,
@@ -339,13 +339,14 @@ with the time, the tool calls and the tokens of the orchestrator and of every re
 - The orchestrator reads them while it works (tool `review_metrics`), its own among them, and explains
   them in its report. In a review of ten minutes or more its explanation has to name the phase or the
   reviewer that took the longest. If it does not, its report is accepted as it is and it is asked once
-  for the explanation alone, with the numbers; the review is posted whatever comes of that.
+  for the explanation alone, with the numbers. That gets two minutes, and the review is posted whatever
+  comes of it.
 - What happens after the report (the executive summary, the post) cannot be in that explanation. When it
   took the longest, the section says so itself.
 - The tokens are those of every model a run used, one that failed before the fallback answered among them.
 - The section gives way when a review is close to GitHub's size limit: first the table, then the rest.
-- *Usual* is the range of the 15 posted reviews of the most similar size, the same repository first,
-  without the fastest and the slowest fifth. With fewer than five there is none. Reviews of all
+- *Usual* is the range of the 15 posted reviews of the most similar size among the newest 200 of the
+  service and the newest 200 of the repository, the same repository first, without the fastest and the slowest fifth. With fewer than five there is none. Reviews of all
   repositories of the service count, so the range on a public pull request may come from private ones:
   lengths only, never a name. It is on the comment, on the `required` status and in the review.
 

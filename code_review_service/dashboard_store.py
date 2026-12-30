@@ -162,6 +162,8 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_repo ON runs (repo, seq);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, seq);
+-- review_times: a repository's own, whatever the case of its name.
+CREATE INDEX IF NOT EXISTS idx_runs_repo_status ON runs (repo COLLATE NOCASE, status, seq);
 
 CREATE TABLE IF NOT EXISTS events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1229,7 +1231,8 @@ class DashboardStore:
                 raise ValueError("unknown run: %s" % run_id)
             conn.execute("UPDATE runs SET timing = ? WHERE id = ?", (encoded, run_id))
             self._emit(conn, "run_updated", run_id, {
-                "status": row["status"], "timing": self._timing_for_event(record, self.max_json_chars - 200)})
+                # The attempt itself did not change: its time of the last change stays.
+                "status": row["status"], "updated_at": row["updated_at"], "timing": self._timing_for_event(record, self.max_json_chars - 200)})
 
     @staticmethod
     def _timing_for_event(record: Dict[str, Any], limit: int) -> Dict[str, Any]:
@@ -1248,10 +1251,11 @@ class DashboardStore:
                 break
         return fitted
 
-    def review_times(self, repo: str = "", limit: int = 60) -> List[Dict[str, Any]]:
-        """``{"repo", "seconds", "size"}`` of the newest posted reviews, for timing.usual.
+    def review_times(self, repo: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        """``{"repo", "seconds", "size"}`` of the ``limit`` newest posted reviews, for timing.usual.
 
         ``repo``'s own newest ones are among them however busy the others are.
+        Newest is by when they were begun; older ones say little about today.
         An attempt from before the time account counts from its first to its last
         write, when an orchestrator led it: the reviews before that worked
         another way. One whose account was never finished is left out: its last

@@ -1707,7 +1707,7 @@ class RunsApiTest(AppTestCase):
             "total": 1500.04, "queued": 480, "size": 40_000, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3, "samples": 9},
             "phases": {"reviewers": 900, "made-up": 3, "reading": float("nan")},
             "participants": [{"name": "security", "seconds": 600, "waited": -3, "calls": {"diff": 2, "search": 3}, "model": "m", "input_tokens": 70}, "?"],
-            "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
+            "unlisted": 4, "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
         })
         found = client.get("/api/runs").json()["runs"][0]["timing"]
         self.assertEqual(found, {
@@ -1716,14 +1716,15 @@ class RunsApiTest(AppTestCase):
             "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5,
                               "input_tokens": 70, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None}],
             "cut": False,
-            "explained": found["explained"], "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
+            "unlisted": 4, "explained": "Read [path]", "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
         })
-        self.assertNotIn("/Users/ci", found["explained"])
         # An open page gets the same over the event stream.
         event = dashboard_web.project_event({"id": 1, "kind": "run_updated", "run_id": "r", "payload": {
-            "status": "running", "timing": {"total": 3, "running": True, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3}}}})
-        self.assertEqual((event["payload"]["timing"]["running"], event["payload"]["timing"]["usual"]["high"]), (True, 3.0))
-        self.assertNotIn("secret", event["payload"]["timing"])
+            "status": "running", "updated_at": "2026-12-30T01:00:00+00:00", "timing": {
+                "total": 3, "running": True, "secret": "x", "explained": "Read /Users/ci/x.py", "usual": {"low": 1, "middle": 2, "high": 3}}}})["payload"]
+        self.assertEqual((event["timing"]["running"], event["timing"]["usual"]["high"], event["timing"]["explained"], event["updated_at"]),
+                         (True, 3.0, "Read [path]", "2026-12-30T01:00:00+00:00"))
+        self.assertNotIn("secret", event["timing"])
         self.store.force_run(timing={"total": "long"})
         self.assertIn(None, [run["timing"] for run in client.get("/api/runs").json()["runs"]])
 

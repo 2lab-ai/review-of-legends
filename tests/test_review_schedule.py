@@ -85,9 +85,11 @@ class ScheduleTextTest(unittest.TestCase):
                             svc.load_config(path)
 
     def test_the_place_in_the_queue(self) -> None:
-        self.assertEqual(timing.queue_lines("en", 2, 3, after(8), SEOUL)[0],
+        self.assertEqual(timing.queue_lines("en", START, 2, 3, after(8), SEOUL)[0],
                          "**Queued** · 2 ahead of this one · 3 under review now · **Expected to start** about 19:10 KST")
-        self.assertEqual(timing.queue_lines("en", 0, 1, None, SEOUL)[0], "**Queued** · this one is next · 1 under review now")
+        lines = timing.queue_lines("en", START, 0, 1, None, SEOUL)
+        self.assertEqual(lines, ["**Queued** · this one is next · 1 under review now", "",
+                                 "As of 19:02 KST. Once the review starts, this comment shows its progress."])
         self.assertEqual([timing.next_five(after(minutes)).minute for minutes in (0, 3, 3.01, 58)], [5, 5, 10, 0])
 
 
@@ -109,266 +111,149 @@ class QueueNotesTest(SchedulerTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.notes: list = []
-        self.refuse: object = False  # every comment (True), or those of one PR (its number)
-        self.status = 500
+        self.refuse: dict = {}  # PR -> status its comment is refused with
+        self.before: dict = {}  # PR -> what happens while its comments are read
         client = self.listing.client
 
         def with_comments(repo: str):
             made = client(repo)
 
-            def upsert(number: int, marker: str, body: str, deadline: float) -> None:
-                self.assertLess(deadline - time.monotonic(), 31, "the watcher and the review wait for it")
+            def upsert(number: int, marker: str, body: str, unless) -> None:
                 self.assertEqual(marker, svc.PROGRESS_MARKER)
-                self.writing = scheduler_noting(self.scheduler)
-                if self.refuse is True or number == self.refuse:
+                self.before.get(number, lambda: None)()
+                if number in self.refuse:
                     refusal = svc.ServiceError("refused")
-                    refusal.status_code = self.status
+                    refusal.status_code = self.refuse[number]
                     raise refusal
-                self.notes.append((number, body))
+                if not unless():
+                    self.notes.append((number, body))
 
             made.upsert_issue_comment = upsert
             return made
-
-        def scheduler_noting(scheduler):
-            return scheduler._noting
 
         self.listing.client = with_comments
         self.addCleanup(svc.RUNNING.done, REPO, 1)
         self.addCleanup(svc.RUNNING.done, REPO, 9)
 
     def waiting(self, *numbers: int, **config) -> None:
-        """PRs 1 and 9 are under review and fill both slots; ``numbers`` wait behind them."""
+        """PRs 1 and 9 are under review and fill both slots; ``numbers`` wait behind them, for a minute already."""
         self.scheduler = self.started(self.make(hard_cap=2, update_cap=1, monotonic=lambda: self.now, **config))
         self.listing.prs[REPO] = [pr(1, "1" * 40), pr(9, "9" * 40)]
         self.scheduler.tick()
         self.assertTrue(wait_for(lambda: sorted(self.jobs.numbers()) == [1, 9]))
         self.listing.prs[REPO] += [pr(number, "%040d" % number) for number in numbers]
         self.scheduler.tick()
+        self.assertEqual(self.told(), [], "one that starts within a minute gets no such comment")
+        self.now += 60
 
-    def test_a_pull_request_that_waits_is_told_its_place_once(self) -> None:
+    def told(self, tick: bool = False) -> list:
+        """The PRs told so far, once the thread that tells them is done."""
+        if tick:
+            self.scheduler.tick()
+        self.assertTrue(wait_for(lambda: not self.scheduler._noting))
+        return [number for number, _ in self.notes]
+
+    def test_a_commit_that_waits_is_told_its_place_once(self) -> None:
         self.waiting(2, 3)
-        self.assertEqual(self.notes, [], "one that starts within a minute gets no such comment")
-        self.now += sched_seconds()
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [2, 3])
+        self.assertEqual(self.told(tick=True), [2, 3])
         self.assertIn("다음 차례입니다", self.notes[0][1])
         self.assertIn("앞에 1건이 기다리고 있습니다 · 지금 2건을 리뷰하고 있습니다", self.notes[1][1])
         self.assertNotIn("예상 시작", self.notes[1][1], "nobody knows how long the running one takes")
+        self.listing.prs[REPO] = [item for item in self.listing.prs[REPO] if item["number"] != 2]
         self.now += 1000
+        self.assertEqual(self.told(tick=True), [2, 3], "the queue moved: the comment says of when it is")
+        self.listing.prs[REPO][-1] = pr(3, "3" * 40)
         self.scheduler.tick()
-        self.assertEqual(len(self.notes), 2, "nothing changed")
+        self.now += 60
+        self.assertEqual(self.told(tick=True), [2, 3, 3], "a new commit waits anew")
 
     def test_the_expected_start_follows_from_the_reviews_under_way(self) -> None:
         store = mock.Mock(review_times=lambda repo="": [{"repo": REPO, "seconds": 1200, "size": None}] * 6)
         self.waiting(2, 3, display_time_zone="Asia/Seoul", mentions={"default_reply_language": "en"})
         self.scheduler.store = store
-        svc.RUNNING.expect(REPO, 1, self.now + 600)
+        svc.RUNNING.expect(REPO, 1, self.now + 540)
         svc.RUNNING.expect(REPO, 9, self.now + 9000)
-        self.now += 60
         with mock.patch.object(self.scheduler, "_poll_all_mentions", lambda *args: False):
-            self.scheduler.tick()
+            self.told(tick=True)
         # Now 19:11; the slot of PR 1 is free in 9 minutes, and again 20 minutes later.
         self.assertEqual(dt.datetime.fromtimestamp(OPENED_TS + 75, SEOUL).strftime("%H:%M"), "19:11")
         self.assertIn("**Expected to start** about 19:25 KST", self.notes[0][1])
+        self.assertIn("As of 19:11 KST.", self.notes[0][1])
         self.assertIn("**Expected to start** about 19:45 KST", self.notes[1][1])
 
-    def test_it_is_not_written_again_within_three_minutes(self) -> None:
+    def test_nothing_waits_for_a_comment_and_a_late_one_is_not_written(self) -> None:
         self.waiting(2, 3)
-        self.now += 60
+        reading, go_on = threading.Event(), threading.Event()
+        self.before[2] = lambda: (reading.set(), go_on.wait(10))
+        self.addCleanup(go_on.set)
         self.scheduler.tick()
-        self.listing.prs[REPO] = [item for item in self.listing.prs[REPO] if item["number"] != 2]
-        self.scheduler.tick()
-        self.assertEqual(len(self.notes), 2)
-        self.now += 180
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [2, 3, 3])
-        self.assertIn("다음 차례입니다", self.notes[-1][1])
+        self.assertTrue(reading.wait(5))
+        self.scheduler.tick()  # the watcher goes on, and so does the queue
+        self.jobs.release(1)
+        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
+        go_on.set()
+        self.assertEqual(self.told(), [3], "PR 2 is under review: its comment is the review's now")
 
-    def test_the_three_minutes_begin_when_the_comment_is_there(self) -> None:
+    def test_a_refusal_is_no_reason_not_to_review_and_does_not_keep_the_others_from_theirs(self) -> None:
         self.waiting(2, 3)
-        self.now += 60
-        write = self.scheduler._write_queue_note
-
-        def slowly(job, lines):
-            self.now += 100
-            return write(job, lines)
-
-        with mock.patch.object(self.scheduler, "_write_queue_note", slowly):
-            self.scheduler.tick()  # PR 3 is written 200 seconds after this began
-        self.jobs.release(9)
-        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
-        self.listing.prs[REPO] = [item for item in self.listing.prs[REPO] if item["number"] != 9]  # merged
-        self.now += 20
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [2, 3], "its place changed, but only 20 seconds ago it was told one")
-        self.now += 170
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [2, 3, 3])
-
-    def test_no_more_than_three_a_watch(self) -> None:
-        self.waiting(*range(2, 8))
-        self.now += 60
-        self.scheduler.tick()
-        self.assertEqual(len(self.notes), 3)
-        self.scheduler.tick()
-        self.assertEqual(sorted(number for number, _ in self.notes), [2, 3, 4, 5, 6, 7])
-
-    def test_its_review_does_not_start_while_the_comment_is_written(self) -> None:
-        self.waiting(2)
-        self.now += 60
-        seen = []
-        original = self.scheduler._client_factory
-
-        def slow(repo: str):
-            self.jobs.release(1)
-            wait_for(lambda: len(self.scheduler._in_flight) == 1)
-            time.sleep(0.1)
-            seen.append(list(self.jobs.numbers()))
-            return original(repo)
-
-        self.scheduler._client_factory = slow
-        self.scheduler.tick()
-        self.assertEqual([sorted(numbers) for numbers in seen], [[1, 9]], "the slot was free and PR 2 waited for its own comment")
-        self.scheduler._client_factory = original
-        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
-
-    def test_a_refusal_is_no_reason_not_to_review(self) -> None:
-        self.waiting(2)
-        self.refuse = True
-        self.now += 60
-        self.scheduler.tick()
-        self.scheduler.tick()
-        self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1, "tried again only later")
+        self.refuse[2] = 403
+        self.assertEqual(self.told(tick=True), [3])
+        self.assertEqual(self.told(tick=True), [3])
+        self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1)
         self.jobs.release(1)
         self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
 
-    def test_one_that_cannot_be_told_does_not_keep_the_others_from_it(self) -> None:
+    def test_a_rate_limit_ends_the_round(self) -> None:
         self.waiting(2, 3)
-        self.refuse = 2
-        self.status = 403
-        self.now += 60
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [3])
-
-    def test_a_rate_limit_ends_the_round_and_slows_the_commands_too(self) -> None:
-        self.waiting(2, 3)
-        self.refuse, self.status = True, 429
-        self.now += 60
-        self.assertEqual(self.scheduler.tick(), self.scheduler.slow_interval)
-        self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1)
-        self.assertGreater(self.scheduler._mentions_resume_at, self.scheduler._monotonic())
-        self.scheduler.tick()
-        self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1, "nobody else is tried either")
+        self.refuse[2] = 429
+        self.assertEqual(self.told(tick=True), [])
+        self.assertEqual(sum("writing its place in the queue failed" in line for line in self.logged), 1, "nobody else is tried")
 
     def test_nothing_is_written_after_github_refused_a_command(self) -> None:
         self.waiting(2)
-        self.now += 60
         self.scheduler.store = mock.Mock(review_times=lambda repo="": [])
         with mock.patch.object(self.scheduler, "_poll_all_mentions", lambda *args: True):
-            self.scheduler.tick()
-        self.assertEqual(self.notes, [])
+            self.assertEqual(self.told(tick=True), [])
 
     def test_one_already_reviewed_is_neither_told_nor_counted(self) -> None:
         """A retry from the dashboard posts the head while the pool's own entry for it still waits."""
         self.waiting(2, 3)
         self.scheduler.state["repositories"][REPO]["reviewed"]["2"] = {"head_sha": "%040d" % 2}
-        self.now += 60
         self.scheduler._note_waiting()
-        ((number, body),) = self.notes
-        self.assertEqual(number, 3)
-        self.assertIn("다음 차례입니다", body)
+        self.assertEqual(self.told(), [3])
+        self.assertIn("다음 차례입니다", self.notes[0][1])
 
-    def test_a_review_that_came_and_went_meanwhile_keeps_its_comment(self) -> None:
-        self.waiting(2)
-        self.now += 60
-        job = self.scheduler._queue[(REPO, 2)]
-        with self.scheduler._cond:
-            del self.scheduler._queue[job.key]
-        self.assertFalse(self.scheduler._write_queue_note(job, ["late"]))
-        self.assertEqual(self.notes, [])
-
-    def test_no_comment_while_another_process_holds_the_executor(self) -> None:
-        self.waiting(2)
-        self.now += 60
-        with mock.patch.object(self.scheduler, "_lease_locked", lambda kind: False):
-            self.scheduler.tick()
-        self.assertEqual(self.notes, [])
-        self.scheduler.tick()
-        self.assertEqual([number for number, _ in self.notes], [2])
+    def test_a_comment_about_another_commit_is_left_alone(self) -> None:
+        """The author went back to a commit that was reviewed: the queue learns of it later."""
+        self.waiting(2, 3)
+        self.listing.live[(REPO, 2)] = pr(2, "e" * 40)
+        self.listing.live[(REPO, 3)] = {**pr(3, "%040d" % 3), "state": "closed"}
+        self.scheduler._note_waiting()
+        self.assertEqual(self.told(), [])
 
     def test_a_repository_taken_off_the_list_is_told_nothing(self) -> None:
         self.waiting(2)
-        self.now += 60
         with mock.patch.object(self.scheduler, "_repositories", lambda: ["owner/other"]):
             self.listing.prs["owner/other"] = []
-            self.scheduler.tick()
-        self.assertEqual(self.notes, [])
+            self.assertEqual(self.told(tick=True), [])
 
-    def test_a_retry_waits_for_the_comment_too(self) -> None:
-        self.waiting()
-        started = threading.Event()
-        with mock.patch.object(svc, "review_pr", lambda *args, **kwargs: started.set() or True):
-            with self.scheduler._cond:
-                self.scheduler._noting = (REPO, 2)
-            self.jobs.release_all()
-            self.assertTrue(wait_for(lambda: not self.scheduler._in_flight))
-            self.listing.live[(REPO, 2)] = pr(2, "2" * 40)
-            retry = threading.Thread(target=self.scheduler._retry_review_runner, args=(self.listing.client(REPO), pr(2, "2" * 40)))
-            retry.start()
-            self.assertFalse(started.wait(0.2), "it would write the same comment at the same time")
-            with self.scheduler._cond:
-                self.scheduler._noting = None
-                self.scheduler._cond.notify_all()
-            retry.join(5)
-        self.assertTrue(started.is_set())
+    def test_with_nothing_under_review_nobody_is_told(self) -> None:
+        self.waiting(2)
+        for name, value in (("_in_flight", {}), ("_paused", True)):
+            with self.subTest(name), mock.patch.object(self.scheduler, name, value):
+                self.scheduler._note_waiting()
+                self.assertEqual(self.told(), [])
 
     def test_the_wait_counts_from_the_queue_not_from_the_pull_requests_age(self) -> None:
         self.waiting(2)
-        self.now += 90
+        self.now += 30
         with mock.patch.object(svc, "run_poll_review") as run:
             self.scheduler._run_review(self.scheduler._queue[(REPO, 2)])
         self.assertEqual(run.call_args.kwargs["waited"], 90)
 
-    def test_a_draft_is_told_beforehand_that_it_leaves_the_queue(self) -> None:
-        self.waiting(2)
-        self.now += 60
-        self.scheduler.tick()
-        self.assertIn("초안으로 바꾸면 대기열에서 빠집니다", self.notes[-1][1])
-        self.listing.prs[REPO][-1]["draft"] = True
-        self.scheduler.tick()
-        self.assertEqual(len(self.notes), 1, "so nothing has to be written when it does")
-
-    def test_a_slot_that_comes_free_meanwhile_waits_for_the_one_that_is_next(self) -> None:
-        """Skipped instead, the one that is being told "this one is next" would wait for a whole review more."""
-        self.waiting(2, 3)
-        self.now += 60
-        seen = []
-        original = self.scheduler._client_factory
-
-        def slow(repo: str):
-            if not seen:
-                self.jobs.release(1)
-                wait_for(lambda: len(self.scheduler._in_flight) == 1)
-                time.sleep(0.1)
-            seen.append(sorted(self.jobs.numbers()))
-            return original(repo)
-
-        self.scheduler._client_factory = slow
-        self.scheduler.tick()
-        self.assertEqual(seen[0], [1, 9], "PR 3 did not slip in")
-        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
-        self.assertNotIn(3, self.jobs.numbers())
-
     def test_with_the_progress_comment_off_nothing_is_written(self) -> None:
         self.waiting(2, progress_comment={"enabled": False})
-        self.now += 60
-        self.scheduler.tick()
-        self.assertEqual(self.notes, [])
-
-
-def sched_seconds() -> float:
-    from code_review_service import scheduler
-    return scheduler.QUEUE_NOTE_AFTER_SECONDS
+        self.assertEqual(self.told(tick=True), [])
 
 
 class InTheReviewTest(Review):
@@ -391,7 +276,7 @@ class InTheReviewTest(Review):
             self.assertRegex(body, r"\*\*Started\*\* \d\d-\d\d \d\d:\d\d KST · \*\*Expected to finish\*\* ")
         self.assertRegex(self.client.progress_bodies[-1], r"\*\*Started\*\* .* KST · \*\*Finished\*\* \d\d:\d\d KST · took \d+ s")
         pending = [text for name, state, text in self.client.statuses if name.startswith("review-of-legends/required") and state == "pending"]
-        self.assertRegex(pending[-1], r"required reviewers running: correctness; done about \d\d:\d\d to \d\d:\d\d KST")
+        self.assertRegex(pending[-1], r"^done about \d\d:\d\d to \d\d:\d\d KST; required reviewers running: correctness", "the time is not what gets cut")
         self.assertIsNone(svc.RUNNING.end_of("owner/repo", 3), "it does not count as running any more")
         self.assertEqual(self.run_row["timing"]["usual"]["samples"], 6)
 
@@ -449,6 +334,37 @@ class InTheReviewTest(Review):
         self.assertEqual(order, ["timer"], "review_pr came back only after that write")
 
 
+    def test_a_comment_that_breaks_in_any_way_costs_no_attempt(self) -> None:
+        self.lead_once()
+        with mock.patch.object(svc, "update_progress_comment", side_effect=TimeoutError("The read operation timed out")):
+            self.assertTrue(self.review())
+        self.assertEqual(self.run_row["status"], "succeeded")
+
+    def test_the_end_does_not_wait_for_a_comment_that_never_ends(self) -> None:
+        self.known(0.2)
+        reading, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        original = svc.try_update_progress_comment
+
+        def hangs(*args, unless=None, **kwargs):
+            if unless is not None:  # the overdue note
+                reading.set()
+                go_on.wait(20)
+                self.late = unless()
+            else:
+                original(*args, **kwargs)
+
+        def breaks(*args, **kwargs):
+            self.assertTrue(reading.wait(10))
+            raise RuntimeError("out of memory")
+
+        with mock.patch.object(svc, "try_update_progress_comment", hangs), mock.patch.object(svc, "load_repository_rules", breaks), \
+             mock.patch.object(svc, "COMMENT_WAIT_SECONDS", 0.1), self.assertRaises(RuntimeError):
+            self.review(mentions={"default_reply_language": "en"})
+        go_on.set()
+        self.assertTrue(wait_for(lambda: getattr(self, "late", None) is True), "and what it still had to write is dropped")
+
+
 class BrokenOffTest(unittest.TestCase):
     """What the pull request says after an attempt that raised (service.run_poll_review)."""
 
@@ -482,6 +398,14 @@ class BrokenOffTest(unittest.TestCase):
         svc.say_broken_off(client, {}, self.PR, recorder)
         svc.say_broken_off(client, {}, self.PR, None)
         client.upsert_issue_comment.assert_not_called()
+
+    def test_it_is_said_again_once_when_github_did_not_take_it(self) -> None:
+        for answers, tries in (([svc.ServiceError("502"), None], 2), ([svc.ServiceError("502")] * 3, 2), ([None], 1)):
+            client = mock.Mock(repo="o/r")
+            client.upsert_issue_comment.side_effect = answers
+            with self.subTest(tries=tries), mock.patch.object(svc.time, "sleep") as pause, mock.patch.object(svc, "log"):
+                svc.say_broken_off(client, {}, self.PR, mock.Mock(open_comment="en", run_id="r"))
+                self.assertEqual((client.upsert_issue_comment.call_count, pause.call_count), (tries, tries - 1))
 
     def test_only_a_comment_that_begins_with_the_marker_is_edited(self) -> None:
         with mock.patch.object(svc.GitHubClient, "_load_token", return_value="t" * 20):

@@ -36,18 +36,22 @@ class Endpoint:
     """What one token gives: tool definitions, their implementation, and what a new conversation resets.
 
     ``call(name, arguments)`` answers ``(text, is_error)`` and never raises for
-    what a model sent.
+    what a model sent. ``accepted()`` is true once what the conversation is for has
+    been handed in: a call that still answers with an error then only asks for an
+    addition, and the client is told so (``_meta``).
     """
 
     def __init__(
         self, definitions: List[Dict[str, Any]], call: Callable[[Any, Any], Tuple[str, bool]],
         reset: Optional[Callable[[], None]] = None, heard: Optional[Callable[[Any], None]] = None,
+        accepted: Callable[[], bool] = lambda: False,
     ) -> None:
         self.definitions = definitions
         self.call = call
         self.reset = reset or (lambda: None)
         #: Told the ``_meta`` of each tool call: what the client says of itself.
         self.heard = heard or (lambda told: None)
+        self.accepted = accepted
 
 
 class ReviewServer:
@@ -128,7 +132,8 @@ class ReviewServer:
             except Exception as exc:  # noqa: BLE001 - one broken call must not end the conversation
                 self.log(f"review tool {name[:60]!r} failed: {type(exc).__name__}: {exc}")
                 return _error(request_id, _INTERNAL, "the tool failed")
-            return _result(request_id, {"content": [{"type": "text", "text": text}], "isError": failed})
+            return _result(request_id, {
+                "content": [{"type": "text", "text": text}], "isError": failed, **({"_meta": {"accepted": True}} if endpoint.accepted() else {})})
         return _error(request_id, _NO_METHOD, f"no method {method[:60]!r}")
 
 

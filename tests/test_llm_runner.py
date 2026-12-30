@@ -656,6 +656,16 @@ class QuotaAndMetaTest(_RunnerCase):
         self.assertEqual(self._run_meta(["--output-contract", "json"]), 0)
         self.assertEqual([a["outcome"] for a in self._meta()["attempts"]], ["no_json", "succeeded_after_nudge"])
 
+    def test_the_tokens_of_a_model_that_failed_count_too(self):
+        def reply(text, n_in, n_out, **more):
+            return json.dumps({"type": "message", "content": [{"type": "text", "text": text}],
+                               "usage": {"input_tokens": n_in, "output_tokens": n_out}, **more}).encode("utf-8")
+        _Handler.script = [(200, reply("cut", 100, 10, stop_reason="max_tokens")), (200, reply("The summary.", 200, 20))]
+        self.assertEqual(self._run_meta(), 0)
+        self.assertEqual([r["model"] for r in _Handler.requests], [PRIMARY_MODEL, FALLBACK_MODEL])
+        usage = self._meta()["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (300, 30))
+
     def test_quota_during_the_nudge_keeps_its_window_and_moves_to_the_fallback(self):
         _Handler.extra_headers = {"Retry-After": "3600"}
         _Handler.script = [(200, self.PROSE), (429, self.QUOTA_BODY), (200, _message_body('{"summary": "grok"}'))]
@@ -848,7 +858,7 @@ class LadderBudgetTest(unittest.TestCase):
         first attempt fails with an overload 502 regardless of its window."""
         fail_fast = dict(fail_fast or {})
 
-        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None):
+        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None, spent=None):
             self.calls.append((model, round(timeout, 1)))
             if model in fail_fast:
                 self.now += fail_fast.pop(model)
@@ -989,7 +999,7 @@ class LadderBudgetTest(unittest.TestCase):
             ("reply", 100.0, '{"summary": "ok", "findings": []}'),
         ]
 
-        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None):
+        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None, spent=None):
             self.calls.append((model, round(timeout, 1)))
             kind, seconds, text = script.pop(0)
             self.now += seconds
@@ -1025,7 +1035,7 @@ class LadderBudgetTest(unittest.TestCase):
             ("grok-4.7[1m]", 50.0, '{"summary": "ok", "findings": []}'),
         ]
 
-        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None):
+        def fake_call(base_url, model, prompt, max_tokens, effort, timeout, api_key, quota_skip=0.0, messages=None, spent=None):
             self.calls.append((model, round(timeout, 1)))
             expected_model, seconds, text = script.pop(0)
             self.assertEqual(model, expected_model, f"calls: {self.calls}")

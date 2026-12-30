@@ -202,7 +202,8 @@ export function runChangeFromEvent(event) {
     };
   }
   if (event.kind === 'run_updated' && typeof event.run_id === 'string') {
-    const patch = { updated_at: event.created_at };
+    // An event about the time account names the attempt's own last change, which it is not.
+    const patch = { updated_at: typeof payload.updated_at === 'string' ? payload.updated_at : event.created_at };
     for (const field of RUN_PATCH_FIELDS) {
       if (field in payload) patch[field] = payload[field];
     }

@@ -242,6 +242,8 @@ STATE_LOCK = threading.RLock()
 
 #: Past its usual time a review says who is at work, and again after this many seconds.
 OVERDUE_NOTE_SECONDS = 180.0
+#: How long the end of an attempt waits for a comment that is being written.
+COMMENT_WAIT_SECONDS = 60.0
 
 #: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
 RUNNING = timing.Running()
@@ -1300,10 +1302,15 @@ def validate_orchestrator_setting(candidate: Any) -> dict[str, str]:
     return {"model": model, "effort": effort.strip().lower()}
 
 
+#: Who has a run, a prompt file and a row in the time account beside the reviewers.
+RUN_NAMES = frozenset({orchestrator.ID, "visual-outline", "executive-summary"})
+
+
 def validate_orchestrator_config(config: dict[str, Any]) -> None:
     """ValueError when the config's ``orchestrator`` block is malformed: load_config refuses it at startup."""
-    if any(str(agent.get("id")) == orchestrator.ID for agent in config.get("agents") or [] if isinstance(agent, dict)):
-        raise ValueError(f"config.agents id {orchestrator.ID!r} is taken: it is the orchestrator's own")
+    for agent in config.get("agents") or []:
+        if isinstance(agent, dict) and str(agent.get("id")) in RUN_NAMES:
+            raise ValueError(f"config.agents id {agent['id']!r} is taken: it is the name of another part of the review")
     if orchestrator.SETTING not in config:
         return
     block = config[orchestrator.SETTING]
@@ -2515,33 +2522,31 @@ class GitHubClient:
             payload["target_url"] = target_url
         return self.request("POST", f"repos/{self.repo}/statuses/{sha}", payload)
 
-    def list_issue_comments(self, number: int, deadline: float | None = None) -> list[dict[str, Any]]:
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
-        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True, deadline=deadline)
+        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True)
 
-    def create_issue_comment(self, number: int, body: str, deadline: float | None = None) -> Any:
-        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body}, deadline=deadline)
+    def create_issue_comment(self, number: int, body: str) -> Any:
+        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
-    def update_issue_comment(self, comment_id: int, body: str, deadline: float | None = None) -> Any:
-        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body}, deadline=deadline)
+    def update_issue_comment(self, comment_id: int, body: str) -> Any:
+        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
 
-    def upsert_issue_comment(self, number: int, marker: str, body: str, deadline: float | None = None) -> Any:
-        """Edit the comment that starts with ``marker``, or post one. ``deadline``: as in ``request``, for all of it."""
+    def upsert_issue_comment(self, number: int, marker: str, body: str, unless: Callable[[], bool] | None = None) -> Any:
+        """Edit the comment that starts with ``marker``, or post one. ``unless`` is asked right before: true, and nothing is written."""
         # Only update an existing marker comment if it was authored by the
         # same identity the daemon uses to post. A different PR participant
         # who copy-pasted the marker text must not be edited; nor a reply of ours
         # that quotes it, so it counts at the start only.
         bot_login = self.bot_login()
-        limit: dict[str, Any] = {} if deadline is None else {"deadline": deadline}
-        for comment in self.list_issue_comments(number, **limit):
-            if not str(comment.get("body", "")).lstrip().startswith(marker):
-                continue
-            user = comment.get("user") or {}
-            author = str(user.get("login", "") or "")
-            if not bot_login or author != bot_login:
-                continue
-            return self.update_issue_comment(int(comment["id"]), body, **limit)
-        return self.create_issue_comment(number, body, **limit)
+        if not bot_login:
+            # A second comment beside the first one would never be corrected: asked again the next time.
+            self._bot_login = None
+            raise ServiceError(f"GitHub did not say whose comment to look for on #{number}")
+        found = own_marker_comment(self.list_issue_comments(number), marker, bot_login)
+        if unless is not None and unless():
+            return None
+        return self.create_issue_comment(number, body) if found is None else self.update_issue_comment(int(found["id"]), body)
 
     # Every PR comment of the repository updated since a time: what the
     # scheduler reads for @review-of-legends commands (mentions.py), oldest
@@ -4678,6 +4683,14 @@ def start_ui_diff_job(
     return ui_diff.Job(target, str((pr.get("head") or {}).get("sha") or "")).start()
 
 
+def own_marker_comment(comments: Iterable[dict[str, Any]], marker: str, bot_login: str) -> dict[str, Any] | None:
+    """The service's comment that opens with ``marker``: not somebody else's copy of it, nor a reply of ours that quotes it."""
+    return next((
+        comment for comment in comments
+        if bot_login and str((comment.get("user") or {}).get("login") or "") == bot_login
+        and str(comment.get("body") or "").lstrip().startswith(marker)), None)
+
+
 def post_ui_diff_section(client: Any, config: dict[str, Any], number: int, section: str) -> Any:
     """Put ``section`` on the service's own outline comment, replacing the last one.
 
@@ -4687,15 +4700,9 @@ def post_ui_diff_section(client: Any, config: dict[str, Any], number: int, secti
     outline (visual_outline_exists).
     """
     marker = config.get("visual_marker", VISUAL_MARKER)
-    bot_login = client.bot_login()
-    for comment in client.list_issue_comments(int(number)):
-        body = str(comment.get("body", ""))
-        if marker not in body:
-            continue
-        author = str((comment.get("user") or {}).get("login", "") or "")
-        if not bot_login or author != bot_login:
-            continue
-        return client.update_issue_comment(int(comment["id"]), ui_diff.merge_section(body, section))
+    found = own_marker_comment(client.list_issue_comments(int(number)), marker, client.bot_login())
+    if found is not None:
+        return client.update_issue_comment(int(found["id"]), ui_diff.merge_section(str(found.get("body") or ""), section))
     return client.create_issue_comment(int(number), ui_diff.merge_section(ui_diff.pending_outline_body(marker), section))
 
 
@@ -5162,6 +5169,7 @@ def update_progress_comment(
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
+    unless: Callable[[], bool] | None = None,
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -5176,7 +5184,8 @@ def update_progress_comment(
         visual_meta=visual_meta,
         schedule=schedule,
     )
-    client.upsert_issue_comment(int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body)
+    client.upsert_issue_comment(
+        int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body, **({"unless": unless} if unless else {}))
 
 
 def try_update_progress_comment(
@@ -5193,6 +5202,7 @@ def try_update_progress_comment(
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
+    unless: Callable[[], bool] | None = None,
 ) -> None:
     if dry_run or not progress_comment_enabled(config):
         return
@@ -5210,8 +5220,9 @@ def try_update_progress_comment(
             summary_meta=summary_meta,
             visual_meta=visual_meta,
             schedule=schedule,
-            )
-    except ServiceError as exc:
+            unless=unless,
+        )
+    except Exception as exc:  # noqa: BLE001 - only a comment: whatever breaks here must not count as a failed attempt
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
 
 
@@ -5611,8 +5622,10 @@ def build_review_body(
             f"Tokens ({scope}): {format_token_pair(totals)} "
             f"({totals['agents_with_usage']}/{invocations} runner invocations reported usage)"
         )
+    time_line = None  # where it is
     if time_account:
         lines[-1] += "  "
+        time_line = len(lines)
         lines.append(f"Time: {timing.headline(time_account)}")
     if files_total is not None:
         lines[-1] += "  "
@@ -5770,12 +5783,15 @@ def build_review_body(
             told.extend(part)
         lines[time_at:time_at] = [*told, ""] if told else []
     lines.append(footer)
+    if time_line is not None and sum(len(line) + 1 for line in lines) - 1 > MAX_REVIEW_BODY_CHARS:
+        del lines[time_line]  # never the reason why GitHub refuses a review
     return "\n".join(lines)
 
 
 def inert_text(text: str) -> str:
     """``plain_report_text`` in which a handle notifies nobody and an address is no link."""
-    return plain_report_text(text).replace("@", "@\u200b").replace("://", ":\u200b//")
+    text = plain_report_text(text).replace("@", "@\u200b").replace("://", ":\u200b//")
+    return re.sub(r"(?i)\bwww\.", lambda found: found[0][:-1] + "\u200b.", text)
 
 
 def code_span(text: str) -> str:
@@ -7904,14 +7920,14 @@ def review_pr(
 
     def progress(phase: str, note: str = "", over: bool = False) -> None:
         """Bring the live comment up to date; ``over``: the attempt has ended, posted or not."""
+        if over:
+            ended.set()  # first: an overdue note on its way is not written any more, and the lock comes free
+            recorder.open_comment = None
         with progress_lock:
             shown.update(phase=phase, note=note)
-            if over:
-                ended.set()
-                recorder.open_comment = None
             show_progress(phase, note, over)
 
-    def show_progress(phase: str, note: str, over: bool) -> None:
+    def show_progress(phase: str, note: str, over: bool, unless: Callable[[], bool] | None = None) -> None:
         now = dt.datetime.now(dt.timezone.utc)
         # The orchestrator waits for the reviewers it called: it is at work only without them.
         working = (session.at_work() if session is not None else []) or [
@@ -7932,6 +7948,7 @@ def review_pr(
             schedule=timing.schedule_lines(
                 progress_language, started_at, usual_time, now, time_zone, finished=over, working=working,
                 sized=diff_size is not None),
+            **({"unless": unless} if unless else {}),
         )
 
     def still_running(first: float) -> None:
@@ -7942,7 +7959,7 @@ def review_pr(
             try:
                 with progress_lock:
                     if not ended.is_set():
-                        show_progress(shown["phase"], shown["note"], False)
+                        show_progress(shown["phase"], shown["note"], False, unless=ended.is_set)
             except Exception as exc:  # noqa: BLE001 - only a comment
                 log(f"{client.repo} pr #{number}: WARNING updating the overdue progress comment failed: {exc}")
 
@@ -8014,7 +8031,7 @@ def review_pr(
                 RUNNING.expect(client.repo, number, started_at.timestamp() + usual_time.middle)
                 if required_ids:  # said again with the time, where the merge box shows it
                     done = timing.period(*usual_time.ends(started_at), time_zone)
-                    required_status("pending", f"required reviewers running: {', '.join(required_ids)}; done about {done}")
+                    required_status("pending", f"done about {done}; required reviewers running: {', '.join(required_ids)}")
                 progress("Fetching the change")
                 if recorder.open_comment is not None:
                     threading.Thread(target=still_running, args=(max(usual_time.high - timeline.total(), 0.0) + 1,), daemon=True,
@@ -8891,11 +8908,17 @@ def review_pr(
             # The review POST may even have landed (outcome unknown), so no "retry" advice.
             required_status("error", "review did not finish; check the dashboard")
         ended.set()
-        with progress_lock:  # a last write may be on its way: nothing of this attempt is written after this
-            pass
+        # An overdue note may be reading the comments: it writes nothing any more, and one that is being
+        # written gets a minute. The slot does not wait for a connection that never ends.
+        if progress_lock.acquire(timeout=COMMENT_WAIT_SECONDS):
+            progress_lock.release()
         if timeline.running:  # it raised: what was measured until then is all there will be
             timeline.stop()
             recorder.timing(time_account())
+
+
+#: Before the second try to say that an attempt broke off.
+INTERRUPTED_RETRY_SECONDS = 5.0
 
 
 def say_broken_off(
@@ -8919,10 +8942,14 @@ def say_broken_off(
     marker = config.get("progress_marker", PROGRESS_MARKER)
     lines = timing.broken_lines(
         language, str((pr.get("head") or {}).get("sha") or "")[:12], again, page if "/#run/" in page else "")
-    try:
-        client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
-    except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
-        log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
+    for pause in (INTERRUPTED_RETRY_SECONDS, None):  # nobody corrects this comment later
+        try:
+            client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
+            return
+        except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
+            log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
+        if pause is not None:
+            time.sleep(pause)
 
 
 def run_once(args: argparse.Namespace) -> int:
