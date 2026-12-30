@@ -108,6 +108,8 @@ describe('where the time went', () => {
     const table = [...walkElements(tree)].find((node) => node.id === 'time-participants' || (node.getAttribute && node.getAttribute('id') === 'time-participants'));
     assert.match(table.textContent, /Every participant \(2\)/);
     assert.match(table.textContent, /in 1,200 \/ out 30/);
+    const scroller = [...walkElements(table)].find((node) => node.getAttribute && node.getAttribute('role') === 'region');
+    assert.equal(scroller.getAttribute('tabindex'), '0', 'a keyboard must reach the last column');
     assert.match(table.textContent, /security14m13m 30s30s—1m17—/);
     assert.ok(!hasText(render(run({ timing: { ...timing, participants: [] } })), 'Every participant'));
   });

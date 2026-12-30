@@ -184,6 +184,27 @@ class QueueNotesTest(SchedulerTestCase):
         self.assertEqual([number for number, _ in self.notes], [2, 3, 3])
         self.assertIn("다음 차례입니다", self.notes[-1][1])
 
+    def test_the_three_minutes_begin_when_the_comment_is_there(self) -> None:
+        self.waiting(2, 3)
+        self.now += 60
+        write = self.scheduler._write_queue_note
+
+        def slowly(job, lines):
+            self.now += 100
+            return write(job, lines)
+
+        with mock.patch.object(self.scheduler, "_write_queue_note", slowly):
+            self.scheduler.tick()  # PR 3 is written 200 seconds after this began
+        self.jobs.release(9)
+        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
+        self.listing.prs[REPO] = [item for item in self.listing.prs[REPO] if item["number"] != 9]  # merged
+        self.now += 20
+        self.scheduler.tick()
+        self.assertEqual([number for number, _ in self.notes], [2, 3], "its place changed, but only 20 seconds ago it was told one")
+        self.now += 170
+        self.scheduler.tick()
+        self.assertEqual([number for number, _ in self.notes], [2, 3, 3])
+
     def test_no_more_than_three_a_watch(self) -> None:
         self.waiting(*range(2, 8))
         self.now += 60
