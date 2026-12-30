@@ -91,12 +91,14 @@ import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
 import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
 import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
+import { createNotificationsHandlers, emptyNotificationsModel } from './notifications.js';
 import { createOrchestratorHandlers, emptyOrchestratorModel as emptyOrchestrator } from './orchestrator.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
 import { renderRetrigger } from './view-retrigger.js';
 import { renderContributor } from './view-contributor.js';
+import { renderNotifications } from './view-notifications.js';
 import {
   acknowledgeRefusal,
   beginRetriggerLoad,
@@ -138,6 +140,7 @@ const dom = {
     history: document.getElementById('nav-history'),
     accounts: document.getElementById('nav-accounts'),
     agents: document.getElementById('nav-agents'),
+    notifications: document.getElementById('nav-notifications'),
     settings: document.getElementById('nav-settings'),
   },
 };
@@ -204,6 +207,7 @@ const state = {
   settings: { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false },
   agents: emptyAgents(),
   orchestrator: emptyOrchestrator(),
+  notifications: emptyNotificationsModel(),
   limits: emptyLimits(),
   repositories: emptyRepositories(),
   admins: emptyAdmins(),
@@ -241,6 +245,7 @@ function toSignIn(reason) {
   state.settings = { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false };
   state.agents = emptyAgents();
   state.orchestrator = emptyOrchestrator();
+  state.notifications = emptyNotificationsModel();
   state.limits = emptyLimits();
   state.repositories = emptyRepositories();
   state.admins = emptyAdmins();
@@ -409,6 +414,9 @@ const {
 
 const { loadOrchestrator, editOrchestrator, saveOrchestrator, resetOrchestrator } = createOrchestratorHandlers({
   getModel: () => state.orchestrator, getCatalog: () => state.settings.catalog, api, render, handleError,
+});
+const notificationHandlers = createNotificationsHandlers({
+  getModel: () => state.notifications, api, render, handleError,
 });
 
 const refreshers = {
@@ -1028,6 +1036,14 @@ function renderMain() {
     })]);
     return;
   }
+  if (route.view === 'notifications') {
+    replace(dom.main, [renderNotifications({
+      model: state.notifications,
+      email: state.identity ? state.identity.email : null,
+      handlers: notificationHandlers,
+    })]);
+    return;
+  }
   if (route.view === 'accounts') {
     replace(dom.main, [renderAccounts({
       usage: state.usage.data,
@@ -1309,6 +1325,9 @@ function onRouteChange() {
     }
     // The dispatch state comes from the queue, so the card can link the new attempt.
     if (!state.retries.loaded) loadRetries();
+  } else if (route.view === 'notifications') {
+    // Read again on every visit: linking an account happens on a pull request, not here.
+    notificationHandlers.loadNotifications();
   } else if (route.view === 'contributor') {
     // Nothing to load: the code is requested by the button.
     render();

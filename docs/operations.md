@@ -1462,9 +1462,10 @@ case does not matter, `[bot]` may follow the name):
 | `@review-of-legends lang <code>` | Reviews of **your** pull requests are written in that language. A code is 2-3 letters, optionally `-` and a 2-8 character region or script (`ko`, `en`, `ja`, `zh`, `zh-tw`, `pt-br`); `korean`/`한국어`/`kr`, `english`/`영어`, `japanese`/`일본어` and `chinese`/`중국어` work too. Stored lowercase, per GitHub login. |
 | `@review-of-legends lang off` | Clears it (`lang default` and `lang reset` too); reviews go back to the service default. |
 | `@review-of-legends lang` | Replies with your current language. An invalid code replies with the accepted forms and changes nothing. |
+| `@review-of-legends notify` | Replies with how you are told that a review is done. `notify slack`, `notify github`, `notify slack github` and `notify off` choose the channel; `notify start on` / `start off` adds or removes the message at the start. See *Notifications*. |
 | `@review-of-legends settings` | Replies with your settings and this list (`help`, `config`, or the mention alone, too). |
 | `@review-of-legends review` | A fresh review of this PR's current commit, **PR author only, once per head**. `rereview` and `retrigger` are aliases; the first word is case-insensitive. |
-| `@review-of-legends verify <code>` | Contributor gate: binds your GitHub login to the email you signed in to the dashboard with (the code is on its **Contributor** page, `#contributor`). See *Contributor gate*. |
+| `@review-of-legends verify <code>` | Contributor gate: binds your GitHub login to the email you signed in to the dashboard with (the code is on its **Contributor** page, `#contributor`). See *Contributor gate*; *Notifications* use the link too, also without a gate. |
 | `@review-of-legends I have read the Contributor Pledge and I agree to it.` | Contributor gate: signs `.github/CONTRIBUTOR_PLEDGE.md` (PR author only); the bot opens the pull request that adds you to `.github/APPROVED_CONTRIBUTORS`. See *Contributor gate*. |
 | `@review-of-legends <anything else>` | Feedback to the maintainers: the text from the mention to the end of the comment (up to 4,000 characters), with the repository, PR and comment link. |
 
@@ -1582,6 +1583,61 @@ change with the login and row id only, never the text.
 **Config** (`config/reviewer.json`): `mentions.default_reply_language`, `"ko"` (default) or
 `"en"`: the language of replies and of the welcome comment for someone who has not set one.
 Any other value fails at config load.
+
+## Notifications
+
+**In short:** when the review of a pull request is done, the person it belongs to gets a message: the
+result, how long it took and why, and a link. Each person chooses the channel.
+
+**Channels.** A Slack direct message, or a comment on the pull request that mentions the person, so
+that GitHub notifies them the way they set it up there (e-mail, phone). A newer mention of the same
+person replaces the older one. Somebody who never chose gets a Slack message once their Slack account
+can be found, else nothing.
+
+**Events.** *done* and *failed* by default, *started* (with the expected finish) on request. *Failed*
+is sent when the service does not try that commit again by itself.
+
+**How a person sets it.** `@review-of-legends notify ...` in a comment (*Talking to the bot*), or the
+**Notifications** page of the dashboard, which can also send a test message.
+
+**Whose pull request it is.** The author's. When a bot account opened it: the assignees and the
+co-authors of its commits, else the people `bot_authors` names for that bot. An address in a
+`Co-Authored-By` line is no proof of anything, so it counts only when it belongs to a person known
+here; a stranger's address in a commit reaches nobody.
+
+**How a Slack account is found.** By the member id an admin entered on the Notifications page (or in
+the config), else by address: the one the person signed in to the dashboard with, linked to their
+GitHub login with a one-time code (`#contributor`, then `@review-of-legends verify <code>`), or one an
+admin entered.
+
+**Setting up Slack.** Create a Slack app with a bot user and the bot scopes `chat:write`,
+`users:read` and `users:read.email`, install it to the workspace, and save its bot token (`xoxb-...`)
+in a file only the service's account can read:
+
+```sh
+install -m 600 /dev/null ~/.config/review-of-legends/slack.token
+pbpaste > ~/.config/review-of-legends/slack.token   # the token is on the clipboard
+```
+
+Then name the file in `config/reviewer.json`; the daemon reads both again by itself:
+
+```json
+"notifications": {"slack": {"token_file": "slack.token"}}
+```
+
+`notifications` in `config/reviewer.json` (absent: on, without Slack):
+
+- `enabled` (default `true`).
+- `slack.token_file` — relative to the config file. A file other accounts can read is not used.
+- `bot_authors` — `{"<bot login>": ["<github login>", ...]}`, the last resort described above.
+- `people` — `[{"github", "emails", "slack", "channels", "events"}]`, all but `github` optional. What is saved on the
+  dashboard or by a comment replaces these field by field.
+
+**Delivery.** A message is stored with the attempt and sent by a thread of the daemon, at most once per
+attempt, person, event and channel, also across a restart: one whose outcome is unknown is not sent
+again. When Slack asks to wait or cannot be reached it is tried up to five times; after six hours it is
+dropped as old news. Sending never delays or fails a review. The Notifications page shows what became of
+the last message to each person. This needs the dashboard store (`dashboard.enabled`).
 
 ## Contributor gate
 

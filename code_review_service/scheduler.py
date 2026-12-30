@@ -62,6 +62,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from . import dashboard_execution
 from . import gate
 from . import mentions
+from . import notify
 from . import author_review
 from . import service as svc
 from . import timing
@@ -81,6 +82,10 @@ QUEUE_NOTES_PER_TICK = 3
 # Seconds one of them may take, looking for the comment among the PR's others included:
 # the watcher writes it, and the PR's review does not start meanwhile.
 QUEUE_NOTE_SECONDS = 30.0
+
+
+# How often the outbox of notifications is looked at.
+NOTICE_POLL_SECONDS = 10.0
 # How often an idle thread re-checks the pause sentinel and a busy lock.
 PAUSE_POLL_SECONDS = 5.0
 # How often the watcher prunes run dirs past their retention (never strips clones).
@@ -285,6 +290,9 @@ class ReviewScheduler:
         # The contributor gate (gate.py): who may be reviewed, decided with caches.
         self._gatekeeper = gate.Gatekeeper(clock=self._monotonic, log=_log)
         self._gate_writes = GATE_WRITES_PER_TICK
+        # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own.
+        self._notifier = notify.Notifier(
+            lambda: self.config, self.config_path.parent, lambda: self.store, lambda repo: self._client_factory(repo), _log)
         # (repo, number) -> when its gate comment was last tried (the least recent goes first).
         self._gate_tried: Dict[Key, float] = {}
         # (repo, number, head) -> when its fork CI approval window started.
@@ -387,6 +395,11 @@ class ReviewScheduler:
     def start(self) -> None:
         self._started = True
         self._spawn(self._dispatcher, "dispatch")
+        try:
+            self._notifier.recover()
+        except Exception as exc:  # noqa: BLE001 - the reviews go on without messages
+            _log("WARNING the outbox of notifications could not be read: %s" % (exc,))
+        self._spawn(self._notice_loop, "notices")
         if self.store is not None:
             self._start_retry_thread()
 
@@ -394,6 +407,17 @@ class ReviewScheduler:
         if self._waiter is None:
             self._waiter = dashboard_execution.RetryWaiter(self.store, logger=_log)
         self._spawn(self._retry_loop, "retry")
+
+    def _notice_loop(self) -> None:
+        while True:
+            try:
+                self._notifier.drain()
+            except Exception as exc:  # noqa: BLE001 - a store that is down for a while; the messages wait in it
+                _log("WARNING sending notifications failed: %s" % (exc,))
+            with self._cond:
+                if self._stopping:
+                    return
+                self._cond.wait(NOTICE_POLL_SECONDS)
 
     def _spawn(self, target: Callable[[], None], name: str) -> threading.Thread:
         thread = threading.Thread(target=target, name=name, daemon=True)
@@ -1526,6 +1550,9 @@ class ReviewScheduler:
                         review=lambda command: self._author_review(client, repo, command),
                         contributor=lambda command: self._gatekeeper.handle_command(
                             client, self.store, self.config, repo, command,
+                        ),
+                        notifications=lambda command: notify.answer(
+                            self.store, self.config, repo, command, notify.slack_ready(self.config, self.config_path.parent),
                         ),
                     )
                 except ValueError as exc:

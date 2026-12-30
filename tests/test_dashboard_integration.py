@@ -90,6 +90,19 @@ class FakeStore:
     def review_times(self, repo=""):
         return list(self.past_reviews)
 
+    # -- notifications: nobody is known and nothing waits ------------------
+    def notify_people(self):
+        return []
+
+    def verified_addresses(self):
+        return []
+
+    def claim_notice(self, now, max_age):
+        return None
+
+    def close_interrupted_notices(self):
+        return 0
+
     # -- settings -------------------------------------------------------
     def get_setting(self, key):
         if self.fail_settings:

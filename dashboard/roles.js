@@ -35,13 +35,13 @@ export function describeRole(identity) {
 /** Navigation entries a role may open; `accounts` reads /api/usage, admin only. */
 export function visibleViews(identity) {
   return canAct(identity)
-    ? ['active', 'attention', 'history', 'accounts', 'agents', 'settings']
-    : ['active', 'attention', 'history', 'agents', 'settings'];
+    ? ['active', 'attention', 'history', 'accounts', 'agents', 'notifications', 'settings']
+    : ['active', 'attention', 'history', 'agents', 'notifications', 'settings'];
 }
 
 /** Every navigation entry that exists; `run` (attempt detail) is routable by
  *  every role but is not a nav entry, so it is deliberately absent here. */
-const NAV_VIEWS = ['active', 'attention', 'history', 'accounts', 'agents', 'settings'];
+const NAV_VIEWS = ['active', 'attention', 'history', 'accounts', 'agents', 'notifications', 'settings'];
 
 /** The view a role actually lands on: a nav entry the role may not open falls
  *  back to the queue instead of polling a route that answers 403. Views that

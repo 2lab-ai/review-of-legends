@@ -98,6 +98,23 @@ export class ApiClient {
     return this.request('/api/contributor/code', { method: 'POST', body: { github_login: githubLogin }, csrf: true });
   }
 
+  /** Your own accounts and, for an admin, everybody (notifications.js). */
+  notifications() {
+    return this.request('/api/notifications', { method: 'GET' });
+  }
+
+  putNotifications(login, fields) {
+    return this.request(`/api/notifications/${encodeURIComponent(login)}`, { method: 'PUT', body: fields, csrf: true });
+  }
+
+  deleteNotifications(login) {
+    return this.request(`/api/notifications/${encodeURIComponent(login)}`, { method: 'DELETE', csrf: true });
+  }
+
+  testNotification(login) {
+    return this.request(`/api/notifications/${encodeURIComponent(login)}/test`, { method: 'POST', csrf: true });
+  }
+
   async me() {
     const data = await this.request('/api/me', { method: 'GET' });
     const identity = data && typeof data === 'object' ? data : {};

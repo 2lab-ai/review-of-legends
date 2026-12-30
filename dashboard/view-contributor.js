@@ -25,12 +25,12 @@ export function renderContributor({
 } = {}) {
   const command = code ? `@review-of-legends verify ${code}` : '';
   return el('section', { class: 'panel', 'aria-labelledby': 'contributor-heading' }, [
-    el('h1', { class: 'panel__title', id: 'contributor-heading', text: 'Verify your email for pull request reviews' }),
+    el('h1', { class: 'panel__title', id: 'contributor-heading', text: 'Link your GitHub account to your email' }),
     el('p', {
       class: 'prose',
       text:
-        'Repositories with a contributor gate review pull requests only from approved contributors. '
-        + 'An account at a trusted email domain is approved once its GitHub login is bound to the email you signed in with.',
+        'This binds your GitHub login to the email you signed in with. It is how notifications about your reviews reach you, '
+        + 'and repositories with a contributor gate approve an account at a trusted email domain this way.',
     }),
     email ? field('Signed in as', email) : null,
     el('label', { class: 'field', for: 'contributor-login' }, [
@@ -54,7 +54,7 @@ export function renderContributor({
         expiresAt ? field('Expires', formatTimestamp(expiresAt)) : null,
         el('p', {
           class: 'prose prose--quiet',
-          text: 'The code works once. The bot replies on the pull request; reviews start within a minute when the domain is trusted there.',
+          text: 'The code works once. The bot replies on the pull request. Where a contributor gate trusts your domain, reviews start within a minute.',
         }),
       ])
       : null,

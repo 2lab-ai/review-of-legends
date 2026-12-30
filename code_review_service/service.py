@@ -36,6 +36,7 @@ from . import contributors
 from . import dashboard_execution
 from . import gate
 from . import mentions
+from . import notify
 from . import orchestrator
 from . import pr_diff
 from . import review_limits
@@ -375,6 +376,10 @@ def load_config(path: Path) -> dict[str, Any]:
     ):
         raise ServiceError("config.watch_interval_seconds must be a positive integer")
     review_caps(config)
+    try:
+        notify.settings(config)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
     time_zone = config.get("display_time_zone")
     if time_zone not in (None, "") and not timing.is_zone(time_zone):
         raise ServiceError(
@@ -8433,6 +8438,8 @@ def review_pr(
                             except OSError as exc:
                                 log(f"{repo} pr #{number}: WARNING state save after a failed review failed: {exc}")
                     note = f"{note} {auto_retry_note(config, entry)}"
+                    if next_auto_retry_at(config, entry) is None:
+                        tell(notify.FAILED, reason=error)
                 # An earlier approval that could not be dismissed is said here too:
                 # without a posted review, settle never runs to say it.
                 progress("Review not posted", note=" ".join(filter(None, [note, stale_note, *status_notes])), over=True)
@@ -8776,6 +8783,8 @@ def review_pr(
                 total_agents=len(called),
                 llm=attempt_llm(),
             )
+            tell(notify.DONE, review_url=review_url, counts=collections.Counter(
+                priority for result in results for priority in map(extract_priority, result.get("findings") or []) if priority is not None))
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
@@ -8946,9 +8955,21 @@ def run_once(args: argparse.Namespace) -> int:
     except dashboard_execution.ExecutorBusy as exc:
         raise ServiceError(str(exc)) from exc
     try:
-        return _run_once_locked(args, config, config_path, state_path, lock)
+        result = _run_once_locked(args, config, config_path, state_path, lock)
+        if not args.dry_run:
+            send_notices(config, config_path, state_path)
+        return result
     finally:
         lock.release()
+
+
+def send_notices(config: dict[str, Any], config_path: Path, state_path: Path) -> None:
+    """Send what the reviews of a ``once`` cycle put into the outbox; the daemon has a thread for it."""
+    store = dashboard_execution.open_store(config, state_path, logger=log)
+    try:
+        notify.Notifier(lambda: config, config_path.parent, lambda: store, lambda repo: make_github_client(repo, config), log).drain()
+    except Exception as exc:  # noqa: BLE001 - messages never fail a cycle
+        log(f"WARNING sending notifications failed: {exc}")
 
 
 def _run_once_locked(
@@ -9196,6 +9217,28 @@ def count_raised_review(
         except OSError as exc:
             log(f"{repository} pr #{number}: WARNING state save after a raised review failed: {exc}")
         return dict(entry)
+
+
+def review_facts(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
+    """What every message about a review names (notify.message)."""
+    return {"repo": repo, "number": int(pr.get("number") or 0), "title": pr.get("title"), "url": pr.get("html_url")}
+
+
+def tell_given_up(
+    client: Any, config: dict[str, Any], config_path: Path, recorder: dashboard_execution.DashboardRecorder, state: dict[str, Any],
+    repository: str, pr: Any, exc: Exception,
+) -> None:
+    """Tell the people of ``pr`` that its review raised, once the service does not try this commit again by itself."""
+    if not isinstance(pr, dict) or not recorder.run_id:
+        return
+    number, head = pr.get("number"), str((pr.get("head") or {}).get("sha") or "")
+    with STATE_LOCK:
+        current = repo_state(state, repository)
+        entry = (current.get("failed") or {}).get(str(number)) if isinstance(current.get("failed"), dict) else None
+        waits = isinstance(entry, dict) and entry.get("head_sha") == head and next_auto_retry_at(config, entry) is not None
+    if not waits:
+        recorder.tell(config, config_path.parent, notify.FAILED, pr, {**review_facts(repository, pr), "reason": str(exc)},
+                      lambda: client.list_commit_messages(int(pr["number"])))
 
 
 def run_poll_review(
