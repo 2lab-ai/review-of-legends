@@ -741,7 +741,7 @@ class ReviewPrReuseTest(_ReviewPrHarness):
         self.assertEqual({agent_id: row.get("reused") for agent_id, row in rows.items()}, {"a": True, "b": True, "arch": None, "orchestrator": None})
         self.assertEqual((rows["a"]["status"], rows["a"]["model"]), ("done", "gpt-6-astra[1m]"), "the reused row keeps its models")
         progress = client.progress_bodies[-1]
-        self.assertIn("Reused from the previous attempt (not run again): a, b.", progress)
+        self.assertIn("이전 시도의 결과를 그대로 썼습니다(다시 실행하지 않음): a, b.", progress)
         self.assertIn("| 1 | orchestrator | ", progress)
         self.assertIn("| 2 | a | ", progress, "the table keeps its format")
 

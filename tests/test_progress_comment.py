@@ -135,6 +135,10 @@ class ProgressCommentTest(unittest.TestCase):
         entries["security"].update(reused=True, status="done")
         self.assertIn("called: **1**. The table below", body(entries, over=False))
         self.assertIn("**Progress: 1 of 2 done**", body(entries, over=False))
+        self.assertIn("\nReused from the previous attempt (not run again): security.\n", body(entries, over=False))
+        entries["correctness"].update(reused=True, status="done")
+        self.assertNotIn("chooses the reviewers", body(entries, over=False), "all of it was there before")
+        self.assertIn("chooses the reviewers", body({}, over=False))
 
     def test_progress_table_cell_sanitizes_pipes_and_newlines(self) -> None:
         self.assertEqual(svc.progress_table_cell("a | b\nc"), "a \\| b c")

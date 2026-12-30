@@ -5295,12 +5295,14 @@ _PROGRESS_WORDS = {
     "ko": {
         "choosing": "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.", "called": "오케스트레이터가 리뷰어 **{total}개**를 호출했습니다.",
         "how": "결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 오케스트레이터가 확인한 최종 리포트는 별도 PR review 로 제출합니다.",
-        "progress": "**진행 상황: {completed} / {total} 완료**", "result": "결과 요약", "started": "시작", "updated": "업데이트",
+        "progress": "**진행 상황: {completed} / {total} 완료**", "result": "결과 요약",
+        "reused": "이전 시도의 결과를 그대로 썼습니다(다시 실행하지 않음)", "started": "시작", "updated": "업데이트",
     },
     "en": {
         "choosing": "The orchestrator reads the change and chooses the reviewers.", "called": "Reviewers the orchestrator called: **{total}**.",
         "how": "The table below follows their results. The final report, checked by the orchestrator, is posted as a separate PR review.",
-        "progress": "**Progress: {completed} of {total} done**", "result": "Result", "started": "Started", "updated": "Updated",
+        "progress": "**Progress: {completed} of {total} done**", "result": "Result",
+        "reused": "Reused from the previous attempt (not run again)", "started": "Started", "updated": "Updated",
     },
 }
 
@@ -5331,7 +5333,9 @@ def build_progress_comment_body(
     total = len(reviewers)
     # Results kept from an earlier attempt have a row, but nobody was called for them.
     called = sum(1 for entry in reviewers if not entry.get("reused"))
-    intro = ([say["called"].format(total=called)] if called else [] if over else [say["choosing"]]) + ([] if over else [say["how"]])
+    intro = [say["called"].format(total=called)] if called else [say["choosing"]] if not total and not over else []
+    if not over:
+        intro.append(say["how"])
     updated_at = dt.datetime.now(dt.timezone.utc)
     lines = [
         marker,
@@ -5368,7 +5372,7 @@ def build_progress_comment_body(
     reused = [str(entry["agent"]) for entry in entries.values() if entry.get("reused")]
     if reused:
         # A dashboard retry of a failed attempt kept these agents' results.
-        lines.extend(["", f"Reused from the previous attempt (not run again): {progress_table_cell(', '.join(reused))}."])
+        lines.extend(["", f"{say['reused']}: {progress_table_cell(', '.join(reused))}."])
     extra_rows = [row for row in (visual_meta, summary_meta) if row]
     totals = llm_totals(list(entries.values()) + extra_rows)
     if totals["agents_with_usage"]:
