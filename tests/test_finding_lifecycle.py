@@ -1779,7 +1779,7 @@ class GateRoundTwoTest(unittest.TestCase):
                 svc.REVIEWED_BASE_KEY: "b" * 12, svc.REVIEWED_DIFF_KEY: svc.review_diff_fingerprint(client.list_files(5))}
         reuse = {"run_id": "run-earlier", "head_sha": "head12345678", "results": {"security": kept}}
         self.assertTrue(_review(client, {}, reuse=reuse))
-        self.assertIn("Reused from the previous attempt", client.progress_bodies[-1])
+        self.assertIn("이전 시도의 결과를 그대로 썼습니다", client.progress_bodies[-1])
         self.assertEqual(client.resolves(), ["T2"], "security read an earlier attempt's diff, not this one")
 
     def test_a_comment_with_a_reused_finding_records_no_instructions_key(self) -> None:

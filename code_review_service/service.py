@@ -5289,6 +5289,24 @@ def progress_table_cell(value: Any) -> str:
     return text or "—"
 
 
+# The live comment's own sentences, in the language of its lines about the time (timing.words). The phase and the notes,
+# which come from many places, are in English.
+_PROGRESS_WORDS = {
+    "ko": {
+        "choosing": "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.", "called": "오케스트레이터가 리뷰어 **{total}개**를 호출했습니다.",
+        "how": "결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 오케스트레이터가 확인한 최종 리포트는 별도 PR review 로 제출합니다.",
+        "progress": "**진행 상황: {completed} / {total} 완료**", "result": "결과 요약",
+        "reused": "이전 시도의 결과를 그대로 썼습니다(다시 실행하지 않음)", "started": "시작", "updated": "업데이트",
+    },
+    "en": {
+        "choosing": "The orchestrator reads the change and chooses the reviewers.", "called": "Reviewers the orchestrator called: **{total}**.",
+        "how": "The table below follows their results. The final report, checked by the orchestrator, is posted as a separate PR review.",
+        "progress": "**Progress: {completed} of {total} done**", "result": "Result",
+        "reused": "Reused from the previous attempt (not run again)", "started": "Started", "updated": "Updated",
+    },
+}
+
+
 def build_progress_comment_body(
     config: dict[str, Any],
     pr: dict[str, Any],
@@ -5301,23 +5319,32 @@ def build_progress_comment_body(
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
+    language: str = "ko",
+    over: bool = False,
 ) -> str:
-    """The live comment of a review. ``schedule`` (timing.schedule_lines): when it started and when it will be done."""
+    """The live comment of a review. ``schedule`` (timing.schedule_lines): when it started and when it will be done.
+
+    ``over``: the attempt has ended, posted or not (``phase`` says which).
+    """
+    say = _PROGRESS_WORDS.get(language, _PROGRESS_WORDS["en"])
     marker = config.get("progress_marker", PROGRESS_MARKER)
     reviewers = [entry for key, entry in entries.items() if key != orchestrator.ID]
     completed = sum(1 for entry in reviewers if entry.get("status") in {"done", "failed", "skipped"})
     total = len(reviewers)
+    # Results kept from an earlier attempt have a row, but nobody was called for them.
+    called = sum(1 for entry in reviewers if not entry.get("reused"))
+    intro = [say["called"].format(total=called)] if called else [say["choosing"]] if not total and not over else []
+    if not over:
+        intro.append(say["how"])
     updated_at = dt.datetime.now(dt.timezone.utc)
     lines = [
         marker,
         "",
-        "## Auto Review In Progress",
+        "## Auto Review Ended" if over else "## Auto Review In Progress",
         "",
         *([*schedule, ""] if schedule else []),
-        (f"오케스트레이터가 리뷰어 **{total}개**를 호출했습니다." if total else "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.")
-        + " 결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 오케스트레이터가 확인한 최종 리포트는 별도 PR review 로 제출합니다.",
-        "",
-        f"**진행 상황: {completed} / {total} 완료**",
+        *([" ".join(intro), ""] if intro else []),
+        say["progress"].format(completed=completed, total=total),
         "",
         f"**Phase:** {phase}",
     ]
@@ -5328,7 +5355,7 @@ def build_progress_comment_body(
     lines.extend(
         [
             "",
-            "| # | Reviewer | Focus | Status | Model · effort | Tokens | 결과 요약 |",
+            f"| # | Reviewer | Focus | Status | Model · effort | Tokens | {say['result']} |",
             "|---|----------|-------|--------|----------------|--------|---------|",
         ]
     )
@@ -5345,7 +5372,7 @@ def build_progress_comment_body(
     reused = [str(entry["agent"]) for entry in entries.values() if entry.get("reused")]
     if reused:
         # A dashboard retry of a failed attempt kept these agents' results.
-        lines.extend(["", f"Reused from the previous attempt (not run again): {progress_table_cell(', '.join(reused))}."])
+        lines.extend(["", f"{say['reused']}: {progress_table_cell(', '.join(reused))}."])
     extra_rows = [row for row in (visual_meta, summary_meta) if row]
     totals = llm_totals(list(entries.values()) + extra_rows)
     if totals["agents_with_usage"]:
@@ -5361,8 +5388,9 @@ def build_progress_comment_body(
     lines.extend(
         [
             "",
-            f"— 시작: {started_at.strftime('%Y-%m-%d %H:%M UTC')} · "
-            f"업데이트: {updated_at.strftime('%Y-%m-%d %H:%M UTC')} · "
+            # ``schedule`` says when it started, on the clock of the reader.
+            "— " + ("" if schedule else f"{say['started']}: {started_at.strftime('%Y-%m-%d %H:%M UTC')} · ")
+            + f"{say['updated']}: {updated_at.strftime('%Y-%m-%d %H:%M UTC')} · "
             f"PR head: `{head_sha[:7]}` · PR #{pr.get('number')}",
             f"<!-- review-of-legends-progress-head-sha:{head_sha} -->",
         ]
@@ -5391,6 +5419,8 @@ def update_progress_comment(
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
     unless: Callable[[], bool] | None = None,
+    language: str = "ko",
+    over: bool = False,
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -5404,6 +5434,8 @@ def update_progress_comment(
         summary_meta=summary_meta,
         visual_meta=visual_meta,
         schedule=schedule,
+        language=language,
+        over=over,
     )
     client.upsert_issue_comment(
         int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body, **({"unless": unless} if unless else {}))
@@ -5424,6 +5456,8 @@ def try_update_progress_comment(
     visual_meta: dict[str, Any] | None = None,
     schedule: Iterable[str] = (),
     unless: Callable[[], bool] | None = None,
+    language: str = "ko",
+    over: bool = False,
 ) -> bool:
     """Whether the comment says it now, or needs not."""
     if dry_run or not progress_comment_enabled(config):
@@ -5443,6 +5477,8 @@ def try_update_progress_comment(
             visual_meta=visual_meta,
             schedule=schedule,
             unless=unless,
+            language=language,
+            over=over,
         )
         return True
     except Exception as exc:  # noqa: BLE001 - only a comment: whatever breaks here must not count as a failed attempt
@@ -8220,6 +8256,8 @@ def review_pr(
             schedule=timing.schedule_lines(
                 progress_language, started_at, usual_time, now, time_zone, finished=over, working=working,
                 sized=diff_size is not None),
+            language=progress_language,
+            over=over,
             **({"unless": unless} if unless else {}),
         )
 

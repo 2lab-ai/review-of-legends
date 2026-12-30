@@ -304,6 +304,10 @@ class InTheReviewTest(Review):
         for body in self.client.progress_bodies[1:-1]:
             self.assertRegex(body, r"\*\*Started\*\* \d\d-\d\d \d\d:\d\d KST · \*\*Expected to finish\*\* ")
         self.assertRegex(self.client.progress_bodies[-1], r"\*\*Started\*\* .* KST · \*\*Finished\*\* \d\d:\d\d KST · took \d+ s")
+        self.assertEqual(
+            [body.split("\n")[2] for body in self.client.progress_bodies],
+            ["## Auto Review In Progress"] * (len(self.client.progress_bodies) - 1) + ["## Auto Review Ended"])
+        self.assertNotRegex("\n".join(self.client.progress_bodies), "[가-힣]")
         pending = [text for name, state, text in self.client.statuses if name.startswith("review-of-legends/required") and state == "pending"]
         self.assertRegex(pending[-1], r"^done about \d\d:\d\d to \d\d:\d\d KST; required reviewers running: correctness", "the time is not what gets cut")
         self.assertIsNone(svc.RUNNING.end_of("owner/repo", 3), "it does not count as running any more")

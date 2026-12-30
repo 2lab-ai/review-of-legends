@@ -820,6 +820,57 @@ class PauseTest(SchedulerTestCase):
         scheduler.control()
         self.assertEqual(self.sweeps, 2)
 
+    def test_a_message_goes_out_during_a_pause_while_another_review_runs_and_whoever_paused_waits_for_it(self) -> None:
+        store, scheduler = DashboardStore(self.tmp / "outbox.sqlite3"), self.make()
+        began, answered = threading.Semaphore(0), threading.Event()
+
+        def deliver(_store: Any, row: Dict[str, Any]) -> Any:
+            began.release()  # GitHub is asked who may read it, say
+            answered.wait(10)
+            return "sent", "", 0.0, True
+
+        def statuses() -> List[str]:
+            with store._connect() as conn:
+                return [row["status"] for row in conn.execute("SELECT status FROM notices ORDER BY id")]
+
+        scheduler._notifier._store = lambda: store
+        with mock.patch.object(scheduler._notifier, "_deliver", deliver), mock.patch.object(sched_mod, "NOTICE_POLL_SECONDS", 0.01):
+            self.started(scheduler)
+            self.addCleanup(answered.set)
+            self.listing.prs[REPO] = [pr(1, "a" * 40)]
+            scheduler.tick()
+            self.assertTrue(wait_for(lambda: self.jobs.numbers() == [1]))
+            self.paused = True
+            scheduler.control()
+            for number in (7, 8):
+                store.add_notice("run-%d" % number, 1, "octo", "done", "slack", REPO, number, "done")
+            self.assertTrue(began.acquire(timeout=5), "it goes out during the pause")
+            self.jobs.release(1)
+            with scheduler._cond:
+                self.assertTrue(scheduler._cond.wait_for(lambda: not scheduler._in_flight, 5))
+                self.assertTrue(self.lock.held, "the service could be stopped in the middle of it")
+            answered.set()
+            self.assertTrue(wait_for(lambda: not self.lock.held))
+            time.sleep(0.05)
+            self.assertEqual(statuses(), ["sent", "queued"], "no other one begins once the last review has ended")
+            self.paused = False
+            scheduler.control()
+            self.assertTrue(wait_for(lambda: statuses() == ["sent", "sent"]))
+
+    def test_a_round_without_a_share_of_the_lock_begins_nothing_during_a_pause(self) -> None:
+        scheduler = self.make()
+        scheduler._leases = 1  # a review that began after the round did
+        self.assertFalse(scheduler._notices_halted())
+        self.paused = True
+        self.assertTrue(scheduler._notices_halted())
+
+    def test_a_sending_thread_that_ends_gives_its_share_back(self) -> None:
+        scheduler = self.make()
+        scheduler._leases = 1
+        with mock.patch.object(scheduler._notifier, "drain", side_effect=SystemExit), self.assertRaises(SystemExit):
+            scheduler._notice_loop()
+        self.assertEqual((scheduler._leases, scheduler._sharing), (1, False))
+
     def test_the_lock_is_held_only_while_work_runs(self) -> None:
         scheduler = self.started(self.make())
         self.assertFalse(self.lock.held)

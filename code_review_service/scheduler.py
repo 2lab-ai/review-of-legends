@@ -296,10 +296,11 @@ class ReviewScheduler:
         # The contributor gate (gate.py): who may be reviewed, decided with caches.
         self._gatekeeper = gate.Gatekeeper(clock=self._monotonic, log=_log)
         self._gate_writes = GATE_WRITES_PER_TICK
-        # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own.
+        # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own (_notice_loop).
+        self._sharing = False
         self._notifier = notify.Notifier(
             lambda: self.config, self.config_path.parent, lambda: self.store, lambda repo: self._client_factory(repo), _log,
-            halted=lambda: self._stopping or self._stop_requested(), github_rests=lambda: self._monotonic() < self._mentions_resume_at)
+            halted=self._notices_halted, github_rests=lambda: self._monotonic() < self._mentions_resume_at)
         # (repo, number) -> when its gate comment was last tried (the least recent goes first).
         self._gate_tried: Dict[Key, float] = {}
         # (repo, number, head) -> when its fork CI approval window started.
@@ -412,15 +413,36 @@ class ReviewScheduler:
         self._spawn(self._retry_loop, "retry")
 
     def _notice_loop(self) -> None:
+        """Send what waits in the outbox, also during a pause for as long as something else holds the executor lock.
+
+        A round takes a share of that lock then. A deploy waits for the lock before it stops the service, so it waits
+        for a message on its way too: one cut off in between is not sent again, for it may have arrived.
+        """
         while True:
+            with self._cond:
+                self._sharing = self._leases > 0
+                self._leases += self._sharing
             try:
                 self._notifier.drain()
             except Exception as exc:  # noqa: BLE001 - a store that is down for a while; the messages wait in it
                 _log("WARNING sending notifications failed: %s" % (exc,))
+            finally:
+                with self._cond:
+                    if self._sharing and self._leases > 1:
+                        self._leases -= 1  # changes nothing for anybody who waits, so it wakes nobody
+                    elif self._sharing:
+                        self._unlease_locked()
+                    self._sharing = False
             with self._cond:
                 if self._stopping:
                     return
                 self._cond.wait(NOTICE_POLL_SECONDS)
+
+    def _notices_halted(self) -> bool:
+        """Whether no further message may begin: the service stops, or a deploy would not wait for it."""
+        if self._sharing:
+            return self._stopping or self._leases < 2  # only this share is left: the round ends and gives it back
+        return self._stopping or self._stop_requested()
 
     def _spawn(self, target: Callable[[], None], name: str) -> threading.Thread:
         thread = threading.Thread(target=target, name=name, daemon=True)

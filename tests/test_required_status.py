@@ -219,7 +219,7 @@ class RequiredStatusTest(unittest.TestCase):
         posted, client, _ = self._run(required=("arch", "b"),
                                       reuse={"run_id": failed["id"], "head_sha": HEAD, "results": kept})
         self.assertTrue(posted)
-        self.assertIn("Reused from the previous attempt (not run again): a, arch.", client.progress_bodies[-1])
+        self.assertIn("이전 시도의 결과를 그대로 썼습니다(다시 실행하지 않음): a, arch.", client.progress_bodies[-1])
         self.assertIn('- **arch**: patch is correct (no P0/P1 finding; the agent wrote "patch is incorrect")',
                       client.review_bodies[-1])
         self.assertNotIn("Required review failed", client.review_bodies[-1])
