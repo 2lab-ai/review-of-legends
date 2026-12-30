@@ -39,6 +39,8 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import notify
+
 #: Dashboard store key of the operator's per-repository choices:
 #: ``{"repositories": {"owner/name": {"enabled": bool, "ui_diff": bool}}}``.
 #: Either flag may be absent (the config decides that one).
@@ -660,8 +662,8 @@ _ESCAPE_RULES = [
 
 def _secret_paths(config: Dict[str, Any], config_dir: Path, block: Dict[str, Any]) -> List[Any]:
     """What no ui-diff step may read or write: the configured ``deny`` paths, the
-    GitHub App key's directory (resolved), the dashboard database, the review
-    ledger, and the review work directory (other reviews' clones)."""
+    GitHub App key's directory (resolved), the Slack token's file, the dashboard
+    database, the review ledger, and the review work directory (other reviews' clones)."""
     service_root = Path(config_dir).resolve().parent
     work = Path(os.path.expanduser(str(config.get("work_dir") or "data/work")))
     work = work if work.is_absolute() else service_root / work
@@ -671,6 +673,9 @@ def _secret_paths(config: Dict[str, Any], config_dir: Path, block: Dict[str, Any
         # Resolved first (``~`` expanded before that): a symlinked key is
         # protected where it really lives.
         deny.append(Path(os.path.realpath(os.path.expanduser(str(app["private_key_path"])))).parent)
+    slack_token = notify.token_path(config, config_dir)
+    if slack_token is not None:  # no link (notify.read_token), but its folder may be reached through one
+        deny += [slack_token, Path(os.path.realpath(str(slack_token.parent))) / slack_token.name]
     deny.append(service_root / "data" / "dashboard")
     state = Path(os.path.expanduser(str(config.get("state_path") or "data/state.json")))
     deny.append(state if state.is_absolute() else service_root / state)

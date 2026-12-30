@@ -37,6 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import notify
 # Single source of truth for run statuses lives in the store (W1).
 from .dashboard_store import TERMINAL_RUN_STATUSES, DashboardStore
 # Per-agent dashboard overrides: key ``agent:<id>`` (dashboard_store.AGENT_SETTING_PREFIX).
@@ -397,7 +398,13 @@ class DashboardRecorder:
         self._requested_at = requested_at
         #: The language of the live comment while it says that this attempt waits or runs; None once it says how that ended.
         self.open_comment = None  # type: Optional[str]
+        #: What a message about this attempt needs (notify.py): the addresses in the reviewed commits of a bot's pull
+        #: request, how far the attempt got, and whether its people know (or must not be told) how it ended.
+        self.co_authors = ()  # type: Tuple[str, ...]
+        self.last_stage = ""
+        self.end_told = False
         self._unsaved_timing = None  # type: Optional[Dict[str, Any]]
+        self._notes_seen = None  # type: Optional[int]
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -472,6 +479,7 @@ class DashboardRecorder:
         return self.run_id
 
     def stage(self, stage: str, required: bool = False, **fields: Any) -> None:
+        self.last_stage = stage
         self._update("running", required=required, stage=stage, **fields)
 
     def agents(self, entries: Any, stage: Optional[str] = None, **fields: Any) -> None:
@@ -501,6 +509,67 @@ class DashboardRecorder:
         except Exception as exc:  # noqa: BLE001 - an estimate must never cost the review
             self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
             return []
+
+    def notes(self, repo_id: int) -> Tuple[List[Dict[str, Any]], str]:
+        """The pages and reviewers kept for a repository and, when they cannot be read, why."""
+        if self._store is None or not repo_id:
+            return [], "there is no store to keep it in" if repo_id else "GitHub did not say which repository this is"
+        try:
+            self._notes_seen = self._store.repo_notes_mark(repo_id)  # first: what is deleted after it was read is not brought back
+            return self._store.repo_notes(repo_id), ""
+        except Exception as exc:  # noqa: BLE001 - a review without its memory is still a review
+            self._log("WARNING dashboard: reading what is kept for repository %d failed: %r" % (repo_id, exc))
+            return [], "what is kept for this repository could not be read"
+
+    def keep_notes(
+        self, repo_id: int, repo: str, pr: int, edits: List[Dict[str, Any]], limits: Dict[str, int], used: List[Tuple[str, int]],
+        may_not: Callable[[], str] = lambda: "",
+    ) -> str:
+        """Write what this review staged and count the kept reviewers it called; what became of it, in a sentence.
+
+        ``may_not`` is asked right before the texts are written: why they may not
+        be, "" when they may. Best effort: the review is posted already.
+        """
+        if self._store is None or not (edits or used):
+            return ""
+        names = ["%s %s" % (edit["kind"], edit["name"]) for edit in edits]
+        refused = may_not() if edits else ""
+        if refused:
+            self._log("%s pr #%d: nothing written for later reviews: %s" % (repo, pr, refused))
+            return "Nothing was written for later reviews (%s): %s." % (", ".join(names), refused)
+        try:
+            problems = self._store.write_repo_notes(repo_id, edits, "orchestrator", limits, repo=repo, pr=pr, run_id=self.run_id, used=used, seen=self._notes_seen)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARNING dashboard: writing what is kept for %s failed: %r" % (repo, exc))
+            return "Nothing was written for later reviews (%s): the store refused it." % ", ".join(names) if edits else ""
+        written = [name for name, problem in zip(names, problems) if not problem]
+        left_out = ["%s (%s)" % (name, problem) for name, problem in zip(names, problems) if problem]
+        note = " ".join(filter(None, [
+            "Written for later reviews: %s." % ", ".join(written) if written else "",
+            "Not written: %s." % ", ".join(left_out) if left_out else "",
+        ]))
+        if note:
+            self._log("%s pr #%d: %s" % (repo, pr, note))
+        return note
+
+    def tell(self, config: Dict[str, Any], config_dir: Path, event: str, pr: Dict[str, Any], facts: Dict[str, Any]) -> None:
+        """Queue a message about this attempt for the people the pull request belongs to (notify.tell). Best effort.
+
+        One attempt ends once: after *done*, or where nobody knows how it ended, no *failed* follows.
+        """
+        if event == notify.FAILED and self.end_told:
+            return
+        if event != notify.STARTED:
+            self.end_told = True
+        try:
+            told = notify.tell(
+                self._store, config, event=event, run_id=self.run_id or "", pr=pr, facts=facts, addresses=self.co_authors,
+                slack_ready=notify.slack_ready(config, config_dir))
+        except Exception as exc:  # noqa: BLE001 - a message must never cost the review
+            self._log("WARNING queueing the notification %r failed: %r" % (event, exc))
+            return
+        for login, channel in told:
+            self._log("%s pr #%s: notification %r for %s on %s queued" % (facts.get("repo"), facts.get("number"), event, login, channel))
 
     @property
     def has_store(self) -> bool:

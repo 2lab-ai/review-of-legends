@@ -25,6 +25,7 @@ transactions and concurrency of the store itself are tests/test_dashboard_store.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -66,6 +67,8 @@ class FakeStore:
         self.settings: dict = {}
         self.fail_settings = False
         self.past_reviews: list = []
+        self.notes: dict = {}  # repository number -> rows
+        self.note_writes: list = []
 
     # -- events ---------------------------------------------------------
     def _emit(self, kind: str, run_id, payload) -> None:
@@ -89,6 +92,35 @@ class FakeStore:
 
     def review_times(self, repo=""):
         return list(self.past_reviews)
+
+    # -- notes per repository ----------------------------------------------
+    def repo_notes(self, repo_id):
+        return list(self.notes.get(repo_id, []))
+
+    def repo_notes_mark(self, repo_id):
+        return 40
+
+    def write_repo_notes(self, repo_id, edits, updated_by, limits, *, repo="", pr=None, run_id=None, used=(), seen=None):
+        assert seen == 40, seen
+        self.note_writes.append({"repo_id": repo_id, "repo": repo, "edits": list(edits), "pr": pr, "run_id": run_id, "used": list(used)})
+        return ["" for _ in edits]
+
+    # -- notifications: nobody is known and nothing waits ------------------
+    def notify_people(self):
+        return []
+
+    def verified_addresses(self):
+        return []
+
+    @contextlib.contextmanager
+    def turn_to_send(self):
+        yield True
+
+    def claim_notice(self, now, max_age, channels):
+        return None
+
+    def close_interrupted_notices(self):
+        return 0
 
     # -- settings -------------------------------------------------------
     def get_setting(self, key):

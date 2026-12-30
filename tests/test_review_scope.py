@@ -67,6 +67,12 @@ class DefaultScopeTest(unittest.TestCase):
                      "manual.rst", "spec.adoc"):
             self.assertEqual(self.reason(name), scope.DOCUMENTATION, name)
 
+    def test_what_instructs_later_reviews_is_no_documentation(self) -> None:
+        for name in (".rol/orchestrator.md", ".rol/memory/deploy.md", ".rol/reviewers/money.md"):
+            self.assertIsNone(self.reason(name), name)
+        for name in (".rol/README.md", ".rol/memory/old/deploy.md", "docs/orchestrator.md"):
+            self.assertEqual(self.reason(name), scope.DOCUMENTATION, name)
+
     def test_vendored_dependencies_are_left_out(self) -> None:
         for name in ("vendor/github.com/x/y.go", "web/node_modules/left-pad/index.js", "ios/Pods/A/a.m"):
             self.assertEqual(self.reason(name), scope.VENDORED, name)

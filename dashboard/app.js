@@ -91,12 +91,16 @@ import { renderAccounts } from './view-accounts.js';
 import { renderAgents } from './view-agents.js';
 import { renderSettings, syncAdminForm, syncRepositoryForm } from './view-settings.js';
 import { createLimitHandlers, emptyLimitsModel as emptyLimits } from './limits-handlers.js';
+import { MEMORY_EVENT_KIND, createMemoryHandlers, emptyMemoryModel } from './memory.js';
+import { createNotificationsHandlers, emptyNotificationsModel } from './notifications.js';
 import { createOrchestratorHandlers, emptyOrchestratorModel as emptyOrchestrator } from './orchestrator.js';
 import { renderQueue } from './view-queue.js';
 import { renderRunDetail } from './view-run.js';
 import { renderSignIn } from './view-signin.js';
 import { renderRetrigger } from './view-retrigger.js';
 import { renderContributor } from './view-contributor.js';
+import { renderMemory } from './view-memory.js';
+import { renderNotifications } from './view-notifications.js';
 import {
   acknowledgeRefusal,
   beginRetriggerLoad,
@@ -138,6 +142,8 @@ const dom = {
     history: document.getElementById('nav-history'),
     accounts: document.getElementById('nav-accounts'),
     agents: document.getElementById('nav-agents'),
+    memory: document.getElementById('nav-memory'),
+    notifications: document.getElementById('nav-notifications'),
     settings: document.getElementById('nav-settings'),
   },
 };
@@ -204,6 +210,8 @@ const state = {
   settings: { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false },
   agents: emptyAgents(),
   orchestrator: emptyOrchestrator(),
+  notifications: emptyNotificationsModel(),
+  memory: emptyMemoryModel(),
   limits: emptyLimits(),
   repositories: emptyRepositories(),
   admins: emptyAdmins(),
@@ -241,6 +249,8 @@ function toSignIn(reason) {
   state.settings = { catalog: null, policy: null, draft: null, loading: false, saving: false, error: null, notice: null, loaded: false };
   state.agents = emptyAgents();
   state.orchestrator = emptyOrchestrator();
+  state.notifications = emptyNotificationsModel();
+  state.memory = emptyMemoryModel();
   state.limits = emptyLimits();
   state.repositories = emptyRepositories();
   state.admins = emptyAdmins();
@@ -416,11 +426,18 @@ const {
 const { loadOrchestrator, editOrchestrator, saveOrchestrator, resetOrchestrator } = createOrchestratorHandlers({
   getModel: () => state.orchestrator, getCatalog: () => state.settings.catalog, api, render, handleError,
 });
+const memoryHandlers = createMemoryHandlers({
+  getModel: () => state.memory, api, render, handleError,
+});
+const notificationHandlers = createNotificationsHandlers({
+  getModel: () => state.notifications, api, render, handleError,
+});
 
 const refreshers = {
   active: createCoalescer(() => refreshBucket('active')),
   attention: createCoalescer(() => refreshBucket('attention')),
   history: createCoalescer(() => refreshBucket('history')),
+  memory: createCoalescer(() => memoryHandlers.loadMemory()),
   retries: createCoalescer(() => loadRetries()),
   detail: createCoalescer(() => (state.detail.runId ? loadRun(state.detail.runId, { silent: true }) : null)),
   retrigger: createCoalescer(() => (retriggerRefreshWanted(state.route, state.retrigger) ? loadRetrigger(state.retrigger.target, { silent: true }) : null)),
@@ -552,7 +569,12 @@ async function refreshIdentity() {
     if (state.phase !== 'signed-in') return;
     const before = state.identity;
     state.identity = identity;
-    if (!before || before.role !== identity.role || before.owner !== identity.owner) onRouteChange();
+    if (!before || before.role !== identity.role || before.owner !== identity.owner) {
+      // What the other role was shown (who changed what) goes, whether the next read succeeds or not.
+      state.memory = emptyMemoryModel();
+      state.notifications = emptyNotificationsModel();
+      onRouteChange();
+    }
   } catch (error) {
     handleError(error);
   }
@@ -1034,6 +1056,19 @@ function renderMain() {
     })]);
     return;
   }
+  if (route.view === 'memory') {
+    replace(dom.main, [renderMemory({ model: state.memory, readOnly: !canAct(state.identity), handlers: memoryHandlers })]);
+    return;
+  }
+  if (route.view === 'notifications') {
+    replace(dom.main, [renderNotifications({
+      model: state.notifications,
+      email: state.identity ? state.identity.email : null,
+      admin: canAct(state.identity),
+      handlers: notificationHandlers,
+    })]);
+    return;
+  }
   if (route.view === 'accounts') {
     replace(dom.main, [renderAccounts({
       usage: state.usage.data,
@@ -1315,6 +1350,12 @@ function onRouteChange() {
     }
     // The dispatch state comes from the queue, so the card can link the new attempt.
     if (!state.retries.loaded) loadRetries();
+  } else if (route.view === 'memory') {
+    // Read again on every visit: reviews write it.
+    memoryHandlers.loadMemory();
+  } else if (route.view === 'notifications') {
+    // Read again on every visit: linking an account happens on a pull request, not here.
+    notificationHandlers.loadNotifications();
   } else if (route.view === 'contributor') {
     // Nothing to load: the code is requested by the button.
     render();
@@ -1390,6 +1431,8 @@ function onStreamEvent(event) {
   if (isAdminsEvent(event)) refreshers.identity.schedule();
   // An author set a language, got the welcome comment, or sent feedback.
   if (isAuthorEvent(event)) refreshers.authors.schedule();
+  // A review has written what it keeps, or another tab took something out.
+  if (event && event.kind === MEMORY_EVENT_KIND && state.route.view === 'memory') refreshers.memory.schedule();
 
   // Batched: a replay burst must not rebuild <main> once per event.
   renderScheduler.schedule();
@@ -1427,6 +1470,7 @@ function resyncFromDurableData() {
   if (state.detail.runId) refreshers.detail.schedule();
   if (retriggerRefreshWanted(state.route, state.retrigger)) refreshers.retrigger.schedule();
   if (state.route.view === 'accounts') refreshers.usage.schedule();
+  if (state.route.view === 'memory') refreshers.memory.schedule();
   refreshers.settings.schedule();
   refreshers.agents.schedule();
   refreshers.orchestrator.schedule();

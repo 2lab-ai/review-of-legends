@@ -40,6 +40,12 @@ class ScheduleTextTest(unittest.TestCase):
             "Based on how long the last 12 reviews of a similar size took (18 to 30 min)."])
         self.assertIn("**시작** 12-30 19:02 KST · **예상 완료** 19:20 ~ 19:32 KST", timing.schedule_lines("ko", START, USUAL, after(5), SEOUL))
 
+    def test_korean_text_has_korean_durations(self) -> None:
+        self.assertIn("(18~30분)", timing.schedule_lines("ko", START, USUAL, after(5), SEOUL)[-1])
+        self.assertIn("security (14분째)", timing.schedule_lines("ko", START, USUAL, after(31), SEOUL, working=[("security", 840)])[-1])
+        self.assertIn("29분 걸렸습니다", timing.schedule_lines("ko", START, USUAL, after(29), SEOUL, finished=True)[0])
+        self.assertEqual([timing.spans(*pair, "ko") for pair in ((50, 80), (80, 600), (3000, 7300))], ["50~80초", "80초~10분", "50분~2시간 2분"])
+
     def test_one_past_the_usual_time_says_so_and_who_is_still_at_work(self) -> None:
         lines = timing.schedule_lines("en", START, USUAL, after(31), SEOUL, working=[("security", 840)])
         self.assertEqual(lines[-1], "This is taking longer than usual. At work now: security (for 14 min).")
@@ -290,7 +296,7 @@ class InTheReviewTest(Review):
             return [report([KEEP])]
 
         self.lead = [[("diff", {})], [call("correctness")], slow]
-        with mock.patch.object(timing, "span", lambda seconds: "a moment"), mock.patch.object(svc, "OVERDUE_NOTE_SECONDS", 0.05):
+        with mock.patch.object(timing, "span", lambda *args: "a moment"), mock.patch.object(svc, "OVERDUE_NOTE_SECONDS", 0.05):
             self.assertTrue(self.review(mentions={"default_reply_language": "en"}))
         self.assertEqual(waited, [True])
         self.assertTrue(any("At work now: orchestrator (for a moment)." in body for body in self.client.progress_bodies))
@@ -394,9 +400,9 @@ class BrokenOffTest(unittest.TestCase):
 
     def test_one_whose_end_was_said_keeps_that(self) -> None:
         recorder = mock.Mock(open_comment=None)
-        client = mock.Mock()
-        svc.say_broken_off(client, {}, self.PR, recorder)
-        svc.say_broken_off(client, {}, self.PR, None)
+        client = mock.Mock(repo="owner/repo")
+        svc.attempt_raised(client, {}, Path("reviewer.json"), self.PR, recorder, {})
+        svc.attempt_raised(client, {}, Path("reviewer.json"), self.PR, None, {})
         client.upsert_issue_comment.assert_not_called()
 
     def test_it_is_said_again_once_when_github_did_not_take_it(self) -> None:
@@ -404,7 +410,7 @@ class BrokenOffTest(unittest.TestCase):
             client = mock.Mock(repo="o/r")
             client.upsert_issue_comment.side_effect = answers
             with self.subTest(tries=tries), mock.patch.object(svc.time, "sleep") as pause, mock.patch.object(svc, "log"):
-                svc.say_broken_off(client, {}, self.PR, mock.Mock(open_comment="en", run_id="r"))
+                svc.attempt_raised(client, {}, Path("reviewer.json"), self.PR, mock.Mock(open_comment="en", run_id="r"), {})
                 self.assertEqual((client.upsert_issue_comment.call_count, pause.call_count), (tries, tries - 1))
 
     def test_only_a_comment_that_begins_with_the_marker_is_edited(self) -> None:

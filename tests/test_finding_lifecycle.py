@@ -474,6 +474,12 @@ class AnsweredThreadBackstopTest(unittest.TestCase):
                 self.assertEqual(self.plan([node], [_finding(priority=2)]).answered, ())
                 self.assertFalse(svc.parse_bot_thread(node, BOT).answered)
 
+    def test_an_answer_to_a_reviewer_that_may_look_for_something_else_now_holds_nothing_back(self) -> None:
+        node = _thread("T1", resolved=True, replies=(("devacme", "User", "It is meant to be so.", "MEMBER"),))
+        finding = _finding(priority=2)
+        self.assertTrue(self.plan([node], [finding]).answered)
+        self.assertEqual(self.plan([node], [finding], evidence=svc.ReviewEvidence(changing=frozenset({finding.agent}))).answered, ())
+
     def test_without_an_association_only_the_pr_author_answers(self) -> None:
         """Someone else's NONE reply, or another App's under the PR author's login, is still no answer."""
         evidence = svc.ReviewEvidence(pr_author="devacme")

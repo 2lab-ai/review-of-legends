@@ -7328,6 +7328,179 @@ class ServiceSummaryTest(AppTestCase):
                 )
 
 
+class MemoryPageTest(AppTestCase):
+    """/api/memory: what the orchestrator keeps about a repository. On the real store."""
+
+    PAGE = {"kind": "page", "name": "locks", "revision": 0, "hook": "Who holds the lock", "text": "See /src/lock.py: cond, then state.", "why": "It took a search."}
+    REVIEWER = {"kind": "reviewer", "name": "wire-format", "revision": 0, "hook": "The wire format", "text": "Look at bytes. " * 10, "why": "Nobody else does."}
+    REPO = "acme-corp/" + "a" * 60  # as long as a token, and to be shown as it is
+
+    def setUp(self) -> None:
+        super().setUp()
+        from code_review_service.dashboard_store import DashboardStore
+
+        self.real = DashboardStore(self.service_root / "data" / "real.sqlite3")
+        self.write(self.PAGE, self.REVIEWER)
+
+    def write(self, *edits: dict[str, Any], by: str = "orchestrator") -> None:
+        self.assertEqual(set(self.real.write_repo_notes(7, list(edits), by, {"page": 40, "reviewer": 12}, repo=self.REPO, pr=9)), {""})
+
+    def revision(self, name: str) -> int:
+        return next(row["revision"] for row in self.real.repo_notes(7) if row["name"] == name)
+
+    def signed_in(self, admin: bool) -> tuple[TestClient, dict[str, Any]]:
+        self.oauth.token = {"access_token": "at", "userinfo": dict(ADMIN_USERINFO if admin else VIEWER_USERINFO)}
+        client = self.make_client(store=self.real)
+        return client, self.login(client)
+
+    def send(self, client: TestClient, identity: dict[str, Any], path: str, body: Any, without: str = ""):
+        headers = {key: value for key, value in self.auth_headers(identity).items() if key.lower() != without.lower()}
+        return client.put("/api/memory/7/" + path, content=json.dumps(body), headers=headers)
+
+    def test_everybody_reads_and_nobody_but_an_admin_changes(self) -> None:
+        self.assertEqual(self.make_client(store=self.real).get("/api/memory/7").status_code, 401)
+        client, identity = self.signed_in(admin=False)
+        self.assertEqual(client.get("/api/memory").json()["repositories"], [{"repo_id": 7, "repo": self.REPO, "pages": 1, "reviewers": 1}])
+        switched = {"kind": "reviewer", "name": "wire-format", "revision": self.revision("wire-format"), "enabled": False}
+        self.write(switched, by=ADMIN_EMAIL)
+        kept = client.get("/api/memory/7").json()
+        self.assertEqual([(row["kind"], row["name"], row["text"], row["enabled"], row["updated_by"]) for row in kept["notes"]],
+                         [("page", "locks", self.PAGE["text"], True, "orchestrator"), ("reviewer", "wire-format", self.REVIEWER["text"], False, "an admin")])
+        self.assertEqual([(row["name"], row["action"], row["why"]) for row in kept["log"]],
+                         [("wire-format", "switched off", ""), ("wire-format", "added", "Nobody else does."), ("locks", "added", "It took a search.")])
+        self.assertNotIn(ADMIN_EMAIL, json.dumps(kept))
+        self.assertEqual(client.get("/api/memory/8").json()["notes"], [])
+        leaked = "ghp_" + "a" * 36
+        self.write({**self.PAGE, "name": "old", "text": "Use " + leaked})  # written before the check knew the form
+        kept = client.get("/api/memory/7").json()
+        self.assertNotIn(leaked, json.dumps(kept))
+        self.assertIn("[withheld: it looks like a credential]", [row["text"] for row in kept["notes"]])
+        self.assertEqual(self.send(client, identity, "page/locks", {"change": "delete", "revision": self.revision("locks")}).status_code, 403)
+
+    def test_an_admin_takes_out_what_is_wrong(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        off = self.send(client, identity, "reviewer/wire-format", {"change": "switch off", "revision": self.revision("wire-format")}).json()
+        self.assertEqual([(row["enabled"], row["updated_by"]) for row in off["notes"] if row["kind"] == "reviewer"], [(False, ADMIN_EMAIL)])
+        for path in ("reviewer/wire-format", "page/locks"):
+            answer = self.send(client, identity, path, {"change": "delete", "revision": self.revision(path.split("/")[1])})
+            self.assertEqual(answer.status_code, 200)
+        self.assertEqual(answer.json()["notes"], [])
+
+    def test_a_change_is_of_what_was_shown(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        seen = self.revision("locks")
+        self.write({**self.PAGE, "text": "A review corrected it.", "revision": seen})
+        late = self.send(client, identity, "page/locks", {"change": "delete", "revision": seen})
+        self.assertEqual((late.status_code, "changed meanwhile" in late.text), (409, True))
+        self.assertEqual(self.real.repo_notes(7)[0]["text"], "A review corrected it.")
+
+    def test_what_is_not_valid_is_refused(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        seen = self.revision("locks")
+        good = {"change": "delete", "revision": seen}
+        for path, body in (("page/locks", {**good, "change": "switch off"}), ("page/locks", {"change": "delete"}), ("page/locks", {**good, "revision": True}),
+                           ("page/locks", {**good, "text": "new"}), ("page/locks", {**good, "change": ["delete"]}), ("log/locks", good),
+                           ("reviewer/wire-format", {**good, "change": "rewrite"})):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.send(client, identity, path, body).status_code, 400)
+        self.assertEqual(self.send(client, identity, "page/locks", good, without="X-CSRF-Token").status_code, 403)
+        self.assertEqual(self.send(client, identity, "page/locks", good).status_code, 200, "it was the token alone")
+
+
+class NotificationsTest(AppTestCase):
+    """/api/notifications: one's own channels, and for an admin how everybody is told (notify.py). On the real store."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from code_review_service.dashboard_store import DashboardStore
+
+        self.real = DashboardStore(self.service_root / "data" / "real.sqlite3")
+        for login, email, number in (("octo", VIEWER_EMAIL, 5001), ("sk-developer", "hub@company.example", 5002)):
+            self.real.create_contributor_code(email, "hash-" + login, login)
+            self.assertEqual(self.real.consume_contributor_code("hash-" + login, login, user_id=number), email)
+        self.slack = self.config_path.parent / "slack.token"
+        self.slack.write_text("xoxb-" + "1" * 24, encoding="utf-8")
+        self.slack.chmod(0o600)
+        self.configure({"slack": {"token_file": "slack.token"}})
+
+    def configure(self, block: dict[str, Any], **more: Any) -> None:
+        config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.config_path.write_text(json.dumps({**config, "dashboard": {"enabled": True}, "notifications": block, **more}), encoding="utf-8")
+
+    def signed_in(self, admin: bool) -> tuple[TestClient, dict[str, Any]]:
+        self.oauth.token = {"access_token": "at", "userinfo": dict(ADMIN_USERINFO if admin else VIEWER_USERINFO)}
+        client = self.make_client(store=self.real)
+        return client, self.login(client)
+
+    def send(self, client: TestClient, identity: dict[str, Any], method: str, path: str, body: Any = None):
+        return client.request(method, "/api/notifications/" + path, content=None if body is None else json.dumps(body),
+                              headers=self.auth_headers(identity))
+
+    def test_a_person_sees_and_changes_their_own_accounts_only(self) -> None:
+        client, identity = self.signed_in(admin=False)
+        page = client.get("/api/notifications").json()
+        self.assertEqual((page["enabled"], page["slack_ready"], page["people"]), (True, True, None))
+        self.assertEqual([(row["login"], row["channels"], row["reached_on"], row["events"], row["slack_by"]) for row in page["mine"]],
+                         [("octo", None, ["slack"], ["done", "failed"], "address")])
+        self.assertNotIn("sk-developer", json.dumps(page))
+        self.assertEqual(self.send(client, identity, "PUT", "5001", {"events": ["done"]}).json(), {"saved": True})
+        (mine,) = client.get("/api/notifications").json()["mine"]
+        self.assertEqual((mine["id"], mine["channels"], mine["events"]), (5001, None, ["done"]), "only what was sent")
+        self.real.set_notify_choice(5001, "octo", {"events": []}, at=time.time() + 999)
+        self.assertEqual(self.send(client, identity, "PUT", "5001", {"events": ["done"]}).status_code, 409, "said later, in a comment")
+        for method, path, body in (("PUT", "5002", {"channels": []}), ("PUT", "9999", {"channels": []}), ("POST", "5002/test", None)):
+            with self.subTest(method=method, path=path, body=body):
+                self.assertEqual(self.send(client, identity, method, path, body).status_code, 403)
+
+    def test_an_admin_sees_everybody_without_addresses_and_changes_nobody_else(self) -> None:
+        self.configure({"slack": {"token_file": "slack.token"}, "people": [{"github": "boss", "id": 7, "slack": "U0123ABCD"}]})
+        client, identity = self.signed_in(admin=True)
+        page = client.get("/api/notifications").json()
+        self.assertEqual({row["login"]: row["slack_by"] for row in page["people"]}, {"boss": "member id", "sk-developer": "address", "octo": "address"},
+                         "a login that looks like a token is a login")
+        for private in ("U0123ABCD", "hub@company.example"):
+            self.assertNotIn(private, json.dumps(page))
+        self.assertEqual(self.send(client, identity, "PUT", "5002", {"channels": []}).status_code, 403)
+
+    def test_the_last_message_is_that_of_the_account_not_of_its_name(self) -> None:
+        self.real.add_notice("r1", 4999, "octo", "done", "slack", "acme-corp/private", 3, "hello")  # to whoever was called octo before
+        client, _ = self.signed_in(admin=False)
+        self.assertIsNone(client.get("/api/notifications").json()["mine"][0]["last"])
+        self.real.add_notice("r2", 5001, "octo", "done", "slack", "acme-corp/app", 4, "hello")
+        self.assertEqual(client.get("/api/notifications").json()["mine"][0]["last"]["pr"], 4)
+
+    def test_what_is_not_valid_is_refused(self) -> None:
+        client, identity = self.signed_in(admin=False)
+        for body in ({}, {"channels": ["pager"]}, {"slack_id": "U0123ABCD"}, {"emails": ["hub@company.example"]}, {"channels": [], "color": 1}):
+            with self.subTest(body=body):
+                self.assertEqual(self.send(client, identity, "PUT", "5001", body).status_code, 400)
+        headers = self.auth_headers(identity)
+        unguarded = {key: value for key, value in headers.items() if "csrf" not in key.lower()}
+        self.assertLess(len(unguarded), len(headers))
+        refused = client.put("/api/notifications/5001", content=json.dumps({"channels": []}), headers=unguarded)
+        self.assertEqual((refused.status_code, self.real.notify_people()), (403, []), "the right origin, but no token")
+        self.assertEqual(self.make_client(store=self.real).get("/api/notifications").status_code, 401)
+
+    def test_a_test_message_goes_through_the_same_outbox_one_at_a_time(self) -> None:
+        client, identity = self.signed_in(admin=False)
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 202)
+        self.assertEqual(client.get("/api/notifications").json()["mine"][0]["last"]["status"], "queued")
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 429)
+        row = self.real.claim_notice(time.time() + 1, 999, ["slack"])
+        self.assertEqual((row["login"], row["user_id"], row["event"], row["channel"]), ("octo", 5001, "test", "slack"))
+        self.slack.unlink()
+        self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 409)
+
+    def test_nothing_is_promised_that_no_daemon_sends(self) -> None:
+        for block, more in (({"enabled": False, "slack": {"token_file": "slack.token"}}, {}),
+                            ({"slack": {"token_file": "slack.token"}}, {"dashboard": {"enabled": False}})):
+            with self.subTest(block=block, more=more):
+                self.configure(block, **more)
+                client, identity = self.signed_in(admin=False)
+                self.assertFalse(client.get("/api/notifications").json()["enabled"])
+                self.assertEqual(self.send(client, identity, "POST", "5001/test").status_code, 409)
+
+
 class ContributorCodeTest(AppTestCase):
     """POST /api/contributor/code: the contributor gate's domain verification (gate.py)."""
 

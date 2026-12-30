@@ -361,22 +361,24 @@ def usual(history: Iterable[Mapping[str, Any]], repo: str, size: Optional[int]) 
 
 
 # ---------------------------------------------------------------------- words
-def span(seconds: float) -> str:
-    """"40 s", "12 min", "1 h 5 min"."""
+def span(seconds: float, language: str = "en") -> str:
+    """"40 s", "12 min", "1 h 5 min"; in Korean "40초", "12분", "1시간 5분"."""
     seconds = max(float(seconds), 0.0)
+    second, minute, hour = ("초", "분", "시간") if language == "ko" else (" s", " min", " h")
     if seconds < 90:
-        return f"{seconds:.0f} s"
+        return f"{seconds:.0f}{second}"
     minutes = int(round(seconds / 60))
-    return f"{minutes} min" if minutes < 90 else f"{minutes // 60} h {minutes % 60} min"
+    return f"{minutes}{minute}" if minutes < 90 else f"{minutes // 60}{hour} {minutes % 60}{minute}"
 
 
-def spans(low: float, high: float) -> str:
-    """"18 to 30 min": the unit once when both have the same."""
-    first, last = span(low), span(high)
+def spans(low: float, high: float, language: str = "en") -> str:
+    """"18 to 30 min", in Korean "18~30분": the unit once when both have the same."""
+    first, last = span(low, language), span(high, language)
     if first == last:
         return last
-    alike = first.count(" ") == 1 and first.split(" ")[1] == last.split(" ", 1)[1]
-    return f"{first.split(' ')[0] if alike else first} to {last}"
+    one, other = (re.fullmatch(r"(\d+)(\D+)", text) for text in (first, last))
+    to = "~" if language == "ko" else " to "
+    return f"{one[1] if one and other and one[2] == other[2] else first}{to}{last}"
 
 
 def usual_text(measured: Mapping[str, Any]) -> str:
@@ -594,6 +596,11 @@ def words(language: str) -> Dict[str, str]:
     return _WORDS.get(language, _WORDS["en"])
 
 
+def spans_text(language: str, started: dt.datetime, expected: Range, where: dt.tzinfo) -> str:
+    """"19:20 to 19:32 KST": when a review that started then should be done."""
+    return period(*expected.ends(started), where, words(language)["to"])
+
+
 def schedule_lines(
     language: str, started: dt.datetime, expected: Optional[Range], now: dt.datetime, where: dt.tzinfo, *,
     finished: bool = False, working: Sequence[Tuple[str, float]] = (), sized: bool = True,
@@ -605,17 +612,16 @@ def schedule_lines(
     say = words(language)
     begun = f"**{say['started']}** {clock(started, where, day=True)}"
     if finished:
-        took = say["took"].format(span=span((now - started).total_seconds()))
+        took = say["took"].format(span=span((now - started).total_seconds(), language))
         other_day = started.astimezone(where).date() != now.astimezone(where).date()
         return [f"{begun} · **{say['finished']}** {clock(now, where, day=other_day)} · {took}"]
     if expected is None:
         return [begun, "", say["unknown"]] if sized else [begun]
-    low, high = expected.ends(started)
-    lines = [f"{begun} · **{say['expected']}** {period(low, high, where, say['to'])}", ""]
-    if now > high:
-        names = ", ".join(say["since"].format(name=name, span=span(seconds)) for name, seconds in working)
+    lines = [f"{begun} · **{say['expected']}** {spans_text(language, started, expected, where)}", ""]
+    if now > expected.ends(started)[1]:
+        names = ", ".join(say["since"].format(name=name, span=span(seconds, language)) for name, seconds in working)
         return lines + [say["late"] + (" " + say["working"].format(names=names) if names else "")]
-    return lines + [say["basis"].format(samples=expected.samples, range=spans(expected.low, expected.high))]
+    return lines + [say["basis"].format(samples=expected.samples, range=spans(expected.low, expected.high, language))]
 
 
 def queue_lines(
@@ -629,16 +635,14 @@ def queue_lines(
     return [" · ".join(parts), "", f"{say['as_of'].format(time=clock(now, where))} {say['becomes']}"]
 
 
-def broken_lines(language: str, head: str, again: Optional[str], link: str = "") -> List[str]:
+def broken_lines(language: str, head: str, again: str, link: str = "") -> List[str]:
     """An attempt that ended without a word of its own: nothing runs or waits any more, whatever the comment said before.
 
-    ``again``: when the service tries the commit again by itself; "" when it does not, None when nobody here knows.
+    ``again``: when the service tries the commit again by itself, "" when it does not.
     """
     say = words(language)
-    lines = [say["broken"].format(head=head)]
-    if again is not None:
-        lines.append(say["again"].format(time=again) if again else say["stopped"])
-    return lines + ([f"[{say['why']}]({link})."] if link else [])
+    return [say["broken"].format(head=head), say["again"].format(time=again) if again else say["stopped"],
+            *([f"[{say['why']}]({link})."] if link else [])]
 
 
 def next_five(moment: dt.datetime) -> dt.datetime:

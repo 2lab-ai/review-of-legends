@@ -10,6 +10,8 @@ ever edited (``edited_by_others``), with the rules here:
 
 - ``lang <code>`` / ``lang off`` / ``lang``: the commenter's own review language
   (keyed by GitHub login, lowercased), shown, set or cleared;
+- ``notify ...``: on which channel the commenter is told about their reviews
+  (notify.py answers these);
 - ``settings`` (or ``help``, ``config``, or nothing at all): the commenter's
   settings and the command list;
 - ``review`` / ``rereview`` / ``retrigger``: an author-requested fresh review;
@@ -109,6 +111,8 @@ LANG_SHOW = "lang-show"
 LANG_INVALID = "lang-invalid"
 SETTINGS = "settings"
 FEEDBACK = "feedback"
+# How the commenter is told about their reviews (notify.py); the value is what follows the word.
+NOTIFY = "notify"
 # The contributor gate (gate.py): signing the pledge, binding a verified email.
 PLEDGE = "pledge"
 VERIFY = "verify"
@@ -240,6 +244,8 @@ def parse_command(command: str, feedback: str = "") -> Command:
         return Command(VERIFY, code) if code else Command(VERIFY_INVALID, " ".join(words[1:]))
     if head in REVIEW_WORDS:
         return Command(REVIEW)
+    if head == NOTIFY and len(words) <= 4:  # a longer line is somebody writing about notifications
+        return Command(NOTIFY, " ".join(words[1:]))
     if head == "lang":
         rest = words[1:]
         if not rest:
@@ -520,6 +526,7 @@ def apply_command(
     store: Any, repo: str, request: Request, config: Dict[str, Any],
     review: Optional[Callable[[Request], Tuple[str, str]]] = None,
     contributor: Optional[Callable[[Request], str]] = None,
+    notifications: Optional[Callable[[Request], str]] = None,
 ) -> str:
     """Do what the command asks in the store and return the reply body.
 
@@ -541,6 +548,10 @@ def apply_command(
         if contributor is None:
             raise RuntimeError("contributor command handler is unavailable")
         return contributor(request)
+    if command.kind == NOTIFY:
+        if notifications is None:
+            raise RuntimeError("notification command handler is unavailable")
+        return notifications(request)
     if command.kind in (LANG, LANG_CLEAR):
         value = command.value if command.kind == LANG else None
         row = store.set_author_language(
@@ -562,7 +573,7 @@ def apply_command(
             message = _REVIEW_REPLIES[language][outcome]
             if outcome in {"queued", "answered"}:
                 message = message % _code(head[:12])
-            return _reply(request, message)
+            return reply(request, message)
         if command.kind == FEEDBACK:
             store.add_feedback(
                 repo, request.number, request.login, command.value, request.url,
@@ -633,6 +644,8 @@ COMMAND_LIST = {
         "(또는 korean, english, japanese, chinese, 한국어, 영어, 일본어, 중국어).",
         "- `@review-of-legends lang off`: 언어 설정을 지우고 서비스 기본값으로 돌아갑니다. "
         "`@review-of-legends lang`은 지금 설정을 보여줍니다.",
+        "- `@review-of-legends notify`: 리뷰가 끝났을 때 받는 알림을 보여줍니다. `notify slack`(DM), `notify github`(PR 멘션), "
+        "`notify off`로 바꿉니다.",
         "- `@review-of-legends settings`: 내 설정과 이 명령 목록을 보여줍니다.",
         "- `@review-of-legends <아무 내용>`: 메인테이너에게 피드백을 남깁니다.",
     ],
@@ -642,6 +655,8 @@ COMMAND_LIST = {
         "`ja`, `zh`, `zh-tw` (or korean, english, japanese, chinese).",
         "- `@review-of-legends lang off`: clears it; reviews go back to the service default. "
         "`@review-of-legends lang` shows the current one.",
+        "- `@review-of-legends notify`: how you are told that a review is done. `notify slack` (a direct message), "
+        "`notify github` (a mention on the pull request) and `notify off` change it.",
         "- `@review-of-legends settings`: your settings and this list.",
         "- `@review-of-legends <any text>`: feedback to the maintainers.",
     ],
@@ -733,10 +748,10 @@ def reply_body(request: Request, lang: Optional[str], language: str, superseded:
         )
     else:
         message = texts[FEEDBACK]
-    return _reply(request, message)
+    return reply(request, message)
 
 
-def _reply(request: Request, message: str) -> str:
+def reply(request: Request, message: str) -> str:
     quoted = "@%s %s" % (BOT_NAME, request.line) if request.line else "@" + BOT_NAME
     return "\n".join([REPLY_MARKER, "@%s" % request.login, "", "> %s" % _code(quoted), "", message])
 
@@ -758,11 +773,13 @@ _WELCOME = {
         "@review-of-legends lang ko",
         "@review-of-legends lang en",
         "@review-of-legends lang off",
+        "@review-of-legends notify slack",
         "@review-of-legends settings",
         "@review-of-legends review",
         "@review-of-legends 리뷰에 대한 의견",
         "```",
         "- `lang <코드>`: 내 PR의 리뷰를 그 언어로 받습니다 (`ko`, `en`, `ja`, `zh`, `zh-tw` 등). `lang off`로 지웁니다.",
+        "- `notify slack`: 리뷰가 끝나면 Slack DM으로 알려 드립니다 (`notify github`: PR에서 멘션, `notify off`: 받지 않음).",
         "- `settings`: 내 설정과 명령 목록을 답글로 보여줍니다.",
         "- `review`: 이 PR의 현재 커밋을 다시 리뷰 (작성자만, 커밋당 1회). 메인테이너는 리뷰의 Retrigger 배지를 이용하세요.",
         "- 그 밖의 내용은 메인테이너에게 피드백으로 전달됩니다.",
@@ -786,12 +803,15 @@ _WELCOME = {
         "@review-of-legends lang ko",
         "@review-of-legends lang en",
         "@review-of-legends lang off",
+        "@review-of-legends notify slack",
         "@review-of-legends settings",
         "@review-of-legends review",
         "@review-of-legends your feedback about the reviews",
         "```",
         "- `lang <code>`: reviews of your pull requests in that language (`ko`, `en`, `ja`, `zh`, `zh-tw`, ...); "
         "`lang off` clears it.",
+        "- `notify slack`: a Slack message when your review is done (`notify github`: a mention on the pull request, "
+        "`notify off`: nothing).",
         "- `settings`: replies with your settings and the command list.",
         "- `review`: a fresh review of this PR's current commit (author only, once per commit). Maintainers can use the Retrigger badge on the review.",
         "- Anything else is sent to the maintainers as feedback.",

@@ -394,6 +394,8 @@ although it is wrong.
 - `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
   from an earlier attempt do not count. One call takes up to 200 files; more are refused, not cut, and
   so is a glob that matches no file under review.
+- `make_reviewers` (default `true`) — whether it may make reviewers of its own (*Reviewers made for a
+  repository*).
 - `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
 - `runner` — a runner of its own, as for an agent.
 
@@ -411,6 +413,82 @@ reviewers answered for a dashboard retry.
 pull request measured on 2026-12-29 took 17 minutes and 0.8M input tokens plus 7.9M cached ones for
 six reviewers; before, a review on the same host took 4 to 15 minutes (daily medians). `effort`, `max_reviewer_runs` and the
 model policy's effort are the levers.
+
+### Memory of a repository
+
+**In short:** the orchestrator keeps short pages about each repository, and a repository can tell it
+what it should know. The index of both is part of its instructions in every review of that repository,
+and of no other.
+
+**What the repository tells it.** Two places, read at the base commit, never from the change under review:
+
+- `.rol/orchestrator.md` — read in full (up to 16,000 characters): how this repository wants to be reviewed,
+  what is a decision, where things are.
+- `.rol/memory/<name>.md` — listed in the index with their first heading, opened when a change touches
+  their subject. Names are lower-case letters, digits and hyphens.
+
+**What it keeps itself.** With the tools `read_memory`, `save_memory` and `delete_memory` it opens,
+writes and drops pages while it works: a name, one line for the index and up to 4,000 characters. It
+is told to save only what it opened in the code, what cost it a search and what a later review will need
+again. The posted review lists what it is about to write, the final progress note says what was written,
+and the dashboard page **Memory** shows every page with who changed it, when and why. An admin can delete
+one there. To correct the orchestrator, write it into `.rol/orchestrator.md`, where the change is
+reviewed like any other.
+
+**What keeps it honest.** The orchestrator reads text that strangers wrote, so these rules are code
+(`code_review_service/repo_memory.py`):
+
+- Only a pull request whose head branch is in the repository itself, by an author who has write access
+  now, can lead to a write: that author could change the repository anyway. GitHub is asked before the
+  review and again before anything is written; no answer means no write. For a pull request an App
+  opened, the branch decides alone, since GitHub lists no App as a collaborator. One from a fork reads
+  memory and writes none. The same holds for the bots in `memory.read_only_authors` (default Dependabot
+  and Renovate), which bring other people's release notes along.
+- Nothing is saved before the review is posted, and at most three pages in one review; a repository has
+  at most 40. Text that looks like a credential is refused, and the record of the review's tool calls keeps
+  only how long each text was.
+- A write names the version of the page the review read. When another review or an admin changed or deleted
+  it meanwhile, the write is left out and the progress note says so. A page that was added and deleted
+  during the review does not come back either.
+- Pages belong to GitHub's number of the repository, not to its name: they stay with a repository that is
+  renamed, and one that gets an old name starts with none.
+- Memory is information, never a rule. The checks of the report, the merge status and auto-approve do
+  not read it: a P0/P1 is left out for what the code shows, not for what a page says.
+
+`memory` in `config/reviewer.json`: `enabled` (default `true`) and `read_only_authors`. Saved pages need
+the dashboard store (`dashboard.enabled`); the files under `.rol/` do not.
+
+**Who can read it.** Everybody who may sign in to the dashboard, viewers included, reads the pages, the
+reviewers' instructions and the changes of every repository. Open the dashboard to a domain only when all
+of its people may know what is written about each repository under review.
+
+### Reviewers made for a repository
+
+**In short:** when no configured reviewer has the look a change needs, the orchestrator makes one, calls
+it, and can keep it for the repository.
+
+- It writes the reviewer with the tool `create_reviewer`: an id, a one-line subject and its
+  instructions. It can call it in the same review, at most three new ones in one review. It runs on
+  `agent_runner`; without a command there, no such reviewer is offered or made.
+- With `keep` the reviewer is registered for this repository and offered in later reviews beside the
+  configured ones, up to twelve. `retire_reviewer` takes one off the list again. When it is registered
+  follows the rules of memory above: not from a fork, only once the review is posted, and not over a change
+  somebody made meanwhile.
+- One that was called keeps its instructions until the review ends: a second answer under the same name
+  must not make up for a failed look at something else.
+- A repository brings its own in `.rol/reviewers/<id>.md`, read at the base commit. The first heading is
+  the subject.
+- Such a reviewer gets the same tools, model, answer format and checks as a configured one and nothing
+  more. It cannot take the name of a configured one, also of one that is switched off, and it is never a
+  required one. The next one of its name may look for something else, so its earlier review threads are
+  left to people, also those it shares with a configured reviewer. A dashboard retry runs it again
+  instead of taking over its answer; when it had raised a P0/P1, the retry runs every reviewer again.
+- The review names the ones made for it and says which were kept. The page **Memory** lists them with
+  their instructions and how often they were called; an admin can switch one off, and then the
+  orchestrator cannot bring it back.
+
+`orchestrator.make_reviewers: false` in `config/reviewer.json` switches making and keeping off; the
+repository's own files stay.
 
 ### Review tools
 
@@ -452,7 +530,7 @@ in the scope.
 | Category | Matches |
 |---|---|
 | `generated` | dependency lock files (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`, `poetry.lock`, `uv.lock`, `Gemfile.lock`, `composer.lock`, …), minified bundles and source maps (`*.min.js`, `*.min.css`, `*.js.map`), generator output (`*.pb.go`, `*_pb2.py`, `*.gen.go`, `*_generated.go`, `*.generated.*`, `*.g.dart`, …), test snapshots (`__snapshots__/`, `*.snap`), committed build output (`dist/`, `.next/`, `.nuxt/`, `.svelte-kit/`); and any file whose patch shows a comment line `Code generated … DO NOT EDIT`, `@generated` or `<auto-generated` (.NET: Entity Framework migrations, NSwag clients) (`//`, `#`, `/*`, `--`, … comments) in its first 5 lines — in a file GitHub does not list as added, only when the notice was there before the change and still is after it: a pull request cannot exclude a hand-written file by adding the notice, a version bump of the notice keeps the file generated, and removing it gets the file reviewed. GitHub's patch shows the file at the branch's fork point, not the base branch now, so a file left out by its notice alone is left out only when the two are the same commit; otherwise (or when the fork point cannot be read) it is reviewed, and a rate limit on that read fails the attempt so the poll loop retries it; and the repository's own `generated` globs (see *The repository's own file* below) |
-| `documentation` | `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.adoc`, `*.asciidoc`, `*.rdoc`, `*.textile`, `*.txt` under a `docs/` or `doc/` directory, and `LICENSE`, `COPYING`, `NOTICE`, `AUTHORS`, `CONTRIBUTORS`, `CHANGELOG`, `CHANGES`, `HISTORY` with no extension or `.txt` |
+| `documentation` | `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.adoc`, `*.asciidoc`, `*.rdoc`, `*.textile`, `*.txt` under a `docs/` or `doc/` directory, and `LICENSE`, `COPYING`, `NOTICE`, `AUTHORS`, `CONTRIBUTORS`, `CHANGELOG`, `CHANGES`, `HISTORY` with no extension or `.txt`. Not `.rol/orchestrator.md`, `.rol/memory/*.md` and `.rol/reviewers/*.md`: they instruct later reviews, so a change to them is reviewed |
 | `vendored` | `vendor/`, `node_modules/`, `bower_components/`, Yarn's cache and releases, `.pnp.cjs`, `Pods/`, `Carthage/` |
 
 Test files, `requirements.txt`, `CMakeLists.txt` and other code stay in. The full lists are in
@@ -1463,9 +1541,10 @@ case does not matter, `[bot]` may follow the name):
 | `@review-of-legends lang <code>` | Reviews of **your** pull requests are written in that language. A code is 2-3 letters, optionally `-` and a 2-8 character region or script (`ko`, `en`, `ja`, `zh`, `zh-tw`, `pt-br`); `korean`/`한국어`/`kr`, `english`/`영어`, `japanese`/`일본어` and `chinese`/`중국어` work too. Stored lowercase, per GitHub login. |
 | `@review-of-legends lang off` | Clears it (`lang default` and `lang reset` too); reviews go back to the service default. |
 | `@review-of-legends lang` | Replies with your current language. An invalid code replies with the accepted forms and changes nothing. |
+| `@review-of-legends notify` | Replies with how you are told that a review is done. `notify slack`, `notify github`, `notify slack github` and `notify off` choose the channel; `notify start on` / `start off` adds or removes the message at the start. See *Notifications*. |
 | `@review-of-legends settings` | Replies with your settings and this list (`help`, `config`, or the mention alone, too). |
 | `@review-of-legends review` | A fresh review of this PR's current commit, **PR author only, once per head**. `rereview` and `retrigger` are aliases; the first word is case-insensitive. |
-| `@review-of-legends verify <code>` | Contributor gate: binds your GitHub login to the email you signed in to the dashboard with (the code is on its **Contributor** page, `#contributor`). See *Contributor gate*. |
+| `@review-of-legends verify <code>` | Contributor gate: binds your GitHub login to the email you signed in to the dashboard with (the code is on its **Contributor** page, `#contributor`). See *Contributor gate*; *Notifications* use the link too, also without a gate. |
 | `@review-of-legends I have read the Contributor Pledge and I agree to it.` | Contributor gate: signs `.github/CONTRIBUTOR_PLEDGE.md` (PR author only); the bot opens the pull request that adds you to `.github/APPROVED_CONTRIBUTORS`. See *Contributor gate*. |
 | `@review-of-legends <anything else>` | Feedback to the maintainers: the text from the mention to the end of the comment (up to 4,000 characters), with the repository, PR and comment link. |
 
@@ -1583,6 +1662,77 @@ change with the login and row id only, never the text.
 **Config** (`config/reviewer.json`): `mentions.default_reply_language`, `"ko"` (default) or
 `"en"`: the language of replies and of the welcome comment for someone who has not set one.
 Any other value fails at config load.
+
+## Notifications
+
+**In short:** when the review of a pull request is done, the person it belongs to gets a message: the
+result, how long it took and why, and a link. Each person chooses the channel.
+
+**Channels.** A Slack direct message, or a comment on the pull request that mentions the person, so
+that GitHub notifies them the way they set it up there (e-mail, phone). A newer mention of the same
+person replaces the older one. Somebody who never chose gets a Slack message once their Slack account
+can be found, else nothing.
+
+**Events.** *done* and *failed* by default, *started* (with the expected finish) on request. *Failed*
+is sent when the service does not review that commit again by itself, with the reason in a few words;
+the error itself stays on the dashboard. When GitHub did not confirm the review, the message says that.
+
+**How a person sets it.** `@review-of-legends notify ...` in a comment (*Talking to the bot*), or the
+**Notifications** page of the dashboard, which can also send a test message. Whatever was said last
+counts, for channels and events separately. Nobody else can change it, an admin included; an admin sees
+how everybody is told and what became of the last message, without the addresses.
+
+**Whose pull request it is.** The author's. When a bot account opened it: the assignees and the
+co-authors of the commits under review, else the people `bot_authors` names for that bot. An address in a
+`Co-Authored-By` trailer is no proof of anything. It counts only when it belongs to a person known here.
+
+**Who may read it.** Before a Slack message about a repository that is not public goes out, the service asks
+GitHub whether this account can read the repository now. Somebody who lost their access while the review
+ran gets nothing, and nobody else is told in their place.
+
+**How a Slack account is found.** By the address the person signed in to the dashboard with, once it is
+linked to their GitHub account with a one-time code (`#contributor`, then `@review-of-legends verify <code>`),
+or by what `people` in the config says about them. Everything here belongs to the number GitHub gives an
+account, not to its name: somebody who takes over a login gets none of its messages, choices or history. An
+account linked before the service kept that number has to be linked once more.
+
+**Setting up Slack.** Create a Slack app with a bot user and the bot scopes `chat:write`,
+`users:read` and `users:read.email`, install it to the workspace, and save its bot token (`xoxb-...`)
+in a file only the service's account can read:
+
+```sh
+install -m 600 /dev/null ~/.config/review-of-legends/slack.token
+pbpaste > ~/.config/review-of-legends/slack.token   # the token is on the clipboard
+```
+
+Then name the file in `config/reviewer.json`; the daemon reads both again by itself:
+
+```json
+"notifications": {"slack": {"token_file": "slack.token"}}
+```
+
+`notifications` in `config/reviewer.json` (absent: on, without Slack):
+
+- `enabled` (default `true`).
+- `slack.token_file` — relative to the config file itself, also when that is reached through a link. A file
+  other accounts can read is not used, nor is a link: replace the file to change the token. A UI diff in the
+  sandbox cannot read it.
+- `people` — `[{"github", "id", "emails", "slack", "channels", "events"}]`, all but `github` and `id` optional.
+  `id` is the number of the account: `gh api users/<login> --jq .id`. They say where to reach
+  somebody who has not linked their account, and what they get until they choose themselves. `emails` are the
+  person's own: whoever signs in to the dashboard with one can choose for this account.
+- `bot_authors` — `{"<bot login>": ["<github login>", ...]}`, the last resort described above; each of them is
+  listed in `people`.
+
+**Delivery.** A message is stored with the attempt and sent by a thread of the daemon (`once` sends its own
+after the cycle), at most once per attempt, person, event and channel, also across a restart: one whose
+outcome is unknown is not sent again. Right before it goes out, everything is asked again: whether the
+person still wants it, on that channel, whether a newer review of the pull request has a result already, and
+for a start message whether the review still runs. When Slack or GitHub ask to wait, that channel rests for
+as long as they said. What could not be sent for another reason is tried up to five times. After six hours a
+message is dropped as old news. At most three mentions are written in one round, so that the reviews keep their
+share of GitHub's limits, and none begins while the service is paused. Sending never delays or fails a review.
+This needs the dashboard store (`dashboard.enabled`).
 
 ## Contributor gate
 
