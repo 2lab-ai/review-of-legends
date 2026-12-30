@@ -283,15 +283,16 @@ class GitHubAppTokenTest(_TokenCacheIsolation):
 
     def test_transport_error_is_reported_without_the_jwt(self) -> None:
         def urlopen(request, timeout=None):
-            raise urllib.error.URLError("timed out")
+            raise urllib.error.URLError(TimeoutError("timed out"))
 
         with mock.patch.object(svc.urllib.request, "urlopen", urlopen):
             with self.assertRaises(svc.ServiceError) as caught:
                 svc.github_app_token(_app())
-        self.assertIn("failed: timed out", str(caught.exception))
+        self.assertEqual(str(caught.exception), "GitHub App token for installation 22 failed: TimeoutError")
         self.assertNotIn(JWT_SENTINEL, str(caught.exception))
-        # A failed mint sent nothing; it is not a transport failure of the caller's request.
-        self.assertFalse(hasattr(caught.exception, "transport_error"))
+        # A failed mint sent nothing of the caller's: a read may be made again, and a post did not happen.
+        self.assertEqual((caught.exception.transport_error, caught.exception.request_sent), (True, False))
+        self.assertFalse(svc.post_outcome_is_uncertain(caught.exception))
 
     def test_response_without_a_token_does_not_echo_the_body(self) -> None:
         def urlopen(request, timeout=None):

@@ -32,9 +32,11 @@ class Answer(io.BytesIO):
 
     headers = Message()
 
-    def __init__(self, payload: object = None, breaks: Exception | None = None) -> None:
-        super().__init__(json.dumps(payload).encode())
+    def __init__(self, payload: object = None, breaks: Exception | None = None, raw: bytes | None = None, url: str = "") -> None:
+        super().__init__(json.dumps(payload).encode() if raw is None else raw)
         self.breaks = breaks
+        if url:
+            self.url = url
 
     def read(self, *args: object) -> bytes:
         if self.breaks is not None:
@@ -46,6 +48,8 @@ BROKEN = (
     ("while it is read", lambda: Answer(breaks=TimeoutError("The read operation timed out"))),
     ("before it came", lambda: http.client.RemoteDisconnected("Remote end closed connection without response")),
     ("half way", lambda: Answer(breaks=http.client.IncompleteRead(b"{"))),
+    ("without a word", lambda: Answer(raw=b'[{"filename": "')),
+    ("inside a letter", lambda: Answer(raw='"é'.encode()[:-1])),
     ("in the handshake", lambda: urllib.error.URLError("[SSL: UNEXPECTED_EOF_WHILE_READING]")),
 )
 
@@ -106,6 +110,8 @@ class RequestTest(unittest.TestCase):
                     self.assertTrue(svc.post_outcome_is_uncertain(error), "GitHub may have posted it")
 
     def test_a_refusal_whose_text_breaks_off_keeps_its_status(self) -> None:
+        limited = urllib.error.HTTPError("https://api.github.com", 429, "slow down", Message(), Answer(breaks=TimeoutError()))
+        self.assertEqual(self.refused("GET", limited).status_code, 429, "it needs no text to say: not now")
         for code, uncertain in ((502, True), (422, False)):
             for breaks in (TimeoutError("timed out"), http.client.IncompleteRead(b"{")):
                 with self.subTest(code, breaks=breaks):
@@ -124,21 +130,24 @@ class RequestTest(unittest.TestCase):
                 with patch, self.assertRaises(svc.ServiceError):
                     client().repository_file(".github/rol.config", "a" * 40)
 
-    def unsent(self, connecting: Exception, proxy: str = "") -> svc.ServiceError:
+    def unsent(self, connecting: Exception, proxy: str = "", says: bytes = b"") -> svc.ServiceError:
         """The error of a POST whose connection fails in http.client itself, the way ``connecting`` says."""
         proxies = {"https": proxy} if proxy else {}
         opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
-        kwargs = {"return_value": Line(b"nonsense from http://user:secret@proxy.example\r\n")} if proxy else {"side_effect": connecting}
+        kwargs = {"return_value": Line(says)} if proxy else {"side_effect": connecting}
         with mock.patch.object(svc.urllib.request, "urlopen", opener.open), mock.patch("socket.create_connection", **kwargs), \
-             self.assertRaises(svc.ServiceError) as caught:
+             mock.patch.object(svc.urllib.request, "proxy_bypass", lambda host: False), self.assertRaises(svc.ServiceError) as caught:
             client().request("POST", "repos/o/r/pulls/1/reviews", {})
         return caught.exception
 
     def test_a_post_that_never_left_is_no_unknown_outcome(self) -> None:
+        refused = self.unsent(OSError(), "http://proxy.example:3128", b"HTTP/1.1 407 No entry for http://user:secret@proxy.example\r\n\r\n")
+        self.assertIn("the proxy answered 407", str(refused))
         for name, error in (
             ("no name", self.unsent(socket.gaierror(8, "nodename nor servname provided"))),
             ("no route", self.unsent(OSError(65, "No route to host"))),
-            ("a proxy that talks nonsense", self.unsent(OSError(), proxy="http://proxy.example:3128")),
+            ("a proxy that talks nonsense", self.unsent(OSError(), "http://proxy.example:3128", b"nonsense from http://user:secret@proxy.example\r\n")),
+            ("a proxy that refuses", refused),
         ):
             with self.subTest(name):
                 self.assertEqual((error.transport_error, error.request_sent), (True, False))
@@ -146,10 +155,27 @@ class RequestTest(unittest.TestCase):
                 self.assertNotIn("secret", str(error), "this text reaches the pull request")
 
     def test_a_review_github_took_is_posted_although_the_answer_breaks_off(self) -> None:
-        patch, asked = answering([Answer(breaks=TimeoutError("timed out"))])
-        with patch, mock.patch.object(svc, "log"):
-            self.assertEqual(client().create_review(1, "a" * 40, "body", []), {})
-        self.assertEqual(len(asked), 1)
+        for name, answer in (("in time", Answer(breaks=TimeoutError("timed out"))), ("in the text", Answer(raw=b"{"))):
+            patch, asked = answering([answer])
+            with self.subTest(name), patch:
+                self.assertEqual(client().create_review(1, "a" * 40, "body", []), {})
+                self.assertEqual(len(asked), 1)
+
+    def test_a_post_that_was_sent_elsewhere_posted_nothing(self) -> None:
+        """urllib follows it as a GET: what comes back is the list of the reviews there are."""
+        for answer in (Answer([], url="https://api.github.com/repositories/7/pulls/1/reviews"),
+                       Answer(breaks=TimeoutError(), url="https://api.github.com/repositories/7/pulls/1/reviews")):
+            patch, _ = answering([answer])
+            with patch, self.assertRaisesRegex(svc.ServiceError, "redirected and not carried out") as caught:
+                client().create_review(1, "a" * 40, "body", [])
+            self.assertFalse(svc.post_outcome_is_uncertain(caught.exception))
+        patch, _ = answering([Answer([], url="https://api.github.com/repositories/7/pulls/1/files")])
+        with patch:
+            self.assertEqual(client().list_files(1), [], "a read may go where the repository is now")
+
+    def test_a_log_that_cannot_be_written_undoes_nothing(self) -> None:
+        with mock.patch("builtins.print", side_effect=BrokenPipeError()):
+            svc.log("posted")
 
     def test_who_the_bot_is_is_asked_again_after_no_answer(self) -> None:
         """An empty name kept for good would make every progress update a new comment."""
@@ -183,13 +209,28 @@ class ReadAgainTest(unittest.TestCase):
                 self.assertEqual((urls, pauses), (["/files"] * 3 + [""] * 2, [1.0, 5.0, 1.0]))
 
     def test_it_gives_up_after_three(self) -> None:
-        error, urls, _ = self.listing([broken() for _, broken in BROKEN])
+        error, urls, _ = self.listing([broken() for _, broken in BROKEN[:3]])
         self.assertTrue(error.transport_error)
         self.assertEqual(len(urls), 3)
 
     def test_an_answer_that_came_is_not_asked_for_again(self) -> None:
         error, urls, pauses = self.listing([urllib.error.HTTPError("https://api.github.com", 502, "Bad gateway", Message(), io.BytesIO(b"down"))])
         self.assertEqual((error.status_code, len(urls), pauses), (502, 1, []))
+
+
+    def test_a_long_listing_is_not_begun_a_third_time(self) -> None:
+        clock = iter(range(0, 1000, 100))
+        with mock.patch.object(svc.time, "monotonic", lambda: float(next(clock))):
+            error, urls, _ = self.listing([broken() for _, broken in BROKEN[:3]])
+        self.assertTrue(error.transport_error)
+        self.assertEqual(len(urls), 2)
+
+    def test_a_listing_whose_token_could_not_be_fetched_is_made_again(self) -> None:
+        unsent = svc.ServiceError("GitHub App token failed: gaierror")
+        unsent.transport_error, unsent.request_sent = True, False
+        with mock.patch.object(svc.GitHubClient, "_auth_token", side_effect=[unsent, "t" * 20, "t" * 20]):
+            (files, _, confirmed), _, pauses = self.listing([Answer([]), Answer({"base": {"sha": "b" * 40}, "head": {"sha": "a" * 40}})])
+        self.assertEqual((files, confirmed, pauses), ([], True, [1.0]))
 
 
 class PostedOnceTest(unittest.TestCase):
@@ -211,7 +252,16 @@ class PostedOnceTest(unittest.TestCase):
             return upsert(number, marker, body)
 
         client.upsert_issue_comment = progress
-        client.create_commit_status = lambda sha, state, description, url="", context="": statuses.append((context, state))
+        def set_status(sha, state, description, url="", context=""):
+            statuses.append((context, state))
+            if len(saved_first) == 0 and state != "pending":
+                saved_first.append(svc.load_state(state_path))
+                unsent = svc.ServiceError("GitHub API POST failed: gaierror")
+                unsent.request_sent = False
+                raise unsent
+
+        saved_first: list = []
+        client.create_commit_status = set_status
         pr = {"number": 3, "head": {"sha": "abc123456789"}, "title": "t", "body": "", "user": {"login": "x"}}
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
@@ -223,7 +273,11 @@ class PostedOnceTest(unittest.TestCase):
                 svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, state, state_path=state_path, full_state=state)
         ((ledger, shown),) = saved
         self.assertTrue(ledger["reviewed"]["3"]["post_outcome_unknown"], "on disk before anything else goes over the network")
-        self.assertEqual([state for context, state in shown if "required" in context][-1], "error", "and no required check waits for good")
+        self.assertTrue(saved_first[0]["reviewed"]["3"]["post_outcome_unknown"], "before the first status too")
+        required = [state for context, state in statuses if "required" in context]
+        self.assertEqual(required, ["pending", "error", "error"], "the one that never left is sent once more")
+        self.assertEqual([context.split("/")[1] for context, state in shown if state != "pending"][:2], ["required", "reviewed"],
+                         "first what a merge waits for: nothing sets it later")
         self.assertTrue(svc.head_already_reviewed(state, 3, "abc123456789"), "the poll loop leaves this commit alone")
 
 

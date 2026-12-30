@@ -280,11 +280,13 @@ _AGENT_FOCUS = {
 
 
 def log(message: str) -> None:
+    """One line on stdout. A log that cannot be written (a closed pipe, a full disk) must not undo what it tells of."""
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     # One write per line: the daemon logs from several review threads, and
     # print's separate newline write could interleave two lines into one
     # (dashboard_history parses some of them back).
-    print(f"{now} {message}\n", end="", flush=True)
+    with contextlib.suppress(OSError):
+        print(f"{now} {message}\n", end="", flush=True)
 
 
 def format_ascii_banner(title: str, lines: list[str] | None = None, min_width: int = 24) -> str:
@@ -1976,13 +1978,15 @@ def _redacted_detail(text: str) -> str:
 def _broken_connection(what: str, exc: BaseException) -> ServiceError:
     """The error for a connection that broke. ``request_sent`` is False when it was never set up.
 
-    An HTTPException's own text is left out: it can be a line some proxy sent.
+    Only what the system says about it is told on (an errno and its text): the
+    rest can be a line some proxy sent, with a password in it.
     """
-    error = ServiceError(f"{what}: " + (
-        type(exc).__name__ if isinstance(exc, http.client.HTTPException) and not isinstance(exc, OSError)
-        else str(exc) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"))
-    error.transport_error = True  # type: ignore[attr-defined]
     cause = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+    refused = re.match(r"Tunnel connection failed: (\d{3})\b", str(cause))
+    error = ServiceError(f"{what}: {type(cause).__name__}" + (
+        f": the proxy answered {refused[1]}" if refused
+        else f": {cause.strerror}" if isinstance(cause, OSError) and cause.errno is not None and cause.strerror else ""))
+    error.transport_error = True  # type: ignore[attr-defined]
     # http.client resolves the name, connects, opens a proxy's tunnel and shakes hands in
     # connect(); the request goes out after it. The class of the error does not tell.
     error.request_sent = not any(  # type: ignore[attr-defined]
@@ -2060,10 +2064,10 @@ def exchange_github_app_token(app: dict[str, Any], api_version: str = DEFAULT_AP
             raw = response.read()
     except urllib.error.HTTPError as exc:
         raise _not_sent_error(f"{what} failed: {exc.code} {_github_error_message(exc)}") from None
-    except urllib.error.URLError as exc:
-        raise _not_sent_error(f"{what} failed: {_redacted_detail(str(exc.reason))}") from None
-    except (OSError, http.client.HTTPException) as exc:  # e.g. IncompleteRead, read timeout
-        raise _not_sent_error(f"{what} failed: {type(exc).__name__}") from None
+    except (OSError, http.client.HTTPException) as exc:  # URLError too, IncompleteRead, a read timeout
+        error = _broken_connection(f"{what} failed", exc)
+        error.request_sent = False  # type: ignore[attr-defined]  # the caller's own request, see _not_sent_error
+        raise error from None
     try:
         parsed = json.loads(raw.decode("utf-8"))  # UnicodeDecodeError is a ValueError
         token = parsed["token"]
@@ -2274,6 +2278,11 @@ class GitHubClient:
                     raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
                                        f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
                 with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
+                    if method != "GET" and getattr(response, "url", url) != url:
+                        # urllib follows the redirect of a write as a GET. The answer is that of the read: nothing was written.
+                        moved = ServiceError(f"GitHub API {method} {url} was redirected and not carried out; was the repository renamed?")
+                        moved.status_code = 301  # type: ignore[attr-defined]
+                        raise moved
                     succeeded = True
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
@@ -2295,7 +2304,14 @@ class GitHubClient:
                         # A diff carries file bytes as they are (a Latin-1 file): the
                         # caller decodes what it uses, each part on its own.
                         return body_bytes
-                    raw = body_bytes.decode("utf-8")
+                    try:
+                        raw = body_bytes.decode("utf-8")
+                        parsed = json.loads(raw) if raw else None
+                    except ValueError as exc:
+                        # An answer without a length just ends when the connection does: read() raises nothing.
+                        cut = ServiceError(f"GitHub API {method} {url}: the answer is not whole ({type(exc).__name__})")
+                        cut.transport_error, cut.succeeded = True, True  # type: ignore[attr-defined]
+                        raise cut from exc
                     link_header = response.headers.get("Link", "")
                     etag = response.headers.get("ETag", "") if conditional else ""
                 if conditional and self._etag_cache is not None:
@@ -2313,6 +2329,7 @@ class GitHubClient:
                     except Exception:  # noqa: BLE001 - 3.9 raises on an HTTPError without a body
                         pass
                     raw, link_header = cached[1], cached[2]
+                    parsed = json.loads(raw) if raw else None  # anew, so that no two callers share the objects
                     # The page body is unchanged, but its pagination may not be (an
                     # older PR reopened behind a full page): a Link sent with the 304 wins.
                     fresh_link = exc.headers.get("Link") if exc.headers is not None else None
@@ -2327,7 +2344,7 @@ class GitHubClient:
                     try:
                         detail = exc.read().decode("utf-8", errors="replace")
                     except (OSError, http.client.HTTPException) as cut:
-                        if method == "GET":
+                        if method == "GET" and exc.code != 429:
                             # What a refused read means is in its body: a 404 may be a missing file or commit.
                             raise _broken_connection(f"GitHub API GET {url} failed: {exc.code}, and its body", cut) from cut
                         # The status decides whether a write may have been applied.
@@ -2345,8 +2362,6 @@ class GitHubClient:
                 error.succeeded = succeeded  # type: ignore[attr-defined]
                 raise error from exc
 
-            # Parsed per call, also from the cache, so no caller shares objects.
-            parsed = json.loads(raw) if raw else None
             if not paginate:
                 # with_next: one page and the URL of the one after it (None on the last).
                 return (parsed, parse_next_link(link_header)) if with_next else parsed
@@ -2472,8 +2487,7 @@ class GitHubClient:
             return self.request("POST", f"repos/{self.repo}/pulls/{number}/reviews", payload)
         except ServiceError as exc:
             if getattr(exc, "succeeded", False):
-                log(f"{self.repo} pr #{number}: GitHub took the review, but its answer broke off; the link to it is missing")
-                return {}
+                return {}  # GitHub took it; only the link to it is lost
             raise
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3175,6 +3189,8 @@ def app_git_auth_env(token: str, base: dict[str, str] | None = None) -> dict[str
 #: Seconds before a call the network broke is made again, each once. A failed attempt of a
 #: review waits auto_retry_backoff_seconds (ten minutes), which is long for a dropped connection.
 TRANSPORT_RETRY_PAUSES = (1.0, 5.0)
+#: A read that has taken this long is not begun again: a listing of many pages starts from the first one.
+READ_AGAIN_SECONDS = 120.0
 #: A clone or fetch with less time than this left is not begun again: it would only be cut off.
 MIN_RETRY_SECONDS = 60.0
 
@@ -3186,11 +3202,12 @@ def read_again(read: Callable[[], Any]) -> Any:
     made again with its next round, the dashboard's are counted, and what follows
     an approval must not wait.
     """
+    started = time.monotonic()
     for pause in TRANSPORT_RETRY_PAUSES:
         try:
             return read()
         except ServiceError as exc:
-            if not getattr(exc, "transport_error", False):
+            if not getattr(exc, "transport_error", False) or time.monotonic() - started > READ_AGAIN_SECONDS:
                 raise
             log(f"{exc}; trying again in {pause:.0f}s")
         time.sleep(pause)
@@ -7861,13 +7878,15 @@ def review_pr(
     # fails is logged and noted on the progress comment, never raised.
     status_notes: list[str] = []
     status_open = False  # a pending status went up and no terminal one followed
+    status_unsent: tuple[str, str] | None = None  # a terminal one that never left this host
+    unfinished_review = "review did not finish; check the dashboard"
     status_context = required_status_context(pr)
 
     def required_status(state_name: str, description: str) -> None:
-        nonlocal status_open
+        nonlocal status_open, status_unsent
         if not required_ids or dry_run:
             return
-        status_open = state_name == "pending"
+        was_open, status_open, status_unsent = status_open, state_name == "pending", None
         try:
             client.create_commit_status(
                 str(head_sha),
@@ -7878,7 +7897,14 @@ def review_pr(
             )
         except Exception as exc:  # noqa: BLE001 - a status must never cost the review
             log(f"{client.repo} pr #{number}: WARNING {status_context} status {state_name} failed: {exc}")
+            if was_open and state_name != "pending" and getattr(exc, "request_sent", True) is False:
+                status_open, status_unsent = True, (state_name, description)  # once more when the attempt ends
             status_notes.append(f"The {status_context} commit status ({state_name}) could not be set.")
+
+    def close_status() -> None:
+        """The last word on a check left open: what could not be sent, else that the attempt did not finish."""
+        if status_open:
+            required_status(*(status_unsent or ("error", unfinished_review)))
 
     def reviewed_success(description: str) -> None:
         """Set ``review-of-legends/reviewed/<base>`` to success once a review is posted.
@@ -8040,10 +8066,10 @@ def review_pr(
             job, ui_diff_job = ui_diff_job, None
             if job is None:
                 return
-            if sys.exc_info()[0] is not None and status_open:
+            if sys.exc_info()[0] is not None:
                 # The attempt is failing (an error is being handled): the merge
                 # check must not stay pending while the UI diff is joined.
-                required_status("error", "review did not finish; check the dashboard")
+                close_status()
             try:
                 outcome = job.result(ui_diff.join_timeout(config))
                 if outcome is None:
@@ -8676,6 +8702,8 @@ def review_pr(
                                 save_state(state_path, full_state if full_state is not None else state)
                             except OSError as save_exc:
                                 log(f"{repo} pr #{number}: WARNING state save after unverified post failed: {save_exc}")
+                    # First what a merge waits for: nothing sets it later for a head the ledger has.
+                    required_status("error", unfinished_review)
                     # Every agent ran and the POST most likely landed; the ledger now
                     # counts this head as reviewed and no retry may post it again.
                     reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}; the posted review could not be confirmed")
@@ -8688,12 +8716,12 @@ def review_pr(
                         f"posting the review failed: {exc}",
                         stage=dashboard_execution.POSTING_REJECTED_STAGE,
                     )
+                    required_status("error", unfinished_review)
                 # Surface the failure on the live progress comment so it does not stay stuck at
-                # "Posting PR review", then let run_once isolate it. After the ledger entry: a
-                # process that ends during this must not find the head unreviewed, nor leave the
-                # required check pending for good.
-                required_status("error", "review did not finish; check the dashboard")
-                progress("Failed to post PR review", note=str(exc))
+                # "Posting PR review", then let run_once isolate it. After the ledger entry and the
+                # required check: a process that ends during this must not find the head
+                # unreviewed, nor leave the check pending for good.
+                progress("Failed to post PR review", note=" ".join([str(exc), *status_notes]))
                 finish_ui_diff()
                 cleanup_review_run_dir(run_dir, config)
                 raise
@@ -8826,19 +8854,18 @@ def review_pr(
             cleanup_review_run_dir(run_dir, config)
             return True
         finally:
-            if sys.exc_info()[0] is not None and status_open:
+            if sys.exc_info()[0] is not None:
                 # The attempt failed: the merge check must not stay pending while
                 # the UI diff below is joined (minutes); the outer finally then
                 # finds nothing open.
-                required_status("error", "review did not finish; check the dashboard")
+                close_status()
             if session is not None:
                 session.close()
             finish_ui_diff()
             cleanup_review_run_dir(run_dir, config)
     finally:
-        if status_open:
-            # The review POST may even have landed (outcome unknown), so no "retry" advice.
-            required_status("error", "review did not finish; check the dashboard")
+        # The review POST may even have landed (outcome unknown), so no "retry" advice.
+        close_status()
 
 
 def run_once(args: argparse.Namespace) -> int:
