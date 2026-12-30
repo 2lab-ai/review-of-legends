@@ -665,10 +665,10 @@ class ClonePrSourceTest(unittest.TestCase):
                 (0, "", ""),                  # git checkout FETCH_HEAD
                 (0, head + "\n", ""),         # rev-parse HEAD matches
                 (1, "", "not a commit"),      # cat-file -e base — missing
-                (1, "", "fetch failed"),      # git fetch origin base — fails
+                *[(1, "", "fetch failed")] * 3,  # git fetch origin base — fails, three times
             ]
             fake, _calls = self._stub_run_command(responses)
-            with mock.patch.object(svc, "run_command", fake):
+            with mock.patch.object(svc, "run_command", fake), mock.patch.object(svc.time, "sleep"):
                 with self.assertRaises(svc.ServiceError) as ctx:
                     svc.clone_pr_source(
                         "owner/repo",

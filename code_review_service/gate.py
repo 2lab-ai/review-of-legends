@@ -133,13 +133,14 @@ class Gatekeeper:
         self, client: Any, config: Dict[str, Any], repo: str, pr: Dict[str, Any], login: str, store: Any
     ) -> c.Decision:
         settings = c.gate_settings(config)
-        bot = str(client.bot_login() or "") if hasattr(client, "bot_login") else ""
-        if bot and login.lower() == bot.lower():
-            return c.Decision(True, "this bot")
+        # What the config says first: it needs no answer from GitHub.
         if login.lower() in settings["trusted_bots"]:
             return c.Decision(True, "trusted bot")
         if login.lower() in settings["approved_logins"]:
             return c.Decision(True, "approved by the deployment")
+        bot = str(client.bot_login() or "") if hasattr(client, "bot_login") else ""
+        if bot and login.lower() == bot.lower():
+            return c.Decision(True, "this bot")
         approved, _ = self.lists(client, repo, default_branch(pr))
         if login.lower() in approved.logins:
             return c.Decision(True, "approved list")

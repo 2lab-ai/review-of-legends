@@ -620,7 +620,7 @@ class SettleTest(unittest.TestCase):
             if len(fake.reviews) == 1:
                 fake.reviews.append({"id": 2, "state": "APPROVED", "commit_id": HEAD, "login": "approver-bot"})
 
-        for callback, initial, said in (("reviewer_login", [self.reviewer], "the posting account"),
+        for callback, initial, said in (("reviewer_login", [], "the posting account"),
                                         ("approval_gate", [], "the approval gate"),
                                         ("current_files", [], "the changed files")):
             for status, waits in ((429, 1), (502, 2)):
@@ -646,6 +646,15 @@ class SettleTest(unittest.TestCase):
         self.assertIn("the changed files could not be read again (AttributeError)", note)
         self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals",
                                             "repos/o/r/pulls/7/reviews/2/dismissals"])
+
+    def test_a_retarget_takes_an_approval_back_although_the_posting_account_is_unknown(self) -> None:
+        self.key()
+        fake = self.approved_at_head()
+        unknown = mock.Mock(side_effect=self.unavailable())
+        note = self.settle(fake, current_pr=lambda: dict(self.pr, base={"ref": "release", "sha": "e" * 40}), reviewer_login=unknown)
+        self.assertIn("now targets release", note)
+        self.assertEqual(fake.dismissed(), ["repos/o/r/pulls/7/reviews/1/dismissals"])
+        unknown.assert_not_called()
 
     def test_a_retry_posts_nothing_once_the_configured_key_changed(self) -> None:
         # The scope recovers on the retry, but the key file was removed or replaced during the wait:

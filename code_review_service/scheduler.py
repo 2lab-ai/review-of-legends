@@ -723,6 +723,7 @@ class ReviewScheduler:
                 self._note_open_prs(repo, prs)
                 # One command's reaction and reply stay reserved for the mention phase.
                 reserve = COMMAND_POSTS if self.store is not None else 0
+                status_budget -= self._send_unsent_checks(repo, prs, status_budget - reserve)
                 status_budget -= self._post_reviewed_statuses(repo, prs, status_budget - reserve)
                 listed.append(repo)
                 if self._status_rate_limited:
@@ -1177,6 +1178,51 @@ class ReviewScheduler:
             last = str(bucket["reviewed"][str(number)].get("head_sha") or "")
             due.append((number, head, last, pr))
         return due, [key for key in set_on if key not in listed]
+
+    def _send_unsent_checks(self, repo: str, prs: List[Dict[str, Any]], budget: int) -> int:
+        """Send the required checks a review could not (service.UNSENT_CHECKS); returns the POSTs made.
+
+        Its commit counts as reviewed, so nothing else would: the check would stay
+        pending and hold the merge. One of an older commit or a closed pull
+        request is dropped, one that fails again waits for the next watch.
+        """
+        heads = {str(pr.get("number")): (_head(pr), pr) for pr in prs}
+        with svc.STATE_LOCK:
+            unsent = dict(svc.unsent_checks(svc.repo_state(self.state, repo)))
+        client = self._watch_clients.get(repo)
+        if not unsent or client is None:
+            return 0
+        with self._cond:
+            if not self._lease_locked("unsent-checks"):
+                return 0
+        posts = 0
+        try:
+            for number, check in unsent.items():
+                head, pr = heads.get(number, ("", {}))
+                if head and head == check["head"]:
+                    if posts >= budget:
+                        break
+                    posts += 1
+                    try:
+                        client.create_commit_status(head, check["state"], svc.status_description(check["description"]),
+                                                    svc.required_status_target(self.config, None, pr), context=check["context"])
+                    except Exception as exc:  # noqa: BLE001 - with the next watch
+                        self._status_rate_limited = self._status_rate_limited or _rate_limit_refusal(exc)
+                        _log("%s pr #%s: WARNING sending the %s status again failed: %s" % (repo, number, check["context"], exc))
+                        break
+                    _log("%s pr #%s: %s %s on %s, which could not be sent when its review ended" % (
+                        repo, number, check["context"], check["state"], head[:12]))
+                with svc.STATE_LOCK:
+                    kept = svc.unsent_checks(svc.repo_state(self.state, repo))
+                    if kept.get(number) == check:
+                        del kept[number]
+                        svc.save_state(self.state_path, self.state)
+        except Exception as exc:  # noqa: BLE001 - with the next watch
+            _log("%s: WARNING sending unsent statuses failed: %s" % (repo, exc))
+        finally:
+            with self._cond:
+                self._unlease_locked()
+        return posts
 
     def _post_reviewed_statuses(self, repo: str, prs: List[Dict[str, Any]], budget: int) -> int:
         """Set the reviewed status on the listed PRs that need it; returns the POSTs made.
