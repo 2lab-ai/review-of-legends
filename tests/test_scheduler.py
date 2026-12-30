@@ -2407,11 +2407,13 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
 
     REQUIRED = "review-of-legends/required/main"
 
-    def with_unsent(self, *numbers: int) -> sched_mod.ReviewScheduler:
+    def with_unsent(self, *numbers: int, reviewed_set: bool = True) -> sched_mod.ReviewScheduler:
         """A scheduler whose ledger holds a check of commit OLD that never left, for each of ``numbers``."""
         self.unsent = {f"{self.REQUIRED}@{number}": {"pr": number, "context": self.REQUIRED, "state": "failure", "description": "correctness: P1", "head": self.OLD,
                                      "url": f"https://rol.company.example/#run/{number}"} for number in numbers}
-        state = self.reviewed_state({str(number): "main@" + self.OLD for number in numbers}, **{svc.UNSENT_CHECKS: dict(self.unsent)})
+        reviewed = {str(number): {"head_sha": self.OLD} for number in numbers}
+        state = self.reviewed_state({number: "main@" + self.OLD for number in reviewed if reviewed_set}, reviewed=reviewed,
+                                    **{svc.UNSENT_CHECKS: dict(self.unsent)})
         return self.started(self.make(state=state))
 
     def test_a_required_check_that_never_left_is_sent_by_the_next_watch(self) -> None:
@@ -2455,8 +2457,8 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
         self.assertEqual((len(self.listing.statuses), self.saved()[svc.UNSENT_CHECKS]), (2, {}))
 
     def test_a_rate_limit_ends_the_statuses_of_this_watch(self) -> None:
-        scheduler = self.with_unsent(1, 2)
-        self.listing.prs[REPO] = [pr(1, self.NEW), pr(2, self.NEW)]
+        scheduler = self.with_unsent(1, 2, reviewed_set=False)  # the other status is due as well
+        self.listing.prs[REPO] = [pr(1, self.OLD), pr(2, self.OLD)]
         self.listing.status_error = svc.ServiceError("429")
         self.listing.status_error.status_code = 429
         scheduler.tick()
