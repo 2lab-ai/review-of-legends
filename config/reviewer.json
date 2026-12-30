@@ -36,7 +36,7 @@
   "mentions": {
     "default_reply_language": "en"
   },
-  "_notifications_comment": "Tell people that the review of their pull request is done (@review-of-legends notify, dashboard page Notifications). slack.token_file: a file (mode 0600, relative to this one) with the bot token of a Slack app that has chat:write, users:read and users:read.email; empty: no Slack messages. bot_authors: {bot login: [GitHub logins]} for pull requests a bot opened without assignees or known co-authors. people: [{github, emails, slack, channels, events}], replaced field by field by what is saved on the dashboard. See docs/operations.md 'Notifications'.",
+  "_notifications_comment": "Tell people that the review of their pull request is done (@review-of-legends notify, dashboard page Notifications). slack.token_file: a file (mode 0600, relative to this one) with the bot token of a Slack app that has chat:write, users:read and users:read.email; empty: no Slack messages. people: [{github, emails, slack, channels, events}], where to reach somebody who has not linked their account themselves; channels and events are defaults, each person's own choice replaces them. bot_authors: {bot login: [GitHub logins]} for pull requests a bot opened without assignees or known co-authors. See docs/operations.md 'Notifications'.",
   "notifications": {
     "enabled": true,
     "slack": {

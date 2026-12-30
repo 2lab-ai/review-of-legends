@@ -229,31 +229,30 @@ CREATE TABLE IF NOT EXISTS contributor_identities (
 CREATE TABLE IF NOT EXISTS notify_people (
     login         TEXT PRIMARY KEY,
     display_login TEXT NOT NULL,
+    user_id       INTEGER NOT NULL DEFAULT 0,
     channels      TEXT,
+    channels_at   REAL NOT NULL DEFAULT 0,
     events        TEXT,
-    slack_id      TEXT,
-    emails        TEXT,
-    source_at     TEXT,
-    source_key    TEXT,
-    updated_at    TEXT NOT NULL,
-    updated_by    TEXT NOT NULL
+    events_at     REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS notices (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id     TEXT NOT NULL,
-    login      TEXT NOT NULL,
-    event      TEXT NOT NULL,
-    channel    TEXT NOT NULL,
-    repo       TEXT NOT NULL,
-    pr         INTEGER NOT NULL,
-    text       TEXT NOT NULL,
-    status     TEXT NOT NULL,
-    attempts   INTEGER NOT NULL DEFAULT 0,
-    due_at     REAL NOT NULL DEFAULT 0,
-    queued_at  REAL NOT NULL,
-    error      TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL,
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id       TEXT NOT NULL,
+    login        TEXT NOT NULL,
+    user_id      INTEGER NOT NULL DEFAULT 0,
+    event        TEXT NOT NULL,
+    channel      TEXT NOT NULL,
+    repo         TEXT NOT NULL,
+    pr           INTEGER NOT NULL,
+    text         TEXT NOT NULL,
+    check_access INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    due_at       REAL NOT NULL DEFAULT 0,
+    queued_at    REAL NOT NULL,
+    error        TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL,
     UNIQUE (run_id, login, event, channel)
 );
 CREATE INDEX IF NOT EXISTS idx_notices_status ON notices (status, due_at);
@@ -1777,79 +1776,93 @@ class DashboardStore:
             return None if row is None else dict(row)
 
     def verified_addresses(self) -> List[Dict[str, Any]]:
-        """``{"login", "email"}`` of every GitHub account bound to an address its owner signed in with."""
+        """``{"login", "email", "user_id"}`` of every GitHub account bound to an address its owner signed in with."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT display_login AS login, email FROM contributor_identities ORDER BY login").fetchall()
+            rows = conn.execute(
+                "SELECT display_login AS login, email, user_id FROM contributor_identities ORDER BY login").fetchall()
         return [dict(row) for row in rows]
 
     # ------------------------------------------------- notifications (notify.py)
-    # ``notify_people``: what a person or an admin chose, the caller has checked it
-    # (notify.check_fields). ``notices`` is the outbox: one row per attempt, person, event
-    # and channel. queued -> sending -> sent | failed | unknown | queued (tried again) | expired.
+    # ``notify_people``: what the holder of a GitHub account chose, checked by the caller
+    # (notify.check_choice). ``notices`` is the outbox: one row per attempt, person, event and
+    # channel. queued -> sending -> sent | failed | unknown | dropped | queued (tried again), or expired.
+    # No live event goes with either: they are nobody's business but that person's.
 
     def notify_people(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM notify_people ORDER BY login").fetchall()
         return [_person_dict(row) for row in rows]
 
-    def set_notify_person(
-        self, login: str, fields: Dict[str, Any], updated_by: str, source_at: Optional[str] = None,
-        source_key: Optional[str] = None,
-    ) -> bool:
-        """Save the given fields of a person and leave the others; False when a newer command of theirs stands.
+    def set_notify_choice(self, login: str, fields: Dict[str, Any], user_id: int = 0, at: Optional[float] = None) -> bool:
+        """Save ``channels`` and/or ``events``; False when a newer choice of the same person stands.
 
-        ``source_at`` and ``source_key`` order comment commands as set_author_language does.
+        ``at`` is when they said it, in seconds (a comment's time at GitHub; now for
+        the dashboard). Each field keeps its own, so a comment that is read late
+        or once more undoes nothing newer. An account that took over the login
+        starts without the choices of the one before.
         """
         display = _require_login(login)
-        updated_by = _require_text(updated_by, "updated_by")
-        unknown = sorted(set(fields) - {"channels", "events", "slack_id", "emails"})
-        if unknown:
-            raise ValueError("unknown fields: %s" % ", ".join(unknown))
-        source_at = _optional_text(source_at, "source_at")
-        source_key = _optional_text(source_key, "source_key")
+        if not fields or set(fields) - {"channels", "events"}:
+            raise ValueError("channels and events can be saved, not %s" % ", ".join(sorted(fields)))
+        at = time.time() if at is None else float(at)
+        user_id = int(user_id or 0)
         with self._write() as conn:
             row = conn.execute("SELECT * FROM notify_people WHERE login = ?", (display.lower(),)).fetchone()
+            if row is not None and user_id and row["user_id"] and row["user_id"] != user_id:
+                conn.execute("DELETE FROM notify_people WHERE login = ?", (display.lower(),))
+                row = None
             if row is None:
                 count = conn.execute("SELECT COUNT(*) AS n FROM notify_people").fetchone()["n"]
                 if count >= MAX_NOTIFY_PEOPLE:
                     raise ValueError("no more than %d people can have notification settings" % MAX_NOTIFY_PEOPLE)
+                conn.execute("INSERT INTO notify_people (login, display_login) VALUES (?, ?)", (display.lower(), display))
+            newer = {key: value for key, value in fields.items() if row is None or at >= row[key + "_at"]}
+            for key, value in newer.items():
                 conn.execute(
-                    "INSERT INTO notify_people (login, display_login, updated_at, updated_by) VALUES (?, ?, ?, ?)",
-                    (display.lower(), display, _now(), updated_by))
-            elif source_at and row["source_at"] and (source_at, source_key or "") < (row["source_at"], row["source_key"] or ""):
-                return False
-            assignments, values = ["display_login = ?", "updated_at = ?", "updated_by = ?"], [display, _now(), updated_by]
-            for key, value in fields.items():
-                assignments.append("%s = ?" % key)
-                values.append(json.dumps(value) if key != "slack_id" and value is not None else value)
-            if source_at:
-                assignments += ["source_at = ?", "source_key = ?"]
-                values += [source_at, source_key]
-            conn.execute("UPDATE notify_people SET %s WHERE login = ?" % ", ".join(assignments), (*values, display.lower()))
-            self._emit(conn, "notify_updated", None, {"login": display.lower()})
-            return True
+                    "UPDATE notify_people SET %s = ?, %s_at = ?, display_login = ?, user_id = MAX(user_id, ?) WHERE login = ?" % (key, key),
+                    (None if value is None else json.dumps(value), at, display, user_id, display.lower()))
+            return bool(newer)
 
-    def delete_notify_person(self, login: str) -> bool:
-        key = _require_login(login).lower()
-        with self._write() as conn:
-            deleted = conn.execute("DELETE FROM notify_people WHERE login = ?", (key,)).rowcount > 0
-            if deleted:
-                self._emit(conn, "notify_updated", None, {"login": key})
-            return deleted
+    def add_notice(
+        self, run_id: str, login: str, event: str, channel: str, repo: str, pr: int, text: str, user_id: int = 0,
+        check_access: bool = False,
+    ) -> bool:
+        """Put one message into the outbox; False when this attempt already has it.
 
-    def add_notice(self, run_id: str, login: str, event: str, channel: str, repo: str, pr: int, text: str) -> bool:
-        """Put one message into the outbox; False when this attempt already has it."""
+        ``check_access``: before it is sent, make sure that this person can read ``repo``.
+        """
         with self._write() as conn:
-            added = conn.execute(
-                "INSERT INTO notices (run_id, login, event, channel, repo, pr, text, status, queued_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, login, event, channel) DO NOTHING",
-                (_require_text(run_id, "run_id"), _require_login(login), _require_text(event, "event"), _require_text(channel, "channel"),
-                 _require_text(repo, "repo"), _require_pr(pr), self._bounded_text(text), time.time(), _now()),
-            ).rowcount > 0
-            conn.execute(
-                "DELETE FROM notices WHERE status NOT IN ('queued', 'sending')"
-                " AND id NOT IN (SELECT id FROM notices ORDER BY id DESC LIMIT ?)", (MAX_NOTICES,))
-            return added
+            return self._add_notice(conn, run_id, login, event, channel, repo, pr, text, user_id, check_access)
+
+    def add_test_notice(self, login: str, channel: str, text: str, user_id: int, pause: float) -> bool:
+        """A test message, unless one is waiting or was asked for within ``pause`` seconds."""
+        with self._write() as conn:
+            recent = conn.execute(
+                "SELECT 1 FROM notices WHERE login = ? COLLATE NOCASE AND run_id LIKE 'test-%'"
+                " AND (status IN ('queued', 'sending') OR queued_at > ?)", (_require_login(login), time.time() - pause)).fetchone()
+            return recent is None and self._add_notice(
+                conn, "test-" + uuid.uuid4().hex, login, "test", channel, "test", 1, text, user_id, False)
+
+    def _add_notice(
+        self, conn: sqlite3.Connection, run_id: str, login: str, event: str, channel: str, repo: str, pr: int, text: str,
+        user_id: int, check_access: bool,
+    ) -> bool:
+        added = conn.execute(
+            "INSERT INTO notices (run_id, login, user_id, event, channel, repo, pr, text, check_access, status, queued_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT(run_id, login, event, channel) DO NOTHING",
+            (_require_text(run_id, "run_id"), _require_login(login), int(user_id or 0), _require_text(event, "event"),
+             _require_text(channel, "channel"), _require_text(repo, "repo"), _require_pr(pr), self._bounded_text(text),
+             1 if check_access else 0, time.time(), _now()),
+        ).rowcount > 0
+        conn.execute(
+            "DELETE FROM notices WHERE status NOT IN ('queued', 'sending')"
+            " AND id NOT IN (SELECT id FROM notices ORDER BY id DESC LIMIT ?)", (MAX_NOTICES,))
+        return added
+
+    def run_has_ended(self, run_id: str) -> bool:
+        with self._connect() as conn:
+            row = self._run_row(conn, run_id)
+        return row is not None and row["status"] in TERMINAL_RUN_STATUSES
 
     def claim_notice(self, now: float, max_age: float) -> Optional[Dict[str, Any]]:
         """The oldest message that is due, marked as being sent; one older than ``max_age`` seconds expires unsent."""
@@ -1864,7 +1877,7 @@ class DashboardStore:
             return dict(conn.execute("SELECT * FROM notices WHERE id = ?", (row["id"],)).fetchone())
 
     def finish_notice(self, notice_id: int, status: str, error: str = "", due_at: Optional[float] = None) -> None:
-        if status not in ("sent", "failed", "unknown", "queued"):
+        if status not in ("sent", "failed", "unknown", "dropped", "queued"):
             raise ValueError("unknown notice status %r" % (status,))
         with self._write() as conn:
             conn.execute(
@@ -2312,7 +2325,7 @@ def _run_dict(row: sqlite3.Row) -> Dict[str, Any]:
 
 def _person_dict(row: sqlite3.Row) -> Dict[str, Any]:
     person = dict(row)
-    for key in ("channels", "events", "emails"):
+    for key in ("channels", "events"):
         value = _decode_json(person[key])
         person[key] = value if isinstance(value, list) else None
     return person

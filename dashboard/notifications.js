@@ -1,8 +1,8 @@
-/** Notifications: how people are told that a review of their pull request is done.
+/** Notifications: how you are told that a review of your pull request is done.
  *
- *  Everybody sees the GitHub accounts linked to the address they signed in with and
- *  chooses channels and events for them; an admin also sees everybody and enters who
- *  is who. Projection, the drafts and the requests; view-notifications.js renders. */
+ *  Everybody chooses channels and events for the GitHub accounts linked to the address
+ *  they signed in with; an admin also sees how everybody else is told, and what became of
+ *  the last message. Projection, drafts and requests; view-notifications.js renders. */
 
 export const CHANNELS = [
   { id: 'slack', label: 'Slack direct message' },
@@ -18,12 +18,11 @@ const STATUS_TEXT = {
   sending: 'being sent',
   sent: 'sent',
   failed: 'not delivered',
-  unknown: 'sent, but the answer was lost',
+  unknown: 'nobody knows whether it arrived; it is not sent again',
+  dropped: 'not sent',
   expired: 'too old, not sent',
 };
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
-const SLACK_ID = /^[UW][A-Z0-9]{5,20}$/;
-const EMAIL = /^[^@\s<>"',;]{1,64}@[A-Za-z0-9][A-Za-z0-9.-]{0,250}$/;
 
 function text(value, max = 300) {
   return typeof value === 'string' && value !== '' ? value.slice(0, max) : null;
@@ -41,9 +40,7 @@ function projectPerson(raw) {
     chosen: Array.isArray(raw.channels),
     channels: known(Array.isArray(raw.channels) ? raw.channels : raw.reached_on, CHANNELS),
     events: known(raw.events, EVENTS),
-    slackKnown: raw.slack_known === true,
-    slackId: text(raw.slack_id, 32) || '',
-    emails: Array.isArray(raw.emails) ? raw.emails.filter((item) => typeof item === 'string') : [],
+    slackBy: text(raw.slack_by, 32),
     last: last ? { status: text(last.status, 32), channel: text(last.channel, 32), event: text(last.event, 32), error: text(last.error), at: text(last.updated_at, 64) } : null,
   };
 }
@@ -61,7 +58,7 @@ export function projectNotifications(payload) {
 
 export function describeLast(last) {
   if (!last) return 'No message yet.';
-  const label = STATUS_TEXT[last.status] || last.status || 'unknown';
+  const label = Object.hasOwn(STATUS_TEXT, last.status || '') ? STATUS_TEXT[last.status] : last.status || 'unknown';
   return `Last message (${last.channel === 'github' ? 'pull request' : 'Slack'}): ${label}${last.error ? `. ${last.error}` : ''}`;
 }
 
@@ -70,26 +67,13 @@ export function describeChannels(person) {
   return labels.length > 0 ? labels.join(', ') : 'nothing';
 }
 
-/** The admin's form -> the request, or why the server would refuse it. */
-export function personRequest(form) {
-  const login = String(form.login || '').trim().replace(/^@/, '');
-  if (!LOGIN.test(login)) return { error: 'Enter the GitHub login of the person.' };
-  const slackId = String(form.slackId || '').trim();
-  if (slackId !== '' && !SLACK_ID.test(slackId)) return { error: 'A Slack member ID looks like U0123ABCD (Slack profile, Copy member ID).' };
-  const emails = String(form.emails || '').split(/[\s,;]+/).filter((item) => item !== '');
-  const wrong = emails.find((item) => !EMAIL.test(item));
-  if (wrong) return { error: `"${wrong}" is no address.` };
-  if (emails.length > 5) return { error: 'No more than 5 addresses.' };
-  return { login, body: { slack_id: slackId, emails } };
-}
-
 export function emptyNotificationsModel() {
-  return { data: null, loaded: false, loading: false, saving: false, error: null, notice: null, form: { login: '', slackId: '', emails: '' }, drafts: {} };
+  return { data: null, loaded: false, loading: false, saving: false, error: null, notice: null, drafts: new Map() };
 }
 
 /** What a person's boxes show: what was ticked and not saved yet, else what applies. */
 export function draftOf(model, person) {
-  return model.drafts[person.login] || { channels: person.channels, events: person.events };
+  return { channels: person.channels, events: person.events, ...model.drafts.get(person.login) };
 }
 
 export function createNotificationsHandlers({ getModel, api, render, handleError }) {
@@ -119,38 +103,19 @@ export function createNotificationsHandlers({ getModel, api, render, handleError
     loadNotifications: () => run('loading', () => api.notifications(), null),
     toggle(person, key, id, on) {
       const model = getModel();
-      const draft = draftOf(model, person);
-      const list = draft[key].filter((item) => item !== id);
-      model.drafts[person.login] = { ...draft, [key]: on ? [...list, id] : list };
+      const list = draftOf(model, person)[key].filter((item) => item !== id);
+      model.drafts.set(person.login, { ...model.drafts.get(person.login), [key]: on ? [...list, id] : list });
       render();
     },
+    /** Only what was touched is sent: a box that shows the default must not become a choice by saving another one. */
     async save(person) {
       const model = getModel();
-      const draft = draftOf(model, person);
-      const done = await run('saving', () => api.putNotifications(person.login, { channels: draft.channels, events: draft.events }), `Saved for ${person.login}.`);
-      if (done) delete model.drafts[person.login];
+      const draft = model.drafts.get(person.login);
+      if (!draft) return;
+      const done = await run('saving', () => api.putNotifications(person.login, draft), `Saved for ${person.login}.`);
+      if (done) model.drafts.delete(person.login);
       render();
     },
     sendTest: (person) => run('saving', () => api.testNotification(person.login), `A test message for ${person.login} is on its way. It arrives within a few seconds; load the page again to see what became of it.`),
-    editForm(change) {
-      Object.assign(getModel().form, change);  // no render: it would replace the field while somebody types
-    },
-    pick(person) {
-      getModel().form = { login: person.login, slackId: person.slackId, emails: person.emails.join(', ') };
-      render();
-    },
-    async savePerson() {
-      const model = getModel();
-      const asked = personRequest(model.form);
-      if (asked.error) {
-        model.error = { title: asked.error };
-        render();
-        return;
-      }
-      const done = await run('saving', () => api.putNotifications(asked.login, asked.body), `Saved ${asked.login}.`);
-      if (done) model.form = { login: '', slackId: '', emails: '' };
-      render();
-    },
-    removePerson: (person) => run('saving', () => api.deleteNotifications(person.login), `Removed what was saved for ${person.login}.`),
   };
 }

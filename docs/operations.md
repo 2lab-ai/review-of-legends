@@ -1595,20 +1595,23 @@ person replaces the older one. Somebody who never chose gets a Slack message onc
 can be found, else nothing.
 
 **Events.** *done* and *failed* by default, *started* (with the expected finish) on request. *Failed*
-is sent when the service does not try that commit again by itself.
+is sent when the service does not review that commit again by itself, with the reason in a few words;
+the error itself stays on the dashboard. When GitHub did not confirm the review, the message says that.
 
 **How a person sets it.** `@review-of-legends notify ...` in a comment (*Talking to the bot*), or the
-**Notifications** page of the dashboard, which can also send a test message.
+**Notifications** page of the dashboard, which can also send a test message. Whatever was said last
+counts, for channels and events separately. Nobody else can change it, an admin included; an admin sees
+how everybody is told and what became of the last message, without the addresses.
 
 **Whose pull request it is.** The author's. When a bot account opened it: the assignees and the
-co-authors of its commits, else the people `bot_authors` names for that bot. An address in a
-`Co-Authored-By` line is no proof of anything, so it counts only when it belongs to a person known
-here; a stranger's address in a commit reaches nobody.
+co-authors of the commits under review, else the people `bot_authors` names for that bot. An address in a
+`Co-Authored-By` line is no proof of anything. It counts only when it belongs to a person known here, and
+unless the repository is public, only when GitHub says that this person can read it.
 
-**How a Slack account is found.** By the member id an admin entered on the Notifications page (or in
-the config), else by address: the one the person signed in to the dashboard with, linked to their
-GitHub login with a one-time code (`#contributor`, then `@review-of-legends verify <code>`), or one an
-admin entered.
+**How a Slack account is found.** By the address the person signed in to the dashboard with, once it is
+linked to their GitHub login with a one-time code (`#contributor`, then `@review-of-legends verify <code>`),
+or by what `people` in the config says about them. The link holds for the GitHub account, not for its
+name: somebody who takes over a login gets none of its messages.
 
 **Setting up Slack.** Create a Slack app with a bot user and the bot scopes `chat:write`,
 `users:read` and `users:read.email`, install it to the workspace, and save its bot token (`xoxb-...`)
@@ -1628,16 +1631,19 @@ Then name the file in `config/reviewer.json`; the daemon reads both again by its
 `notifications` in `config/reviewer.json` (absent: on, without Slack):
 
 - `enabled` (default `true`).
-- `slack.token_file` — relative to the config file. A file other accounts can read is not used.
+- `slack.token_file` — relative to the config file. A file other accounts can read is not used. A UI diff in
+  the sandbox cannot read it.
+- `people` — `[{"github", "emails", "slack", "channels", "events"}]`, all but `github` optional: where to reach
+  somebody who has not linked their account, and what they get until they choose themselves. `emails` are the
+  person's own: whoever signs in to the dashboard with one can choose for this account.
 - `bot_authors` — `{"<bot login>": ["<github login>", ...]}`, the last resort described above.
-- `people` — `[{"github", "emails", "slack", "channels", "events"}]`, all but `github` optional. What is saved on the
-  dashboard or by a comment replaces these field by field.
 
-**Delivery.** A message is stored with the attempt and sent by a thread of the daemon, at most once per
-attempt, person, event and channel, also across a restart: one whose outcome is unknown is not sent
-again. When Slack asks to wait or cannot be reached it is tried up to five times; after six hours it is
-dropped as old news. Sending never delays or fails a review. The Notifications page shows what became of
-the last message to each person. This needs the dashboard store (`dashboard.enabled`).
+**Delivery.** A message is stored with the attempt and sent by a thread of the daemon (`once` sends its own
+after the cycle), at most once per attempt, person, event and channel, also across a restart: one whose
+outcome is unknown is not sent again. Right before it goes out, everything is asked again: whether the
+person still wants it, on that channel, and for a start message whether the review still runs. When Slack or
+GitHub ask to wait or cannot be reached it is tried up to five times; after six hours it is dropped as old
+news. Sending never delays or fails a review. This needs the dashboard store (`dashboard.enabled`).
 
 ## Contributor gate
 

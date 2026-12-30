@@ -2530,6 +2530,9 @@ class GitHubClient:
     def update_issue_comment(self, comment_id: int, body: str, deadline: float | None = None) -> Any:
         return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body}, deadline=deadline)
 
+    def delete_issue_comment(self, comment_id: int) -> Any:
+        return self.request("DELETE", f"repos/{self.repo}/issues/comments/{comment_id}")
+
     def upsert_issue_comment(self, number: int, marker: str, body: str, deadline: float | None = None) -> Any:
         """Edit the comment that starts with ``marker``, or post one. ``deadline``: as in ``request``, for all of it."""
         # Only update an existing marker comment if it was authored by the
@@ -7961,8 +7964,16 @@ def review_pr(
             "causes": [{"who": who, "why": why} for who, why in session.explained.causes],
         }
 
+    def tell(event: str, **facts: Any) -> None:
+        """A message to the people this pull request belongs to (notify.py)."""
+        if not dry_run:
+            recorder.tell(config, config_path.parent, event, pr, {
+                **review_facts(client.repo, pr), "time": time_account(),
+                "explained": session.explained.text if session is not None else "", **facts,
+            })
+
     if not dry_run and progress_comment_enabled(config):
-        # It says that this attempt waits or runs until something below says how it ended (say_broken_off).
+        # It says that this attempt waits or runs until something below says how it ended (attempt_raised).
         recorder.open_comment = progress_language
     try:
         # ``ladder`` is what every runner argv receives; ``policy`` is what the PR
@@ -8085,6 +8096,10 @@ def review_pr(
                 if not run_dir.exists():
                     log(f"{repo} pr #{number}: removed {run_dir.name} after a failed clone ({freed / (1024 * 1024):.1f} MiB)")
             raise
+        if author_is_bot:  # its commits say for whom it opened the pull request
+            recorder.co_authors = notify.co_authors(commit_messages(source_dir, base_sha, str(head_sha)))
+        tell(notify.STARTED, until=None if usual_time is None else timing.spans_text(
+            progress_language, started_at, usual_time, time_zone))
         # From here on the clone exists on disk. Whatever happens next — a posted
         # review, a quorum failure, an exception in any stage — the clone is removed
         # on the way out; only the small review artifacts stay behind.
@@ -8438,8 +8453,8 @@ def review_pr(
                             except OSError as exc:
                                 log(f"{repo} pr #{number}: WARNING state save after a failed review failed: {exc}")
                     note = f"{note} {auto_retry_note(config, entry)}"
-                    if next_auto_retry_at(config, entry) is None:
-                        tell(notify.FAILED, reason=error)
+                    if next_poll_retry(config, state, number, str(head_sha)) is None:
+                        tell(notify.FAILED, stage="report" if stage == "orchestrator" else stage)
                 # An earlier approval that could not be dismissed is said here too:
                 # without a posted review, settle never runs to say it.
                 progress("Review not posted", note=" ".join(filter(None, [note, stale_note, *status_notes])), over=True)
@@ -8705,6 +8720,7 @@ def review_pr(
                     review_event = "COMMENT"
                     log(f"{repo} pr #{number}: GitHub rejected self-approval; retrying as COMMENT")
                     posted = client.create_review(number, head_sha, body, comments, event=review_event)
+                recorder.end_told = True  # whatever fails after this, the review is there
                 if isinstance(posted, dict):
                     review_url = str(posted.get("html_url", "") or "")
             except ServiceError as exc:
@@ -8741,6 +8757,7 @@ def review_pr(
                     # Every agent ran and the POST most likely landed; the ledger now
                     # counts this head as reviewed and no retry may post it again.
                     reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}; the posted review could not be confirmed")
+                    tell(notify.FAILED, stage="unconfirmed")
                     recorder.failed(
                         f"review POST outcome unknown, needs GitHub reconciliation: {exc}",
                         stage=dashboard_execution.POSTING_UNVERIFIED_STAGE,
@@ -8775,6 +8792,9 @@ def review_pr(
                         log(f"{repo} pr #{number}: WARNING state save after review failed: {exc}")
             # Only a confirmed GitHub POST (plus the durable ledger record above) may
             # mark the attempt succeeded. Everything after this point is best effort.
+            tell(notify.DONE, review_url=review_url, unread=unread, files=len(scope.reviewed), counts=collections.Counter(
+                extract_priority(raw) for result in results for raw in result.get("findings") or []),
+                blocking=bool(verdict_failures) or any(raw_finding_is_p0_p1(raw) for result in results for raw in result.get("findings") or []))
             recorder.succeeded(
                 review_url=review_url,
                 stage="posted",
@@ -8783,8 +8803,6 @@ def review_pr(
                 total_agents=len(called),
                 llm=attempt_llm(),
             )
-            tell(notify.DONE, review_url=review_url, counts=collections.Counter(
-                priority for result in results for priority in map(extract_priority, result.get("findings") or []) if priority is not None))
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:
@@ -8907,31 +8925,60 @@ def review_pr(
             recorder.timing(time_account())
 
 
-def say_broken_off(
-    client: Any, config: dict[str, Any], pr: Any, recorder: dashboard_execution.DashboardRecorder | None,
-    failure: dict[str, Any] | None = None, known: bool = False,
-) -> None:
-    """The attempt raised: its live comment must not say that it waits or runs. Never raises.
+def commit_messages(source_dir: Path, base_sha: str, head_sha: str) -> str:
+    """The messages of the commits under review; "" when git cannot tell."""
+    try:
+        done = run_command(
+            ["git", "-C", str(source_dir), "log", "--max-count=250", "--format=%B", f"{base_sha}..{head_sha}"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
 
-    ``failure`` is the commit's entry in the ledger of failed attempts; with
-    ``known`` it decides what is said about another automatic one.
-    """
-    language = getattr(recorder, "open_comment", None)
-    if language is None or not isinstance(pr, dict):
+
+def next_poll_retry(config: dict[str, Any], repository_state: dict[str, Any], number: Any, head_sha: str) -> dt.datetime | None:
+    """When the poll loop reviews this commit again by itself after a failed attempt; None when it does not."""
+    with STATE_LOCK:
+        failed = repository_state.get("failed")
+        entry = failed.get(str(number)) if isinstance(failed, dict) else None
+        if head_already_reviewed(repository_state, number, head_sha) or not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
+            return None
+        return next_auto_retry_at(config, entry)
+
+
+def attempt_raised(
+    client: Any, config: dict[str, Any], config_path: Path, pr: Any, recorder: dashboard_execution.DashboardRecorder | None,
+    repository_state: dict[str, Any],
+) -> None:
+    """An attempt raised, and the ledger knows it: correct its live comment, and tell its people when this was the last. Never raises."""
+    if recorder is None or not isinstance(pr, dict):
         return
-    recorder.open_comment = None
-    again: str | None = None
-    if known:
-        resume = next_auto_retry_at(config, failure) if failure else None
-        again = "" if resume is None else timing.clock(resume, timing.zone(config.get("display_time_zone")), day=True)
+    head = str((pr.get("head") or {}).get("sha") or "")
+    resume = next_poll_retry(config, repository_state, pr.get("number"), head)
+    if resume is None:
+        stage = {"fetching": "fetch", "cloning": "fetch", "posting": "posting"}.get(recorder.last_stage, "error")
+        recorder.tell(config, config_path.parent, notify.FAILED, pr, {**review_facts(client.repo, pr), "stage": stage})
+    language, recorder.open_comment = recorder.open_comment, None
+    if language is None:
+        return
     page = required_status_target(config, recorder.run_id, pr)
     marker = config.get("progress_marker", PROGRESS_MARKER)
-    lines = timing.broken_lines(
-        language, str((pr.get("head") or {}).get("sha") or "")[:12], again, page if "/#run/" in page else "")
+    again = "" if resume is None else timing.clock(resume, timing.zone(config.get("display_time_zone")), day=True)
+    lines = timing.broken_lines(language, head[:12], again, page if "/#run/" in page else "")
     try:
         client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
     except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
         log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
+
+
+def review_requested(
+    client: Any, config: dict[str, Any], config_path: Path, pr: dict[str, Any], repository_state: dict[str, Any], **options: Any,
+) -> bool:
+    """``review_pr`` for a review somebody asked for: when it raises, its pull request and its people are told before it goes on."""
+    try:
+        return review_pr(client, config, config_path, pr, repository_state, dry_run=False, **options)
+    except Exception:
+        attempt_raised(client, config, config_path, pr, options.get("recorder"), repository_state)
+        raise
 
 
 def run_once(args: argparse.Namespace) -> int:
@@ -8956,11 +9003,11 @@ def run_once(args: argparse.Namespace) -> int:
         raise ServiceError(str(exc)) from exc
     try:
         result = _run_once_locked(args, config, config_path, state_path, lock)
-        if not args.dry_run:
-            send_notices(config, config_path, state_path)
-        return result
     finally:
         lock.release()
+    if not args.dry_run:  # without the lock: Slack may be slow, and no review has to wait for that
+        send_notices(config, config_path, state_path)
+    return result
 
 
 def send_notices(config: dict[str, Any], config_path: Path, state_path: Path) -> None:
@@ -9038,13 +9085,12 @@ def _run_once_locked(
                 recorder.retry_of if recorder is not None else None, ledger_lookup,
                 recorder.seen_at if recorder is not None else None,
             )
-        return review_pr(
+        return review_requested(
             client,
             config,
             config_path,
             pr,
             repo_state(state, client.repo),
-            dry_run=False,
             force=force,
             state_path=state_path,
             full_state=state,
@@ -9192,53 +9238,32 @@ def record_baseline(
     log(f"{repository}: initialized baseline for {count} open PRs")
 
 
-def count_raised_review(
-    state: dict[str, Any], state_path: Path, repository: str, pr: Any, dry_run: bool = False
-) -> dict[str, Any] | None:
+def count_raised_review(state: dict[str, Any], state_path: Path, repository: str, pr: Any) -> None:
     """A review that raised (clone, diff fetch, GitHub API) counts toward the
     head's automatic retry limit too, as stage "error"; otherwise it would be
     re-run every cycle. A head already in the ledger (posted, or parked as an
-    unverified POST) is never retried, so it is not counted. The entry, None
-    when nothing was counted."""
-    if dry_run or not isinstance(pr, dict):
-        return None
+    unverified POST) is never retried, so it is not counted."""
+    if not isinstance(pr, dict):
+        return
     head = str((pr.get("head") or {}).get("sha") or "")
     try:
         number = int(pr.get("number"))
     except (TypeError, ValueError):
-        return None
+        return
     with STATE_LOCK:
         repository_state = repo_state(state, repository)
         if not head or head_already_reviewed(repository_state, number, head):
-            return None
-        entry = record_review_failure(repository_state, number, head, "error")
+            return
+        record_review_failure(repository_state, number, head, "error")
         try:
             save_state(state_path, state)
         except OSError as exc:
             log(f"{repository} pr #{number}: WARNING state save after a raised review failed: {exc}")
-        return dict(entry)
 
 
 def review_facts(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
     """What every message about a review names (notify.message)."""
     return {"repo": repo, "number": int(pr.get("number") or 0), "title": pr.get("title"), "url": pr.get("html_url")}
-
-
-def tell_given_up(
-    client: Any, config: dict[str, Any], config_path: Path, recorder: dashboard_execution.DashboardRecorder, state: dict[str, Any],
-    repository: str, pr: Any, exc: Exception,
-) -> None:
-    """Tell the people of ``pr`` that its review raised, once the service does not try this commit again by itself."""
-    if not isinstance(pr, dict) or not recorder.run_id:
-        return
-    number, head = pr.get("number"), str((pr.get("head") or {}).get("sha") or "")
-    with STATE_LOCK:
-        current = repo_state(state, repository)
-        entry = (current.get("failed") or {}).get(str(number)) if isinstance(current.get("failed"), dict) else None
-        waits = isinstance(entry, dict) and entry.get("head_sha") == head and next_auto_retry_at(config, entry) is not None
-    if not waits:
-        recorder.tell(config, config_path.parent, notify.FAILED, pr, {**review_facts(repository, pr), "reason": str(exc)},
-                      lambda: client.list_commit_messages(int(pr["number"])))
 
 
 def run_poll_review(
@@ -9285,13 +9310,17 @@ def run_poll_review(
         # here, otherwise it stays "running" until the next daemon restart. A
         # no-op once the attempt is already terminal.
         recorder.failed(f"review raised: {exc}")
-        say_broken_off(client, config, pr, recorder, count_raised_review(state, state_path, repository, pr, dry_run=dry_run), known=True)
+        if not dry_run:
+            count_raised_review(state, state_path, repository, pr)
+            attempt_raised(client, config, config_path, pr, recorder, repo_state(state, repository))
         return False
     except Exception as exc:  # noqa: BLE001 - isolate per-PR failures
         pr_number = pr.get("number") if isinstance(pr, dict) else "?"
         log(f"{repository} pr #{pr_number}: skipped due to unexpected error: {exc}")
         recorder.failed(f"review raised: {exc}")
-        say_broken_off(client, config, pr, recorder, count_raised_review(state, state_path, repository, pr, dry_run=dry_run), known=True)
+        if not dry_run:
+            count_raised_review(state, state_path, repository, pr)
+            attempt_raised(client, config, config_path, pr, recorder, repo_state(state, repository))
         return False
     return True
 

@@ -30,50 +30,32 @@ function mine(model, person, handlers) {
     slack && !model.data.slackReady ? el('p', { class: 'notice', text: 'Slack is not connected to this service yet, so nothing arrives there.' }) : null,
     el('p', { class: 'prose prose--quiet', text: `${describeLast(person.last)}${person.last && person.last.at ? ` (${relativeTime(person.last.at)})` : ''}` }),
     el('div', { class: 'actions' }, [
-      el('button', { class: 'button button--primary', type: 'button', disabled: model.saving, text: 'Save', on: { click: () => handlers.save(person) } }),
-      el('button', { class: 'button', type: 'button', disabled: model.saving || !model.data.slackReady, text: 'Send a test message to Slack', on: { click: () => handlers.sendTest(person) } }),
+      el('button', { class: 'button button--primary', type: 'button', disabled: model.saving || !model.drafts.has(person.login), text: 'Save', on: { click: () => handlers.save(person) } }),
+      el('button', { class: 'button', type: 'button', disabled: model.saving || !model.data.enabled || !model.data.slackReady, text: 'Send a test message to Slack', on: { click: () => handlers.sendTest(person) } }),
     ]),
   ]);
 }
 
-function input(id, label, value, placeholder, onInput) {
-  return el('label', { class: 'field', for: id }, [
-    el('span', { class: 'field__label', text: label }),
-    el('input', { class: 'input', id, type: 'text', value, placeholder, autocomplete: 'off', spellcheck: 'false', on: { input: (event) => onInput(event.target.value) } }),
-  ]);
-}
-
-function everybody(model, handlers) {
-  const { people } = model.data;
+function everybody(people) {
   return el('section', { class: 'panel__section', 'aria-labelledby': 'people-heading' }, [
-    el('h2', { class: 'section__heading', id: 'people-heading', text: 'Who is who' }),
-    el('p', { class: 'prose', text: 'A review belongs to the author of its pull request. When a bot opened it, it belongs to the assignees and to the co-authors of its commits: that is what the addresses here are for.' }),
+    el('h2', { class: 'section__heading', id: 'people-heading', text: 'Everybody' }),
+    el('p', { class: 'prose', text: 'A review belongs to the author of its pull request. When a bot opened it, it belongs to the assignees and to the co-authors of its commits. People are known here once they link their GitHub account, or when the service config names them (notifications.people); what they get is theirs to choose.' }),
     people.length === 0
       ? el('p', { class: 'empty', text: 'Nobody is known yet.' })
       : el('div', { class: 'tablewrap' }, [el('table', { class: 'table' }, [
         el('caption', { class: 'sr-only', text: 'People and how they are told' }),
-        el('thead', {}, [el('tr', {}, ['GitHub', 'Addresses', 'Slack member ID', 'Told by', 'Last message', ''].map((label) => headerCell(label)))]),
+        el('thead', {}, [el('tr', {}, ['GitHub', 'Told by', 'Found in Slack by', 'Last message'].map((label) => headerCell(label)))]),
         el('tbody', {}, people.map((person) => el('tr', { class: 'row' }, [
           cell('GitHub', [el('span', { class: 'mono', text: person.login })], { mono: true }),
-          cell('Addresses', [el('span', { text: person.emails.join(', ') || 'none' })]),
-          cell('Slack member ID', [el('span', { class: 'mono', text: person.slackId || (person.emails.length > 0 ? 'found by address' : 'unknown') })], { mono: true }),
           cell('Told by', [el('span', { text: describeChannels(person) })]),
+          cell('Found in Slack by', [el('span', { text: person.slackBy || 'nothing yet' })]),
           cell('Last message', [el('span', { text: describeLast(person.last) })], { wide: true }),
-          cell('', [el('div', { class: 'actions' }, [
-            el('button', { class: 'button button--quiet', type: 'button', disabled: model.saving, text: 'Edit', on: { click: () => handlers.pick(person) } }),
-            el('button', { class: 'button button--quiet', type: 'button', disabled: model.saving || !model.data.slackReady, text: 'Test', on: { click: () => handlers.sendTest(person) } }),
-            el('button', { class: 'button button--quiet', type: 'button', disabled: model.saving, text: 'Remove', on: { click: () => handlers.removePerson(person) } }),
-          ])]),
         ]))),
       ])]),
-    input('person-login', 'GitHub login', model.form.login, 'octocat', (login) => handlers.editForm({ login })),
-    input('person-emails', 'Addresses, as in the commits and in Slack', model.form.emails, 'name@example.com', (emails) => handlers.editForm({ emails })),
-    input('person-slack', 'Slack member ID (only needed when no address finds the account)', model.form.slackId, 'U0123ABCD', (slackId) => handlers.editForm({ slackId })),
-    el('button', { class: 'button button--primary', type: 'button', disabled: model.saving, text: 'Save this person', on: { click: () => handlers.savePerson() } }),
   ]);
 }
 
-export function renderNotifications({ model, email = null, handlers }) {
+export function renderNotifications({ model, email = null, admin = false, handlers }) {
   const { data } = model;
   return el('section', { class: 'panel', 'aria-labelledby': 'notifications-heading' }, [
     el('div', { class: 'panel__head' }, [
@@ -92,6 +74,7 @@ export function renderNotifications({ model, email = null, handlers }) {
       el('p', { class: 'prose', text: `No GitHub account is linked to ${email || 'your address'} yet.` }),
       el('a', { class: 'link', href: '#contributor', text: 'Link your GitHub account' }),
     ]) : null,
-    data && data.people ? everybody(model, handlers) : null,
+    // By the role of now: what was loaded as an admin is not shown to somebody who is none any more.
+    admin && data && data.people ? everybody(data.people) : null,
   ]);
 }

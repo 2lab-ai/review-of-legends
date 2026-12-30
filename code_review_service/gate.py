@@ -441,6 +441,8 @@ class Gatekeeper:
                 # The proof that this account is theirs also tells where their notifications go.
                 email = store.consume_contributor_code(
                     c.code_hash(request.command.value), request.login, request.url, user_id=request.user_id)
+                if email:  # a repository with a gate may trust the address this account had before
+                    self.forget(request.login)
                 return mentions.reply(request, texts["linked" if email else "verify_unknown"])
             return mentions.reply(request, texts["off"])
         if kind == mentions.VERIFY_INVALID:

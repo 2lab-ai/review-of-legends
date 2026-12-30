@@ -107,10 +107,6 @@ export class ApiClient {
     return this.request(`/api/notifications/${encodeURIComponent(login)}`, { method: 'PUT', body: fields, csrf: true });
   }
 
-  deleteNotifications(login) {
-    return this.request(`/api/notifications/${encodeURIComponent(login)}`, { method: 'DELETE', csrf: true });
-  }
-
   testNotification(login) {
     return this.request(`/api/notifications/${encodeURIComponent(login)}/test`, { method: 'POST', csrf: true });
   }

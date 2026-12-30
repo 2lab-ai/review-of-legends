@@ -630,16 +630,14 @@ def queue_lines(language: str, ahead: int, running: int, start: Optional[dt.date
     return [" · ".join(parts), "", say["becomes"]]
 
 
-def broken_lines(language: str, head: str, again: Optional[str], link: str = "") -> List[str]:
+def broken_lines(language: str, head: str, again: str, link: str = "") -> List[str]:
     """An attempt that ended without a word of its own: nothing runs or waits any more, whatever the comment said before.
 
-    ``again``: when the service tries the commit again by itself; "" when it does not, None when nobody here knows.
+    ``again``: when the service tries the commit again by itself, "" when it does not.
     """
     say = words(language)
-    lines = [say["broken"].format(head=head)]
-    if again is not None:
-        lines.append(say["again"].format(time=again) if again else say["stopped"])
-    return lines + ([f"[{say['why']}]({link})."] if link else [])
+    return [say["broken"].format(head=head), say["again"].format(time=again) if again else say["stopped"],
+            *([f"[{say['why']}]({link})."] if link else [])]
 
 
 def next_five(moment: dt.datetime) -> dt.datetime:

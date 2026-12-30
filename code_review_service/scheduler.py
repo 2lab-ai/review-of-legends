@@ -82,8 +82,6 @@ QUEUE_NOTES_PER_TICK = 3
 # Seconds one of them may take, looking for the comment among the PR's others included:
 # the watcher writes it, and the PR's review does not start meanwhile.
 QUEUE_NOTE_SECONDS = 30.0
-
-
 # How often the outbox of notifications is looked at.
 NOTICE_POLL_SECONDS = 10.0
 # How often an idle thread re-checks the pause sentinel and a busy lock.
@@ -292,7 +290,7 @@ class ReviewScheduler:
         self._gate_writes = GATE_WRITES_PER_TICK
         # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own.
         self._notifier = notify.Notifier(
-            lambda: self.config, self.config_path.parent, lambda: self.store, lambda repo: self._client_factory(repo), _log)
+            lambda: self.config, self.config_path.parent, lambda: self.store, lambda repo: self._client_factory(repo), _log, owns=True)
         # (repo, number) -> when its gate comment was last tried (the least recent goes first).
         self._gate_tried: Dict[Key, float] = {}
         # (repo, number, head) -> when its fork CI approval window started.
@@ -395,10 +393,6 @@ class ReviewScheduler:
     def start(self) -> None:
         self._started = True
         self._spawn(self._dispatcher, "dispatch")
-        try:
-            self._notifier.recover()
-        except Exception as exc:  # noqa: BLE001 - the reviews go on without messages
-            _log("WARNING the outbox of notifications could not be read: %s" % (exc,))
         self._spawn(self._notice_loop, "notices")
         if self.store is not None:
             self._start_retry_thread()
@@ -2049,26 +2043,21 @@ class ReviewScheduler:
             halted = self._halt_reason()
             if halted:
                 raise self._defer_retry(halted)
-            try:
-                return svc.review_pr(
-                    client,
-                    config,
-                    self.config_path,
-                    fresh,
-                    bucket,
-                    dry_run=False,
-                    force=force,
-                    state_path=self.state_path,
-                    full_state=state,
-                    recorder=recorder,
-                    model_policy=model_policy,
-                    # Checked against the head of ``fresh`` inside review_pr.
-                    reuse_results=reuse_results,
-                    rereview=rereview,
-                )
-            except Exception:
-                svc.say_broken_off(client, config, fresh, recorder)
-                raise
+            return svc.review_requested(
+                client,
+                config,
+                self.config_path,
+                fresh,
+                bucket,
+                force=force,
+                state_path=self.state_path,
+                full_state=state,
+                recorder=recorder,
+                model_policy=model_policy,
+                # Checked against the head of ``fresh`` inside review_pr.
+                reuse_results=reuse_results,
+                rereview=rereview,
+            )
         finally:
             with self._cond:
                 self._in_flight.pop(key, None)

@@ -38,7 +38,6 @@ import json
 import math
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
@@ -3011,11 +3010,11 @@ def create_app(
         return _json({"code": code, "expires_at": expires_at, "github_login": github_login})
 
     # ---------------------------------------------------------- notifications
-    # How people are told about their reviews (notify.py). Everybody edits the
-    # GitHub accounts bound to the address they signed in with; an admin edits
-    # everybody and says who is who (addresses, Slack member id).
+    # How people are told about their reviews (notify.py). Everybody chooses for the GitHub
+    # accounts that belong to the address they signed in with, and for nobody else. Where a
+    # message goes is said by the config or proved with a code; an admin only looks at it here.
 
-    async def _notifications(session: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, notify.Person], bool]:
+    async def _notifications() -> Tuple[Dict[str, Any], Dict[str, notify.Person], bool]:
         """The config, everybody known, and whether Slack is set up."""
         try:
             config = await current_config()
@@ -3024,12 +3023,10 @@ def create_app(
             raise HTTPException(status_code=503, detail=sanitize_text(f"the notification settings cannot be read: {exc}", 300)) from None
         return config, known, await run_in_threadpool(notify.slack_ready, config, paths["config_path"].parent)
 
-    def _is_theirs(person: notify.Person, session: Mapping[str, Any]) -> bool:
-        return str(session.get("email") or "").strip().lower() in person.emails
-
     async def _notifications_payload(session: Mapping[str, Any]) -> Dict[str, Any]:
-        config, known, ready = await _notifications(session)
+        config, known, ready = await _notifications()
         last = await run_in_threadpool(require_store().last_notices)
+        address = str(session.get("email") or "").strip().lower()
 
         def row(login: str, person: notify.Person) -> Dict[str, Any]:
             sent = last.get(login)
@@ -3038,73 +3035,56 @@ def create_app(
                 "channels": None if person.channels is None else list(person.channels),
                 "events": list(notify.DEFAULT_EVENTS if person.events is None else person.events),
                 "reached_on": list(person.reached_on(ready)),
-                "slack_known": bool(person.slack_id or person.emails),
+                "slack_by": "member id" if person.slack_id else "address" if person.emails else None,
                 "last": None if sent is None else {
-                    **{key: sanitize_text(sent[key], 300) for key in ("event", "channel", "status", "error", "repo", "updated_at")}, "pr": _optional_int(sent["pr"])},
+                    **{key: sanitize_text(sent[key], 300) for key in ("event", "channel", "status", "error", "repo", "updated_at")},
+                    "pr": _optional_int(sent["pr"])},
             }
 
-        admin = session.get("role") == dashboard_auth.ADMIN_ROLE
         return {
-            "enabled": notify.settings(config)["enabled"], "slack_ready": ready,
-            "mine": [row(login, person) for login, person in sorted(known.items()) if _is_theirs(person, session)],
-            # Addresses and member ids are for admins; the others see their own accounts only.
-            "people": [{**row(login, person), "slack_id": sanitize_text(person.slack_id, 32), "emails": [sanitize_text(item, 320) for item in person.emails]}
-                       for login, person in sorted(known.items())] if admin else None,
+            # Without a store of its own the daemon sends nothing, whatever is put into this one.
+            "enabled": notify.settings(config)["enabled"] and dashboard_execution.dashboard_configured(config), "slack_ready": ready,
+            "mine": [row(login, person) for login, person in sorted(known.items()) if address in person.emails],
+            "people": [row(login, person) for login, person in sorted(known.items())]
+            if session.get("role") == dashboard_auth.ADMIN_ROLE else None,
         }
 
     async def get_notifications(request: Request) -> Response:
         return _json(await _notifications_payload(await require_session(request)))
 
-    async def _notified_person(request: Request, session: Mapping[str, Any]) -> Tuple[str, Optional[notify.Person], bool]:
-        """The login of the path, who that is, and whether Slack is set up; 403 for somebody else's unless an admin asks."""
-        login = str(request.path_params["login"])
-        if not notify.LOGIN.fullmatch(login):
-            raise _bad_request("that is no GitHub login")
-        _, known, ready = await _notifications(session)
-        person = known.get(login.lower())
-        if session.get("role") != dashboard_auth.ADMIN_ROLE and (person is None or not _is_theirs(person, session)):
-            raise HTTPException(status_code=403, detail="this GitHub account is not linked to the address you signed in with")
-        return login, person, ready
-
-    async def put_notifications(request: Request) -> Response:
+    async def _own_account(request: Request) -> Tuple[Mapping[str, Any], Dict[str, Any], notify.Person, bool]:
+        """The session, the config, the person of the path and whether Slack is set up; 403 for an account that is not theirs."""
         session = await require_session(request)
         require_mutation_guards(request, session)
-        login, _, _ = await _notified_person(request, session)
-        body = await _read_json_object(request)
-        reserved = sorted(set(body) & {"slack_id", "emails"})
-        if reserved and session.get("role") != dashboard_auth.ADMIN_ROLE:
-            raise HTTPException(status_code=403, detail=f"only an admin can set {' and '.join(reserved)}")
+        config, known, ready = await _notifications()
+        person = known.get(str(request.path_params["login"]).lower())
+        if person is None or str(session.get("email") or "").strip().lower() not in person.emails:
+            raise HTTPException(status_code=403, detail="this GitHub account is not linked to the address you signed in with")
+        return session, config, person, ready
+
+    async def put_notifications(request: Request) -> Response:
+        session, _, person, _ = await _own_account(request)
         try:
-            fields = notify.check_fields(body)
-            if not fields:
-                raise ValueError("nothing to save")
-            await run_in_threadpool(require_store().set_notify_person, login, fields, session["email"])
+            fields = notify.check_choice(await _read_json_object(request))
+            await run_in_threadpool(lambda: require_store().set_notify_choice(person.login, fields, user_id=person.user_id))
         except ValueError as exc:
             raise _bad_request(sanitize_text(str(exc), 300)) from None
         return _json(await _notifications_payload(session))
 
-    async def delete_notifications(request: Request) -> Response:
-        session = await require_admin(request)
-        require_mutation_guards(request, session)
-        login, _, _ = await _notified_person(request, session)
-        await run_in_threadpool(require_store().delete_notify_person, login)
-        return _json(await _notifications_payload(session))
-
     async def test_notification(request: Request) -> Response:
-        """Queue a test message to a person's Slack account; the daemon sends it like any other."""
-        session = await require_session(request)
-        require_mutation_guards(request, session)
-        login, person, ready = await _notified_person(request, session)
-        if person is None or not ready or not (person.slack_id or person.emails):
-            raise HTTPException(status_code=409, detail="Slack cannot reach this person yet: " + (
-                "no Slack token is set up" if not ready else "no member id and no address is known"))
-        active_store = require_store()
-        row = await run_in_threadpool(active_store.get_pr_author, login) or {}
-        language = mentions.reply_language(mentions.stored_language(row.get("lang")), await current_config())
-        await run_in_threadpool(
-            lambda: active_store.add_notice(
-                run_id=f"test-{secrets.token_hex(8)}", login=person.login, event=notify.TEST, channel=notify.SLACK, repo="test", pr=1,
-                text=notify.message(notify.TEST, notify.SLACK, language, {})))
+        """Queue a test message to one's own Slack account; the daemon sends it like any other."""
+        session, config, person, ready = await _own_account(request)
+        if not notify.settings(config)["enabled"] or not dashboard_execution.dashboard_configured(config):
+            raise HTTPException(status_code=409, detail="notifications are switched off in the service config")
+        if not ready:
+            raise HTTPException(status_code=409, detail="Slack is not connected to this service yet")
+        store = require_store()
+        row = await run_in_threadpool(store.get_pr_author, person.login) or {}
+        language = mentions.welcome_language(mentions.stored_language(row.get("lang")), config)
+        text = notify.message(notify.TEST, notify.SLACK, language, {})
+        if not await run_in_threadpool(
+                store.add_test_notice, person.login, notify.SLACK, text, person.user_id, notify.TEST_PAUSE_SECONDS):
+            raise HTTPException(status_code=429, detail="a test message is on its way or was sent within the last minute")
         return _json(await _notifications_payload(session), status_code=202)
 
     async def add_admin(request: Request) -> Response:
@@ -3607,7 +3587,6 @@ def create_app(
         Route("/api/contributor/code", contributor_code, methods=["POST"]),
         Route("/api/notifications", get_notifications, methods=["GET"]),
         Route("/api/notifications/{login}", put_notifications, methods=["PUT"]),
-        Route("/api/notifications/{login}", delete_notifications, methods=["DELETE"]),
         Route("/api/notifications/{login}/test", test_notification, methods=["POST"]),
         Route("/api/authors", list_authors, methods=["GET"]),
         Route("/api/feedback", list_feedback, methods=["GET"]),

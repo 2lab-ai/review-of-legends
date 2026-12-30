@@ -1040,6 +1040,7 @@ function renderMain() {
     replace(dom.main, [renderNotifications({
       model: state.notifications,
       email: state.identity ? state.identity.email : null,
+      admin: canAct(state.identity),
       handlers: notificationHandlers,
     })]);
     return;

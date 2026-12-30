@@ -398,6 +398,11 @@ class DashboardRecorder:
         self._requested_at = requested_at
         #: The language of the live comment while it says that this attempt waits or runs; None once it says how that ended.
         self.open_comment = None  # type: Optional[str]
+        #: What a message about this attempt needs (notify.py): the addresses in the reviewed commits of a bot's pull
+        #: request, how far the attempt got, and whether its people know (or must not be told) how it ended.
+        self.co_authors = ()  # type: Tuple[str, ...]
+        self.last_stage = ""
+        self.end_told = False
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id
@@ -472,6 +477,7 @@ class DashboardRecorder:
         return self.run_id
 
     def stage(self, stage: str, required: bool = False, **fields: Any) -> None:
+        self.last_stage = stage
         self._update("running", required=required, stage=stage, **fields)
 
     def agents(self, entries: Any, stage: Optional[str] = None, **fields: Any) -> None:
@@ -500,12 +506,18 @@ class DashboardRecorder:
             self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
             return []
 
-    def tell(self, config: Dict[str, Any], config_dir: Path, event: str, pr: Dict[str, Any], facts: Dict[str, Any],
-             commit_messages: Callable[[], List[str]]) -> None:
-        """Queue a message about this attempt for the people the pull request belongs to (notify.tell). Best effort."""
+    def tell(self, config: Dict[str, Any], config_dir: Path, event: str, pr: Dict[str, Any], facts: Dict[str, Any]) -> None:
+        """Queue a message about this attempt for the people the pull request belongs to (notify.tell). Best effort.
+
+        One attempt ends once: after *done*, or where nobody knows how it ended, no *failed* follows.
+        """
+        if event == notify.FAILED and self.end_told:
+            return
+        if event != notify.STARTED:
+            self.end_told = True
         try:
             told = notify.tell(
-                self._store, config, event=event, run_id=self.run_id or "", pr=pr, facts=facts, commit_messages=commit_messages,
+                self._store, config, event=event, run_id=self.run_id or "", pr=pr, facts=facts, addresses=self.co_authors,
                 slack_ready=notify.slack_ready(config, config_dir))
         except Exception as exc:  # noqa: BLE001 - a message must never cost the review
             self._log("WARNING queueing the notification %r failed: %r" % (event, exc))

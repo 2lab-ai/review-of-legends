@@ -484,9 +484,9 @@ class BrokenOffTest(unittest.TestCase):
 
     def test_one_whose_end_was_said_keeps_that(self) -> None:
         recorder = mock.Mock(open_comment=None)
-        client = mock.Mock()
-        svc.say_broken_off(client, {}, self.PR, recorder)
-        svc.say_broken_off(client, {}, self.PR, None)
+        client = mock.Mock(repo="owner/repo")
+        svc.attempt_raised(client, {}, Path("reviewer.json"), self.PR, recorder, {})
+        svc.attempt_raised(client, {}, Path("reviewer.json"), self.PR, None, {})
         client.upsert_issue_comment.assert_not_called()
 
     def test_only_a_comment_that_begins_with_the_marker_is_edited(self) -> None:
