@@ -481,7 +481,7 @@ class Slack:
 class Notifier:
     """Sends what is in the outbox: on a thread of the daemon, or at the end of ``once``.
 
-    ``halted()``: nothing new may begin (the service stops or is paused).
+    ``halted()``: nothing new may begin (the service stops, or is paused and has nothing left to finish).
     ``github_rests()``: GitHub refused something for its rate limit a moment ago.
     """
 

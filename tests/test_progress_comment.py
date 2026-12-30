@@ -106,6 +106,24 @@ class ProgressCommentTest(unittest.TestCase):
         self.assertNotIn("<details>", body)
         self.assertIn("<!-- review-of-legends-progress-head-sha:abcdef1234567890 -->", body)
 
+    def test_the_whole_comment_speaks_one_language_and_says_the_start_once(self) -> None:
+        started = svc.dt.datetime(2026, 5, 15, 14, 57, tzinfo=svc.dt.timezone.utc)
+        reviewers = [{"id": "correctness", "prompt_path": "x"}]
+
+        def body(language: str, **kwargs) -> str:
+            return svc.build_progress_comment_body(
+                {}, {"number": 7}, "abcdef1234567890", kwargs.pop("entries", svc.make_progress_entries(reviewers)), "Complete", started,
+                language=language, **kwargs)
+
+        for language in ("en", "ja"):
+            for entries in ({}, svc.make_progress_entries(reviewers)):
+                self.assertNotRegex(body(language, entries=entries), "[가-힣]")
+        self.assertIn("Reviewers the orchestrator called: **1**. The table below", body("en"))
+        self.assertIn("**Progress: 0 of 1 done**", body("en"))
+        self.assertIn("— 시작: 2026-05-15 14:57 UTC · 업데이트: ", body("ko"))
+        self.assertNotIn("14:57", body("ko", schedule=["**시작** 05-15 23:57 KST"]))
+        self.assertIn("## Auto Review Ended\n\n**Started** 23:57", body("en", schedule=["**Started** 23:57"], over=True))
+
     def test_progress_table_cell_sanitizes_pipes_and_newlines(self) -> None:
         self.assertEqual(svc.progress_table_cell("a | b\nc"), "a \\| b c")
         self.assertEqual(svc.progress_table_cell("  "), "—")

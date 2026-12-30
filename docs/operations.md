@@ -98,8 +98,8 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 - **When it breaks off.** An attempt that ends without a review and without a word of its own (GitHub away,
   the clone failed) says so in that comment, and whether and when the commit is tried again by itself.
 - `display_time_zone` in `config/reviewer.json` is the zone of these times (an IANA name such as
-  `Asia/Seoul`; default UTC). They are written in the author's review language when that is Korean or
-  English, else in `mentions.default_reply_language`.
+  `Asia/Seoul`; default UTC). The sentences of that comment are written in the author's review language when
+  that is Korean or English, else in `mentions.default_reply_language`.
 - While the review agents run, a live progress comment is posted on the PR and updated as each
   agent finishes, showing per-agent focus, status, and a short result summary. Disable it with
   `progress_comment.enabled` set to `false` in `config/reviewer.json`.
@@ -1740,7 +1740,8 @@ person still wants it, on that channel, whether a newer review of the pull reque
 for a start message whether the review still runs. When Slack or GitHub ask to wait, that channel rests for
 as long as they said. What could not be sent for another reason is tried up to five times. After six hours a
 message is dropped as old news. At most three mentions are written in one round, so that the reviews keep their
-share of GitHub's limits, and none begins while the service is paused. Sending never delays or fails a review.
+share of GitHub's limits. A paused service goes on sending while its last reviews finish, and sends the rest after
+the pause. Sending never delays or fails a review.
 This needs the dashboard store (`dashboard.enabled`).
 
 ## Contributor gate

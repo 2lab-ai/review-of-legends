@@ -820,6 +820,21 @@ class PauseTest(SchedulerTestCase):
         scheduler.control()
         self.assertEqual(self.sweeps, 2)
 
+    def test_a_message_goes_out_during_a_pause_as_long_as_another_review_runs(self) -> None:
+        scheduler = self.started(self.make())
+        self.assertFalse(scheduler._notifier._halted())
+        self.listing.prs[REPO] = [pr(1, "a" * 40)]
+        scheduler.tick()
+        self.assertTrue(wait_for(lambda: self.jobs.numbers() == [1]))
+        self.paused = True
+        scheduler.control()
+        self.assertFalse(scheduler._notifier._halted(), "whoever paused waits for that review too")
+        self.jobs.release(1)
+        self.assertTrue(wait_for(lambda: not self.lock.held))
+        self.assertTrue(scheduler._notifier._halted(), "the service may be stopped any moment")
+        self.paused = False
+        self.assertFalse(scheduler._notifier._halted())
+
     def test_the_lock_is_held_only_while_work_runs(self) -> None:
         scheduler = self.started(self.make())
         self.assertFalse(self.lock.held)

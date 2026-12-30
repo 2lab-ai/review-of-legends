@@ -296,10 +296,12 @@ class ReviewScheduler:
         # The contributor gate (gate.py): who may be reviewed, decided with caches.
         self._gatekeeper = gate.Gatekeeper(clock=self._monotonic, log=_log)
         self._gate_writes = GATE_WRITES_PER_TICK
-        # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own.
+        # Sends the messages reviews put into the store's outbox (notify.py), on a thread of its own. A pause holds them
+        # back once nothing runs any more: until then whoever paused waits as well, and nobody has to learn an hour late
+        # that a review is done because another one is not.
         self._notifier = notify.Notifier(
             lambda: self.config, self.config_path.parent, lambda: self.store, lambda repo: self._client_factory(repo), _log,
-            halted=lambda: self._stopping or self._stop_requested(), github_rests=lambda: self._monotonic() < self._mentions_resume_at)
+            halted=lambda: self._stopping or (self._stop_requested() and not self._in_flight), github_rests=lambda: self._monotonic() < self._mentions_resume_at)
         # (repo, number) -> when its gate comment was last tried (the least recent goes first).
         self._gate_tried: Dict[Key, float] = {}
         # (repo, number, head) -> when its fork CI approval window started.
