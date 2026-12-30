@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +16,8 @@ if str(ROOT) not in sys.path:
 
 from code_review_service import dashboard_execution as dx
 from code_review_service import orchestrator as orc
-from code_review_service import timing
+from code_review_service import review_session, timing
+from code_review_service import service as svc
 from code_review_service.dashboard_store import MAX_TIMING_CHARS, DashboardStore
 from tests.test_orchestrated_review import KEEP, LOST, Review, call, report
 
@@ -53,6 +56,7 @@ def account(reading: float = 240, reviewers: float = 900, checking: float = 300,
     lead.called(orc.RUN_REVIEWERS, reviewers, waiting=True)
     timeline.enter(timing.CHECKING)
     clock.on(checking)
+    timeline.stop()
     return timing.record(
         timeline, [meter.record() for meter in (quick, lead, slow)], batches=[["tests", "security"]], size=40_000, files=7,
         expected=timing.Range(1080, 1300, 1800, 12))
@@ -71,11 +75,23 @@ class MeasuredTest(unittest.TestCase):
         self.assertEqual(security["calls"], {"read_file": 1, "search": 1})
         self.assertEqual((security["input_tokens"], security["cache_read_tokens"], security["output_tokens"]), (50_000, 2_000_000, 900))
 
+    def test_the_orchestrator_reads_its_wait_apart_from_its_own_work(self) -> None:
+        text = timing.metrics_text(account())
+        self.assertIn("- orchestrator: 24 min in all; 9 min with the model; 0 s opening code; 15 min waiting for reviewers; calls: run_reviewers 1", text)
+        self.assertIn("What took the longest: reviewers, 15 min. In time_causes that is reviewers or security.", text)
+
     def test_what_took_the_longest_is_named_with_the_reviewer_everybody_waited_for(self) -> None:
         self.assertEqual(timing.longest(account()), ("reviewers", ["reviewers", "security"]))
         self.assertEqual(timing.longest(account(checking=2000)), ("checking", ["checking", "orchestrator"]))
         # Two phases of about the same length: either explains it.
         self.assertEqual(timing.longest(account(checking=860))[1], ["reviewers", "security", "checking", "orchestrator"])
+
+    def test_the_slowest_of_a_quick_call_does_not_stand_for_a_long_one(self) -> None:
+        row = {**timing.of_run("a", {"elapsed_seconds": 1}), "waited": 0.0}
+        people = [{**row, "name": name, "seconds": seconds} for name, seconds in (("tests", 60.0), ("security", 900.0), ("docs", 850.0))]
+        measured = timing.record(timing.Timeline(Clock()), people, batches=[["tests"], ["security"], ["docs"]])
+        self.assertEqual(measured["waited_for"], ["security", "docs"])
+        self.assertTrue(measured["running"], "its total is not how long the review took")
 
     def test_a_phase_entered_twice_adds_up_and_a_stopped_clock_stands(self) -> None:
         clock = Clock()
@@ -93,6 +109,9 @@ class MeasuredTest(unittest.TestCase):
         for told in (None, [], {"usage": "many"}, {"model": 3, "usage": {"input_tokens": -4, "output_tokens": True, "other": 9}}):
             meter.heard(told)
         self.assertEqual({key: value for key, value in meter.record().items() if key in timing.TOKENS or key == "model"}, {"model": ""})
+        # A name that would end the code span or the table row it is printed in is none.
+        meter.heard({"model": "m` | <b>x</b> |"})
+        self.assertEqual(meter.record()["model"], "")
         # The runner's record at the end is the last word: it holds the final answer and the failed attempts too.
         meter.heard({"model": "m", "usage": {"input_tokens": 5}})
         meter.closed({"model": "m-2", "input_tokens": 9, "attempts": 3})
@@ -149,6 +168,11 @@ class UsualTest(unittest.TestCase):
         rows = [("o/r", 600, 10_000)] * 15 + [("o/other", 6000, 10_000)] * 15
         self.assertEqual(timing.usual(self.past(*rows), "O/R", 10_000).high, 600)
 
+    def test_the_fastest_and_the_slowest_fifth_say_nothing(self) -> None:
+        rows = [("o/r", seconds, 10_000) for seconds in (5, 600, 660, 720, 90_000)]
+        found = timing.usual(self.past(*rows), "o/r", 10_000)
+        self.assertEqual((found.low, found.middle, found.high, found.samples), (600, 660, 720, 5))
+
     def test_too_few_say_nothing(self) -> None:
         self.assertIsNone(timing.usual(self.past(*[("o/r", 600, 10_000)] * 4), "o/r", 10_000))
         self.assertIsNone(timing.usual(self.past(*[("o/r", 0, 10_000)] * 9), "o/r", 10_000))
@@ -159,12 +183,22 @@ class UsualTest(unittest.TestCase):
 class SectionTest(unittest.TestCase):
     def test_a_reader_gets_the_total_the_words_the_bars_and_everybody(self) -> None:
         measured = account()
-        text = "\n".join(timing.section(measured, timing.check(ExplainedTest.ANSWER, measured)[0]))
+        text = "\n".join([*timing.section(measured, timing.check(ExplainedTest.ANSWER, measured)[0]), *timing.everybody(measured)])
         self.assertIn("### How long this took, and why\n**25 min (usually 18 to 30 min), after 8 min in the queue.** The change moves", text)
         self.assertIn("- **security**: It followed twelve callers of save().", text)
         self.assertIn("Reviewers at work                     15 min  " + "█" * 20 + "  waited longest for security", text)
         self.assertIn("| orchestrator | 24 min, 15 min of it waiting for reviewers | 9 min | 0 s | — | 1 | — | — |", text)
         self.assertIn("| security | 10 min | 8 min | 90 s | 5 min | 2 | 50k read, 2.0M read again, 900 written | `m-1` |".replace("90 s", "2 min"), text)
+
+    def test_what_took_the_longest_is_said_even_when_the_orchestrator_could_not(self) -> None:
+        explained = timing.Explanation("The change moves a lock.", (("security", "It followed the callers."),))
+        measured = account()
+        late = {**measured, "total": 2700, "phases": {**measured["phases"], "writing": 1200}}
+        self.assertIn("- **security**: It followed the callers.\n- **Writing it up** took the longest, 20 min: it began after the "
+                      "explanation above was written.", "\n".join(timing.section(late, explained)))
+        self.assertIn("- **Reviewers at work** took the longest, 15 min; the orchestrator did not say why.",
+                      "\n".join(timing.section(measured, timing.Explanation())))
+        self.assertNotIn("took the longest", "\n".join(timing.section(measured, explained)))
 
     def test_times_read_like_times(self) -> None:
         self.assertEqual([timing.span(seconds) for seconds in (0, 40.4, 89, 90, 720, 3900, 7300)],
@@ -192,7 +226,7 @@ class InTheReviewTest(Review):
         ]
         self.assertTrue(self.review())
         (metrics,) = seen
-        for part in ("Phases:", "- orchestrator: ", "waiting for reviewers", "- correctness: ", "calls: diff 1", "tokens: 30 read, 0 read again, 6 written"):
+        for part in ("Phases:", "- orchestrator: ", "- correctness: ", "calls: diff 1", "tokens: 30 read, 0 read again, 6 written"):
             self.assertIn(part, metrics)
         self.assertIn("### How long this took, and why", self.body)
         self.assertIn("&lt;b&gt;every&lt;/b&gt; caller", self.body)
@@ -210,9 +244,89 @@ class InTheReviewTest(Review):
         with mock.patch.object(timing, "LONG_SECONDS", 0):
             self.assertTrue(self.review())
         self.assertEqual(len(answers), 1)
+        self.assertNotIn("still wrong", "".join(self.logged))
         self.assertIn("time_explained is missing", answers[0])
         self.assertIn("What was measured:\nThis review has run for", answers[0])
         self.assertIn("### How long this took, and why", self.body)
+
+    def test_a_report_is_not_lost_because_nobody_explains_its_time(self) -> None:
+        # Asked for the reason, the model only talks until its run ends as a failure.
+        self.lead = [[("diff", {})], [call("correctness")], [report([KEEP])]]
+        with mock.patch.object(timing, "LONG_SECONDS", 0):
+            self.assertTrue(self.review())
+        self.assertIn("P1 - Address rules are lost on save", self.comments[0]["body"])
+        self.assertIn("the orchestrator did not answer about the time its review took; its report stands", "".join(self.logged))
+
+    def test_one_that_calls_another_reviewer_instead_must_report_on_it(self) -> None:
+        self.lead = [[("diff", {})], [call("correctness")], [report([KEEP])], [call("security")]]
+        with mock.patch.object(timing, "LONG_SECONDS", 0):
+            self.assertFalse(self.review(), "the report from before does not speak of what security found")
+
+    def test_the_account_is_complete_before_github_is_asked_to_take_the_review(self) -> None:
+        self.lead = [[("diff", {})], [call("correctness")], [report([KEEP], **self.TIME)]]
+        with mock.patch.object(svc, "try_update_progress_comment"), \
+             mock.patch("tests.test_orchestrated_review._Client.create_review", side_effect=svc.ServiceError("422 refused")), \
+             self.assertRaises(svc.ServiceError):
+            self.review()
+        kept = next(iter(self.store.runs.values()))["timing"]
+        self.assertEqual((kept["running"], kept["explained"]), (False, self.TIME["time_explained"]))
+        self.assertIn("reviewers", kept["phases"])
+
+    def test_the_outline_is_measured_like_everybody_else(self) -> None:
+        def outline(*args, tools=None, **kwargs):
+            self.asked(tools)
+            return None
+
+        self.lead = [[("diff", {})], [call("correctness")], [report([KEEP])]]
+        with mock.patch.object(svc, "run_visual_outline_agent", outline), mock.patch.object(svc, "visual_outline_exists", lambda *args: False):
+            self.assertTrue(self.review(visual_outline={"enabled": True}))
+        row = next(item for item in self.run_row["timing"]["participants"] if item["name"] == "visual-outline")
+        self.assertEqual(row["calls"], {"changed_files": 1})
+        self.assertIn("outline", self.run_row["timing"]["phases"])
+
+    def asked(self, tools) -> None:
+        """One tool call over the connection, as a runner makes it."""
+        (server,) = json.loads(tools.config)["mcpServers"].values()
+        request = urllib.request.Request(server["url"], method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream", **server["headers"],
+        }, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changed_files", "arguments": {}}}).encode())
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            self.assertNotIn("error", json.loads(answer.read()))
+
+    def test_a_reviewer_that_never_got_a_slot_has_a_clock_that_stopped(self) -> None:
+        self.lead = [[("diff", {})], [call("correctness", "security")], [report([KEEP])]]
+        submit = review_session.concurrent.futures.ThreadPoolExecutor.submit
+
+        def no_thread_for_security(pool, work, *args):
+            if getattr(args[0] if args else None, "agent", "") == "security":
+                raise RuntimeError("can't start new thread")
+            return submit(pool, work, *args)
+
+        with mock.patch.object(review_session.concurrent.futures.ThreadPoolExecutor, "submit", no_thread_for_security):
+            self.review()
+        row = next(item for item in self.run_row["timing"]["participants"] if item["name"] == "security")
+        self.assertEqual(row["seconds"], 0)
+        self.assertLess(row["waited"], 1)
+
+    def test_a_body_that_is_nearly_full_gives_up_the_table_then_the_section(self) -> None:
+        def body(summary: str) -> str:
+            measured = account()
+            return svc.build_review_body(
+                {}, {"number": 1, "head": {"sha": "a" * 40}}, [{"agent": "tests", "summary": summary, "findings": []}], [], 0, "v1",
+                time_account=measured, time_explained=timing.Explanation("Why."))
+
+        self.assertIn("Every participant", body(""))
+        measured = account()
+        table, section = (len("\n".join(part)) for part in (timing.everybody(measured), timing.section(measured, timing.Explanation("Why."))))
+        free = svc.MAX_REVIEW_BODY_CHARS - len(body(""))
+        without_table = body("x" * (free + table // 2))
+        self.assertIn("### How long this took", without_table)
+        self.assertNotIn("Every participant", without_table)
+        full = body("x" * (free + table + section // 2))
+        self.assertNotIn("### How long this took", full)
+        for text in (without_table, full):
+            self.assertLessEqual(len(text), svc.MAX_REVIEW_BODY_CHARS)
+            self.assertIn("Time: 25 min", text)
 
     def test_a_review_that_is_not_posted_keeps_its_time_account(self) -> None:
         self.reviewers["correctness"] = say_nothing = (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
@@ -239,6 +353,31 @@ class KeptTest(unittest.TestCase):
         self.store.set_run_timing(run, {**account(), "explained": "", "causes": []})
         self.assertEqual(self.store.review_times(), [{"repo": "o/r", "seconds": 1500.0, "size": 40_000}])
         self.assertEqual(self.store.get_run(run)["timing"]["phases"]["reviewers"], 900)
+
+    def test_the_open_pages_are_told_and_a_finished_attempt_keeps_its_status(self) -> None:
+        run = self.posted("o/r")
+        crowd = [{**account()["participants"][1], "name": f"security.{n}", "calls": {f"tool-{m}": m for m in range(30)}} for n in range(24)]
+        self.store.set_run_timing(run, {**account(), "participants": crowd, "explained": "x" * 900, "causes": [{"who": "tests", "why": "y" * 300}] * 5})
+        event = self.store.events_after(0)[-1]
+        self.assertEqual((event["kind"], event["run_id"], event["payload"]["status"]), ("run_updated", run, "succeeded"))
+        timed = event["payload"]["timing"]
+        self.assertEqual((timed["total"], len(timed["participants"]), timed["participants"][0]["calls"]), (1500, 24, {"all": 435}))
+        with self.assertRaises(ValueError):
+            self.store.set_run_timing("no-such-run", account())
+
+    def test_a_quiet_repositorys_own_reviews_are_among_them(self) -> None:
+        self.store.set_run_timing(self.posted("O/Quiet"), account())
+        for _ in range(3):
+            self.store.set_run_timing(self.posted("o/busy"), account())
+        self.assertEqual([row["repo"] for row in self.store.review_times(limit=3)], ["o/busy"] * 3)
+        self.assertEqual([row["repo"] for row in self.store.review_times("o/quiet", limit=3)], ["o/busy"] * 3 + ["O/Quiet"])
+
+    def test_an_account_from_the_middle_of_a_review_is_not_how_long_it_took(self) -> None:
+        run = self.posted("o/r")
+        self.store.set_run_timing(run, {**account(), "running": True, "total": 40})
+        with self.store._write() as conn:
+            conn.execute("UPDATE runs SET created_at = '2026-01-01T00:00:00+00:00', updated_at = '2026-01-01T00:20:00+00:00' WHERE id = ?", (run,))
+        self.assertEqual(self.store.review_times(), [{"repo": "o/r", "seconds": 1200.0, "size": 40_000}])
 
     def test_an_orchestrated_review_from_before_counts_from_start_to_end(self) -> None:
         run = self.posted("o/r", agents=[{"id": "orchestrator", "status": "done", "summary": ""}])

@@ -87,7 +87,7 @@ class FakeStore:
     def set_run_timing(self, run_id, record):
         self.runs[run_id]["timing"] = record
 
-    def review_times(self):
+    def review_times(self, repo=""):
         return list(self.past_reviews)
 
     # -- settings -------------------------------------------------------

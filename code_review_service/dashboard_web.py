@@ -292,6 +292,7 @@ EVENT_PAYLOAD_FIELDS = (
     "scope",
     "kind",
     "reusable_agents",
+    "timing",
     # author_updated / feedback_added (PR authors' own settings): who, never what.
     "login",
     "feedback_id",
@@ -483,6 +484,7 @@ def project_timing(value: Any) -> Optional[Dict[str, Any]]:
     causes = [item for item in value.get("causes") or [] if isinstance(item, dict)][: timing.MAX_CAUSES]
     return {
         "total": _seconds(value.get("total")),
+        "running": value.get("running") is True,  # measured while it ran: the total is not how long it took
         "queued": _seconds(value.get("queued")),
         "usual": {key: _seconds(expected.get(key)) for key in ("low", "middle", "high")} if expected else None,
         "phases": [
@@ -682,6 +684,8 @@ def project_event(row: Dict[str, Any]) -> Dict[str, Any]:
                 projected_payload[field] = project_retry_kind(value)
             elif field == "reusable_agents":
                 projected_payload[field] = project_agent_ids(value)
+            elif field == "timing":
+                projected_payload[field] = project_timing(value)
             elif field in ("pr", "successful_agents", "total_agents", "feedback_id"):
                 projected_payload[field] = _optional_int(value)
             else:

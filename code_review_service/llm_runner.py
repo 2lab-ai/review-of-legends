@@ -464,8 +464,10 @@ class McpTools:
         self.definitions: list = []
         self._ids = 0
         self.calls = 0
-        #: Sent with every call (``_meta``): the model and the tokens so far, for the time account of the review.
+        #: Sent with every call (``_meta``): the model and ``spent``, for the time account of the review.
         self.told: dict = {}
+        #: The tokens of every conversation of this run, those of a model that failed among them.
+        self.spent: dict = {}
 
     def _post(self, message: dict, timeout: float) -> dict:
         request = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), method="POST", headers={
@@ -571,8 +573,9 @@ def converse(
         turn: dict = {}
         text, response_meta = ask(turn)
         _add_usage(usage, response_meta.get("usage"))
+        _add_usage(tools.spent, response_meta.get("usage"))
         response_meta.update(usage=usage, tool_calls=tools.calls)
-        tools.told = {"model": model, "usage": dict(usage)}
+        tools.told = {"model": model, "usage": dict(tools.spent)}
         if "content" not in turn:
             if not final:
                 return text, response_meta
@@ -615,6 +618,8 @@ class RunMeta:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.started = time.monotonic()
+        #: What a run with tools used over all its attempts (McpTools.spent).
+        self.spent: dict = {}
         self.record: dict = {
             "schema": META_SCHEMA,
             "runner": "llm_runner",
@@ -658,6 +663,8 @@ class RunMeta:
         self.record["error"] = error[:2000]
 
     def finish(self) -> dict:
+        if self.spent:
+            self.record["usage"] = dict(self.spent)
         self.record["finished_at"] = _now_iso()
         self.record["elapsed_seconds"] = round(time.monotonic() - self.started, 3)
         return self.record
@@ -679,6 +686,8 @@ def run_with_retries(args: argparse.Namespace, meta: RunMeta | None = None) -> s
     tools = McpTools(args.mcp_config) if getattr(args, "mcp_config", "") else None
     if tools is not None and not tools.url:
         tools = None
+    if tools is not None:
+        meta.spent = tools.spent
     # The conversation of the attempt in flight (tools only), for its nudge.
     talk: list = []
 

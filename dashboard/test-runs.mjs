@@ -241,6 +241,14 @@ describe('events applied to runs', () => {
     assert.deepEqual(change.patch.llm, llm);
   });
 
+  it('carries the time account on run_updated: when it should be done, then where its time went', () => {
+    const timing = { total: 12, running: true, usual: { low: 1080, middle: 1300, high: 1800 }, phases: [], participants: [] };
+    const change = runChangeFromEvent({
+      id: 14, kind: 'run_updated', run_id: 'run-1', created_at: '2026-09-11T08:06:00+00:00', payload: { status: 'running', timing },
+    });
+    assert.deepEqual(change.patch.timing, timing);
+  });
+
   it('carries the kept agent ids on run_updated so the retry buttons switch live', () => {
     const change = runChangeFromEvent({
       id: 13,

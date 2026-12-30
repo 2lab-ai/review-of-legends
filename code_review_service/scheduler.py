@@ -274,11 +274,11 @@ class ReviewScheduler:
         self._busy_logged = False
         self._seen_draft: Set[Key] = set()
         self._skip_logged: Dict[Key, Tuple[str, str]] = {}
-        # The PRs whose comment says that they wait: what it says and when it was written
-        # (watcher thread only), and the one being written, which must not start meanwhile.
-        self._queue_noted: Dict[Key, Tuple[Tuple[Any, ...], float]] = {}
+        # The PRs told that they wait: what their comment says (None: it could not be written) and
+        # when it may be written again (watcher thread only), and the one being written, whose
+        # review must not start meanwhile.
+        self._queue_noted: Dict[Key, Tuple[Optional[Tuple[Any, ...]], float]] = {}
         self._noting: Optional[Key] = None
-        self._queue_notes_resume_at = 0.0
         # The contributor gate (gate.py): who may be reviewed, decided with caches.
         self._gatekeeper = gate.Gatekeeper(clock=self._monotonic, log=_log)
         self._gate_writes = GATE_WRITES_PER_TICK
@@ -731,9 +731,12 @@ class ReviewScheduler:
         if self.store is not None and listed and not refused and not cooling:
             if self._poll_all_mentions(listed, status_budget):
                 lowest = 0  # same as a refused listing: the token is shared, back off
-        if listed and not refused and not cooling:
-            self._note_waiting()
+                refused = True
+        # Before the queue is told its places: a repository taken off the list has none.
         self._forget_unconfigured(repositories)
+        if listed and not refused and not cooling and self._note_waiting():
+            lowest = 0
+            self._mentions_resume_at = self._monotonic() + self.slow_interval  # as after a refused status
         self._maybe_prune()
         return self._next_interval(lowest)
 
@@ -1587,85 +1590,109 @@ class ReviewScheduler:
 
     # --------------------------------------------------------- those who wait
 
-    def _note_waiting(self) -> None:
+    def _note_waiting(self) -> bool:
         """Tell the pull requests in the queue how many are ahead and when their review should start.
 
         The comment is the one that later shows the review's progress. Best
-        effort: what GitHub refuses is logged and tried again after a poll interval.
+        effort: one that cannot be written is logged and tried again after a
+        poll interval, the others go on. True when GitHub refused for a rate limit.
         """
-        if not svc.progress_comment_enabled(self.config) or self._monotonic() < self._queue_notes_resume_at:
-            return
+        if not svc.progress_comment_enabled(self.config):
+            return False
         now = self._clock()
         with self._cond:
             if self._paused or self._stopping:
-                return  # nothing starts for now, and nobody can say until when
-            queue = sorted((job for job in self._queue.values() if job.key not in self._in_flight), key=Job.rank)
+                return False  # nothing starts for now, and nobody can say until when
+            # A job may outlive its reason: a retry of the same head has been posted meanwhile.
+            queue = sorted((job for job in self._queue.values()
+                            if job.key not in self._in_flight and not self._stale_reason(job)), key=Job.rank)
             running = list(self._in_flight.items())
             left = [key for key in self._queue_noted if key not in self._queue]
-            drafts = [key for key in left if key in self._seen_draft and key not in self._in_flight]
+            drafts = [key for key in left if key in self._seen_draft and key not in self._in_flight and self._queue_noted[key][0]]
         for key in left:
             if key not in drafts:
                 del self._queue_noted[key]  # under review, closed or merged: that comment is not ours any more
-        budget = QUEUE_NOTES_PER_TICK
         waiting = [job for job in queue if now - job.queued_at >= QUEUE_NOTE_AFTER_SECONDS]
-        times = dashboard_execution.DashboardRecorder(self.store, logger=_log).review_times() if waiting else []
-        usual = timing.usual(times, "", None)
-        begins: List[float] = []
-        if usual is not None and all(svc.RUNNING.end_of(*key) is not None for key, _ in running):
-            ends = [((svc.RUNNING.end_of(*key) or now) - now, kind == UPDATE) for key, kind in running]
-            begins = timing.starts(
-                # One that should have ended already may end any minute.
-                [(max(end, 60.0), update) for end, update in ends], [job.kind == UPDATE for job in queue],
-                slots=self.hard_cap, update_slots=self.update_cap, each=usual.middle)
+        begins = self._expected_starts(queue, running, now) if waiting else {}
         where = timing.zone(self.config.get("display_time_zone"))
+        budget = QUEUE_NOTES_PER_TICK
         for ahead, job in enumerate(queue):
             if job not in waiting or budget <= 0:
                 continue
-            start = None
-            if begins and begins[ahead] != float("inf"):
-                start = timing.next_five(dt.datetime.fromtimestamp(now + begins[ahead], dt.timezone.utc))
+            start = begins.get(job.key)
             says = (job.head, ahead, len(running), start)
-            said, written = self._queue_noted.get(job.key, (None, float("-inf")))
-            if says == said or now - written < QUEUE_NOTE_INTERVAL_SECONDS:
+            said, resume_at = self._queue_noted.get(job.key, (None, float("-inf")))
+            if says == said or now < resume_at:
                 continue
             budget -= 1
-            language = self._language_of(job.pr)
-            if not self._write_queue_note(job.repo, job.number, timing.queue_lines(language, ahead, len(running), start, where)):
-                return
-            self._queue_noted[job.key] = (says, now)
+            lines = timing.queue_lines(self._language_of(job.pr), ahead, len(running), start, where)
+            try:
+                if not self._write_queue_note(job.repo, job.number, lines, job):
+                    continue
+                self._queue_noted[job.key] = (says, now + QUEUE_NOTE_INTERVAL_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - only a comment: the review starts all the same
+                self._queue_noted[job.key] = (None, now + max(self.slow_interval, QUEUE_NOTE_INTERVAL_SECONDS))
+                _log("%s pr #%d: WARNING writing its place in the queue failed: %s" % (job.repo, job.number, exc))
+                if _rate_limit_refusal(exc):
+                    return True
         for key in drafts[:max(budget, 0)]:
-            if not self._write_queue_note(key[0], key[1], [timing.words(self._language_of(None))["draft"]]):
-                return
+            try:
+                if not self._write_queue_note(key[0], key[1], [timing.words(self._language_of(None))["draft"]]):
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                _log("%s pr #%d: WARNING saying that it left the queue failed: %s" % (key[0], key[1], exc))
+                if _rate_limit_refusal(exc):
+                    return True
             del self._queue_noted[key]
+        return False
+
+    def _expected_starts(self, queue: List[Job], running: List[Tuple[Key, str]], now: float) -> Dict[Key, dt.datetime]:
+        """When each waiting review should start; empty while nobody knows how long the ones before it take."""
+        usual = timing.usual(dashboard_execution.DashboardRecorder(self.store, logger=_log).review_times(), "", None)
+        ends = [(svc.RUNNING.end_of(*key), kind == UPDATE) for key, kind in running]
+        if usual is None or any(end is None for end, _ in ends):
+            return {}
+        begins = timing.starts(
+            # One that should have ended already may end any minute.
+            [(max((end or now) - now, 60.0), update) for end, update in ends], [job.kind == UPDATE for job in queue],
+            slots=self.hard_cap, update_slots=self.update_cap, each=usual.middle)
+        return {
+            job.key: timing.next_five(dt.datetime.fromtimestamp(now + begin, dt.timezone.utc))
+            for job, begin in zip(queue, begins) if begin != float("inf")}
 
     def _language_of(self, pr: Any) -> str:
-        """The language of a comment for the author of ``pr`` (mentions.reply_language)."""
+        """The language of a comment for the author of ``pr`` (mentions.welcome_language)."""
         login, bot = mentions.pr_author(pr) if isinstance(pr, dict) else ("", True)
         settings = None
         if login and not bot:
             settings = dashboard_execution.DashboardRecorder(self.store, logger=_log).pr_author(login)
-        return mentions.reply_language(mentions.stored_language((settings or {}).get("lang")), self.config)
+        return mentions.welcome_language(mentions.stored_language((settings or {}).get("lang")), self.config)
 
-    def _write_queue_note(self, repo: str, number: int, lines: List[str]) -> bool:
-        """Write the comment while its review is held back; a review that is already under way keeps its own."""
+    def _write_queue_note(self, repo: str, number: int, lines: List[str], job: Optional[Job] = None) -> bool:
+        """Write the comment while its review is held back; False when there is nothing to say any more.
+
+        Under a lease, like all that writes for a review: a ``once`` of another
+        process cannot review the PR meanwhile, and one that did before is in the
+        ledger, which a lease taken from idle has just re-read. ``job`` is the
+        queue entry the lines were written for; without one the PR left the queue.
+        """
         key = (repo.lower(), number)
         with self._cond:
-            if key in self._in_flight:
-                return True
+            if not self._lease_locked("queue-note"):
+                return False
+            if key in self._in_flight or self._queue.get(key) is not job or (job is not None and self._stale_reason(job)):
+                self._unlease_locked()
+                return False
             self._noting = key
         marker = self.config.get("progress_marker", svc.PROGRESS_MARKER)
         try:
             self._client_factory(repo).upsert_issue_comment(
                 number, marker, "\n".join([marker, "", "## Auto Review Queued", "", *lines]))
             return True
-        except Exception as exc:  # noqa: BLE001 - only a comment: the review starts all the same
-            self._queue_notes_resume_at = self._monotonic() + self.slow_interval
-            _log("%s pr #%d: WARNING writing its place in the queue failed: %s" % (repo, number, exc))
-            return False
         finally:
             with self._cond:
                 self._noting = None
-                self._cond.notify_all()
+                self._unlease_locked()
 
     # ---------------------------------------------------------------- dispatch
 
@@ -1858,7 +1885,7 @@ class ReviewScheduler:
             bucket = svc.repo_state(state, job.repo)
         svc.run_poll_review(
             client, config, self.config_path, job.pr, job.repo, bucket, state, self.state_path, self.store,
-            waited=max(0.0, self._clock() - job.origin_at),
+            waited=max(0.0, self._clock() - job.queued_at),
         )
 
     # ---------------------------------------------------------------- retries
@@ -1944,7 +1971,7 @@ class ReviewScheduler:
                     raise self._defer_retry("executor paused by %s" % self.pause_path)
                 # Never next to a review of the same PR; and a retry counts
                 # toward the hard cap like any other review.
-                if key not in self._in_flight and len(self._in_flight) < self.hard_cap:
+                if key not in self._in_flight and key != self._noting and len(self._in_flight) < self.hard_cap:
                     break
                 self._cond.wait(PAUSE_POLL_SECONDS)
             self._in_flight[key] = RETRY

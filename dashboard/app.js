@@ -7,7 +7,7 @@
  */
 
 import { ApiClient, createCoalescer } from './api.js';
-import { captureOpenDetails, clear, createGestureGate, createRenderScheduler, replace, restoreOpenDetails } from './dom.js';
+import { captureOpenDetails, clear, createGestureGate, createRenderScheduler, refreshTicking, replace, restoreOpenDetails } from './dom.js';
 import { describeApiError } from './errors.js';
 import { footerText, formatCount, relativeFromEpochMillis } from './format.js';
 import {
@@ -1479,9 +1479,12 @@ async function boot() {
 
   connectStream();
   // The indicator ages ("last event 3m ago", heartbeat overdue) without any new
-  // event arriving, so the chrome is re-rendered on a slow tick.
+  // event arriving, so the chrome is re-rendered on a slow tick; so does the time a
+  // running attempt is expected at, once that time is over.
   window.setInterval(() => {
-    if (state.phase === 'signed-in') renderShellChrome();
+    if (state.phase !== 'signed-in') return;
+    renderShellChrome();
+    refreshTicking(dom.main);
   }, 10000);
   onRouteChange();
 }

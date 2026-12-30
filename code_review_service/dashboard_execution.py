@@ -487,12 +487,12 @@ class DashboardRecorder:
         except Exception as exc:  # noqa: BLE001
             self._log("WARNING dashboard: keeping the time account failed: %r" % (exc,))
 
-    def review_times(self) -> List[Dict[str, Any]]:
-        """How long past reviews took (timing.usual); nothing when the store cannot say."""
+    def review_times(self, repo: str = "") -> List[Dict[str, Any]]:
+        """How long past reviews took, ``repo``'s own among them (timing.usual); nothing when the store cannot say."""
         if self._store is None:
             return []
         try:
-            return self._store.review_times()
+            return self._store.review_times(repo)
         except Exception as exc:  # noqa: BLE001 - an estimate must never cost the review
             self._log("WARNING dashboard: reading past review times failed: %r" % (exc,))
             return []

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { createDomShim, walkElements } from './dom-shim.js';
+import { refreshTicking, ticking } from './dom.js';
 import { parseHash } from './router.js';
 import { renderRunDetail } from './view-run.js';
 
@@ -85,7 +86,10 @@ describe('where the time went', () => {
     queued: 480,
     usual: { low: 1080, middle: 1300, high: 1800 },
     phases: [{ id: 'reading', label: 'Orchestrator reads the change', seconds: 240 }, { id: 'reviewers', label: 'Reviewers at work', seconds: 900 }],
-    participants: [],
+    participants: [
+      { name: 'orchestrator', seconds: 1400, waited: 0, tools: 5, others: 900, model_seconds: 495, calls: 42 },
+      { name: 'security', seconds: 840, waited: 60, tools: 30, others: 0, model_seconds: 810, calls: 17 },
+    ],
     explained: 'The change moves a lock.',
     causes: [{ who: 'security', why: 'It followed twelve callers.' }],
   };
@@ -97,6 +101,39 @@ describe('where the time went', () => {
     }
     const bars = [...walkElements(tree)].filter((node) => String(node.tagName).toLowerCase() === 'progress');
     assert.deepEqual(bars.map((bar) => [bar.value ?? bar.getAttribute('value'), bar.getAttribute('max')]), [['240', '900'], ['900', '900']]);
+  });
+
+  it('says of everybody how long it worked and what it waited for', () => {
+    const tree = render(run({ timing }));
+    const table = [...walkElements(tree)].find((node) => node.id === 'time-participants' || (node.getAttribute && node.getAttribute('id') === 'time-participants'));
+    assert.match(table.textContent, /Every participant \(2\)/);
+    assert.match(table.textContent, /security14m13m 30s30s—1m17/);
+    assert.ok(!hasText(render(run({ timing: { ...timing, participants: [] } })), 'Every participant'));
+  });
+
+  it('does not call it the time an attempt took when it was cut off', () => {
+    const tree = render(run({ timing: { ...timing, running: true, total: 12 } }));
+    assert.ok(hasText(tree, 'ended before its time was measured'));
+    assert.ok(!hasText(tree, 'took 12s'));
+  });
+
+  it('changes what it expects once the usual time is over, without a new event', () => {
+    let text = 'expected to finish 19:20 to 19:32';
+    const previous = globalThis.document;
+    globalThis.document = createDomShim().document;
+    try {
+      const label = ticking(() => text);
+      const root = { querySelectorAll: (selector) => (selector === '.ticking' ? [label] : []) };
+      text = 'longer than usual, expected by 19:32';
+      refreshTicking(root);
+      assert.equal(label.textContent, text);
+    } finally {
+      globalThis.document = previous;
+    }
+    const running = render(run({ status: 'running', created_at: new Date().toISOString(), timing: { ...timing, running: true } }));
+    const labels = [...walkElements(running)].filter((node) => typeof node.tick === 'function');
+    assert.equal(labels.length, 1);
+    assert.match(labels[0].tick(), /^expected to finish/);
   });
 
   it('is left out for an attempt without a time account', () => {

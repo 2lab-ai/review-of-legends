@@ -164,6 +164,8 @@ const RUN_PATCH_FIELDS = [
   // The agents a failed attempt kept results for: the open attempt's retry
   // buttons switch to "Retry and reuse N results" the moment it fails.
   'reusable_agents',
+  // When it should be done, and at the end where its time went.
+  'timing',
 ];
 
 /** Translate one SSE event into a run-shaped change.

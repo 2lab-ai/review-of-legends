@@ -1218,34 +1218,45 @@ class DashboardStore:
             self._emit(conn, "run_updated", run_id, run_event_payload(status, fields))
 
     def set_run_timing(self, run_id: str, record: Dict[str, Any]) -> None:
-        """Keep an attempt's time account. No event: the attempt's next update, or its end, tells the pages."""
+        """Keep an attempt's time account and tell the open pages, those that show an attempt since it began among them."""
         run_id = _require_text(run_id, "run_id")
         encoded = json.dumps(record, ensure_ascii=False, sort_keys=True)
         if len(encoded) > MAX_TIMING_CHARS:
             encoded = json.dumps({**record, "participants": [], "causes": [], "explained": ""}, sort_keys=True)
         with self._write() as conn:
+            row = self._run_row(conn, run_id)
+            if row is None:
+                raise ValueError("unknown run: %s" % run_id)
             conn.execute("UPDATE runs SET timing = ? WHERE id = ?", (encoded, run_id))
+            self._emit(conn, "run_updated", run_id, {"status": row["status"], "timing": _timing_for_event(record)})
 
-    def review_times(self, limit: int = 60) -> List[Dict[str, Any]]:
+    def review_times(self, repo: str = "", limit: int = 60) -> List[Dict[str, Any]]:
         """``{"repo", "seconds", "size"}`` of the newest posted reviews, for timing.usual.
 
-        An attempt from before the time account counts from its first to its
-        last write, its size unknown, when an orchestrator led it: the reviews
-        before that worked another way.
+        ``repo``'s own newest ones are among them however busy the others are.
+        An attempt without a finished time account (from before there was one, or
+        whose last write failed) counts from its first to its last write, when
+        an orchestrator led it: the reviews before that worked another way.
         """
+        wanted = (
+            "SELECT id, seq, repo, timing, created_at, updated_at FROM runs"
+            " WHERE status = 'succeeded' AND (timing IS NOT NULL OR agents LIKE '%\"orchestrator\"%')")
+        limit = max(1, min(int(limit), 500))
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT repo, timing, created_at, updated_at FROM runs"
-                " WHERE status = 'succeeded' AND (timing IS NOT NULL OR agents LIKE '%\"orchestrator\"%')"
-                " ORDER BY seq DESC LIMIT ?", (max(1, min(int(limit), 500)),),
-            ).fetchall()
+            rows = conn.execute(wanted + " ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
+            if repo:
+                seen = {row["id"] for row in rows}
+                own = conn.execute(
+                    wanted + " AND repo = ? COLLATE NOCASE ORDER BY seq DESC LIMIT ?", (repo, limit)).fetchall()
+                rows += [row for row in own if row["id"] not in seen]
         found = []
         for row in rows:
             kept = _decode_json(row["timing"])
-            if isinstance(kept, dict):
-                seconds, size = kept.get("total"), kept.get("size")
-            else:
-                seconds, size = _seconds_between(row["created_at"], row["updated_at"]), None
+            kept = kept if isinstance(kept, dict) else {}
+            size = kept.get("size")
+            seconds = kept.get("total")
+            if seconds is None or kept.get("running"):
+                seconds = _seconds_between(row["created_at"], row["updated_at"])
             if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0:
                 found.append({"repo": row["repo"], "seconds": float(seconds), "size": size})
         return found
@@ -2132,6 +2143,15 @@ def _run_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def _timing_for_event(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The time account as an event carries it: what a page shows of each participant, or the event would be too large."""
+    people = [{
+        **{key: item.get(key) for key in ("name", "seconds", "waited", "tools", "others", "model_seconds")},
+        "calls": {"all": sum((item.get("calls") or {}).values())},
+    } for item in record.get("participants") or []]
+    return {**record, "participants": people}
 
 
 def _seconds_between(first: Any, last: Any) -> Optional[float]:

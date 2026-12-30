@@ -1711,12 +1711,17 @@ class RunsApiTest(AppTestCase):
         })
         found = client.get("/api/runs").json()["runs"][0]["timing"]
         self.assertEqual(found, {
-            "total": 1500.0, "queued": 480.0, "usual": {"low": 1.0, "middle": 2.0, "high": 3.0},
+            "total": 1500.0, "running": False, "queued": 480.0, "usual": {"low": 1.0, "middle": 2.0, "high": 3.0},
             "phases": [{"id": "reviewers", "label": "Reviewers at work", "seconds": 900.0}],
             "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5}],
             "explained": found["explained"], "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
         })
         self.assertNotIn("/Users/ci", found["explained"])
+        # An open page gets the same over the event stream.
+        event = dashboard_web.project_event({"id": 1, "kind": "run_updated", "run_id": "r", "payload": {
+            "status": "running", "timing": {"total": 3, "running": True, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3}}}})
+        self.assertEqual((event["payload"]["timing"]["running"], event["payload"]["timing"]["usual"]["high"]), (True, 3.0))
+        self.assertNotIn("secret", event["payload"]["timing"])
         self.store.force_run(timing={"total": "long"})
         self.assertIn(None, [run["timing"] for run in client.get("/api/runs").json()["runs"]])
 

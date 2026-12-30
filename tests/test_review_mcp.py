@@ -168,6 +168,20 @@ class RunnerTest(_Case):
         self.assertEqual((code, response), (0, "accepted"))
         self.assertEqual(len([call for call in self.calls if call[0] == "echo"]), 1)
 
+    def test_the_tokens_of_a_model_that_failed_count_too(self) -> None:
+        heard = []
+        self.server._endpoints[self.token].heard = heard.append
+
+        def script(request):
+            if request["model"] == "m-1":
+                return use(("echo", {"text": "a"})) if turns(request) == 0 else (400, {"error": {"type": "invalid_request_error", "message": "no"}})
+            return use(("echo", {"text": "b"})) if turns(request) == 0 else use(("hand_in", {"ok": True}))
+
+        code, _, meta, _ = self.run_runner(script, "--final-tool", "hand_in", "--attempts", "1", "--fallback-model", "m-2")
+        self.assertEqual((code, meta["model"]), (0, "m-2"))
+        self.assertEqual([(told["model"], told["usage"]["input_tokens"]) for told in heard], [("m-1", 10), ("m-2", 20), ("m-2", 30)])
+        self.assertEqual((meta["usage"]["input_tokens"], meta["usage"]["output_tokens"]), (30, 6))
+
     def test_a_passing_error_in_the_middle_keeps_the_conversation(self) -> None:
         failed = []
 

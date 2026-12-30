@@ -87,7 +87,11 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 - **While it waits.** A pull request that has waited 45 seconds for a free slot gets the same comment
   with its place in the queue and, when every running review has an estimate, the time it should start.
   It is written again when that changes, at most every three minutes for one pull request and three
-  times in one watch.
+  times in one watch. The slots are shared by all repositories of the service, so the comment counts reviews of
+  other repositories too, as a number only: neither their names nor their pull requests. Turn the comment off
+  (`progress_comment.enabled`) where even that number must not be seen.
+- **When it breaks off.** An attempt that ends without a review and without a word of its own (GitHub away,
+  the clone failed) says so in that comment, with how often it is tried again and a link to the attempt.
 - `display_time_zone` in `config/reviewer.json` is the zone of these times (an IANA name such as
   `Asia/Seoul`; default UTC). They are written in the author's review language when that is Korean or
   English, else in `mentions.default_reply_language`.
@@ -336,6 +340,10 @@ with the time, the tool calls and the tokens of the orchestrator and of every re
   them in its report. In a review of ten minutes or more its explanation has to name the phase or the
   reviewer that took the longest. If it does not, it is asked once more, with the numbers; after that the
   review is posted with what it said.
+- What happens after the report (the executive summary, the post) cannot be in that explanation. When it
+  took the longest, the section says so itself.
+- The tokens are those of every model a run used, one that failed before the fallback answered among them.
+- The section gives way when a review is close to GitHub's size limit: first the table, then the rest.
 - *Usual* is the range of the 15 posted reviews of the most similar size, the same repository first,
   without the fastest and the slowest fifth. With fewer than five there is none.
 

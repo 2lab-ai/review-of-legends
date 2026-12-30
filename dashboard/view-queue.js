@@ -6,7 +6,7 @@
  * numbers to the screen.
  */
 
-import { cell, el, headerCell, statusChip } from './dom.js';
+import { cell, el, headerCell, statusChip, ticking } from './dom.js';
 import {
   agentProgress,
   expectedFinish,
@@ -122,7 +122,7 @@ function statusCell(run, { hasActiveRetry }) {
     el('div', { class: 'row__meta' }, [
       run.stage ? el('span', { text: run.stage }) : null,
       progress ? el('span', { text: progress.label }) : null,
-      expectedFinish(run) ? el('span', { text: expectedFinish(run) }) : null,
+      expectedFinish(run) ? ticking(() => expectedFinish(run)) : null,
       hasActiveRetry ? el('span', { class: 'row__flag', text: 'retry dispatch in queue' }) : null,
     ]),
   ]);

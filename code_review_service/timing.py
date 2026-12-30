@@ -17,6 +17,8 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import math
+import re
+import statistics
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -50,6 +52,8 @@ USAGE = {
     "cache_read_input_tokens": "cache_read_tokens", "cache_creation_input_tokens": "cache_write_tokens",
 }
 TOKENS = tuple(USAGE.values())
+
+_MODEL = re.compile(r"[\w.:/@+\[\]-]{1,120}", re.ASCII)
 
 #: A review shorter than this needs no explanation, and none is asked for twice.
 LONG_SECONDS = 600
@@ -96,6 +100,10 @@ class Timeline:
         with self._lock:
             if self._stopped is None:
                 self._stopped = self._clock()
+
+    @property
+    def running(self) -> bool:
+        return self._stopped is None
 
     def total(self) -> float:
         return max(self._now() - self._begun, 0.0)
@@ -147,24 +155,23 @@ class Meter:
         if not isinstance(told, dict):
             return
         usage = told.get("usage") if isinstance(told.get("usage"), dict) else {}
+        counted = {name: _count(usage.get(key)) for key, name in USAGE.items()}
         with self._lock:
-            if isinstance(told.get("model"), str):
-                self._model = told["model"][:120]
-            for key, name in USAGE.items():
-                if key in usage and _count(usage[key]) is not None:
-                    self._usage[name] = _count(usage[key]) or 0
+            if _is_model(told.get("model")):
+                self._model = told["model"]
+            self._usage.update((name, count) for name, count in counted.items() if count is not None)
 
     def closed(self, llm: Any) -> None:
         """The runner's own record at the end: it holds the last answer too, and the attempts that failed."""
         if not isinstance(llm, dict):
             return
         with self._lock:
-            if isinstance(llm.get("model"), str) and llm["model"]:
-                self._model = llm["model"][:120]
+            if _is_model(llm.get("model")):
+                self._model = llm["model"]
             self._attempts = max(_count(llm.get("attempts")) or 1, 1)
-            for name in TOKENS:
-                if _count(llm.get(name)) is not None:
-                    self._usage[name] = _count(llm.get(name)) or 0
+            counted = {name: _count(llm.get(name)) for name in TOKENS}
+            if any(count is not None for count in counted.values()):
+                self._usage = {name: count for name, count in counted.items() if count is not None}
 
     def record(self) -> Dict[str, Any]:
         with self._lock:
@@ -195,6 +202,11 @@ def of_run(name: str, llm: Any) -> Optional[Dict[str, Any]]:
     return {**meter.record(), "seconds": _round(seconds), "model_seconds": _round(seconds)}
 
 
+def _is_model(name: Any) -> bool:
+    """A name to print as code: the runner may be anybody's, and a backtick or a pipe would break the table it stands in."""
+    return isinstance(name, str) and _MODEL.fullmatch(name) is not None
+
+
 def _count(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 12 else None
 
@@ -210,15 +222,20 @@ def record(
 ) -> Dict[str, Any]:
     """Everything measured, as it is kept with the attempt.
 
-    ``batches`` names the reviewers of each ``run_reviewers`` call; the one
-    that took the longest in a batch is the one its phase waited for.
+    ``batches`` names the reviewers of each ``run_reviewers`` call. The phase
+    waited for the slowest one of each; ``waited_for`` keeps those that took
+    about as long as the slowest of all. ``running``: the attempt has not ended,
+    so its total is no length of a review yet.
     """
     people = sorted(participants, key=lambda item: (item["name"] != ORCHESTRATOR, -item["waited"] - item["seconds"]))
     took = {item["name"]: item["waited"] + item["seconds"] for item in people}
-    waited_for = [max(batch, key=lambda name: took[name]) for batch in
-                  ([name for name in names if name in took] for names in batches) if batch]
+    slowest = [max(batch, key=lambda name: took[name]) for batch in
+               ([name for name in names if name in took] for names in batches) if batch]
+    most = max((took[name] for name in slowest), default=0.0)
+    waited_for = [name for name in slowest if took[name] >= AS_LONG * most]
     return {
         "schema": SCHEMA,
+        "running": timeline.running,
         "queued": None if timeline.queued is None else _round(max(timeline.queued, 0.0)),
         "total": _round(timeline.total()),
         "phases": {phase: _round(seconds) for phase, seconds in timeline.phases().items()},
@@ -314,12 +331,16 @@ def _line(value: Any) -> str:
 # ------------------------------------------------------- what past reviews took
 @dataclasses.dataclass(frozen=True)
 class Range:
-    """Seconds a review of this size usually takes: most of ``samples`` past ones took between low and high."""
+    """Seconds a review of this size usually takes: at least three in five of ``samples`` past ones took between low and high."""
 
     low: float
     middle: float
     high: float
     samples: int
+
+    def ends(self, started: dt.datetime) -> Tuple[dt.datetime, dt.datetime]:
+        """The earliest and the latest time a review that ``started`` then usually ends."""
+        return started + dt.timedelta(seconds=self.low), started + dt.timedelta(seconds=self.high)
 
 
 def usual(history: Iterable[Mapping[str, Any]], repo: str, size: Optional[int]) -> Optional[Range]:
@@ -337,14 +358,10 @@ def usual(history: Iterable[Mapping[str, Any]], repo: str, size: Optional[int]) 
     took = sorted(float(item["seconds"]) for item in sorted(known, key=apart)[:NEAREST])
     if len(took) < MIN_SAMPLES:
         return None
-
-    def at(share: float) -> float:
-        place = share * (len(took) - 1)
-        below = int(place)
-        above = min(below + 1, len(took) - 1)
-        return took[below] + (took[above] - took[below]) * (place - below)
-
-    return Range(_round(at(0.2)), _round(at(0.5)), _round(at(0.8)), len(took))
+    # A fifth at either end is left out before anything is read off: one review that hung says nothing.
+    outer = len(took) // 5
+    kept = took[outer:len(took) - outer]
+    return Range(_round(kept[0]), _round(statistics.median(kept)), _round(kept[-1]), len(took))
 
 
 # ---------------------------------------------------------------------- words
@@ -424,14 +441,17 @@ def headline(measured: Mapping[str, Any]) -> str:
 
 
 def section(measured: Mapping[str, Any], explained: Explanation, plain: Callable[[str], str] = lambda text: text) -> List[str]:
-    """The lines of the posted review: the words, a bar per phase, and every participant folded away.
-
-    ``plain`` makes a model's words safe as Markdown.
-    """
+    """The lines of the posted review: the words and a bar per phase. ``plain`` makes a model's words safe as Markdown."""
     lines = ["### How long this took, and why", f"**{headline(measured)}.**" + (f" {plain(explained.text)}" if explained.text else "")]
-    if measured["total"] >= LONG_SECONDS and explained.causes:
-        lines += ["", *(f"- **{who if who not in PHASES else PHASES[who]}**: {plain(why)}" for who, why in explained.causes)]
     phases = measured["phases"]
+    if measured["total"] >= LONG_SECONDS:
+        causes = [f"- **{who if who not in PHASES else PHASES[who]}**: {plain(why)}" for who, why in explained.causes]
+        top, names = longest(measured)
+        if top and not any(who in names for who, _ in explained.causes):
+            # Told apart from the model's words: writing it up begins after them, and others it may have passed over.
+            causes.append(f"- **{PHASES[top]}** took the longest, {span(phases[top])}" + (
+                ": it began after the explanation above was written." if top == WRITING else "; the orchestrator did not say why."))
+        lines += ["", *causes] if causes else []
     most = max(phases.values(), default=0.0)
     if most > 0:
         width = max(len(PHASES[phase]) for phase in phases)
@@ -440,7 +460,12 @@ def section(measured: Mapping[str, Any], explained: Explanation, plain: Callable
             note = f"  waited longest for {', '.join(measured['waited_for'])}" if phase == REVIEWERS and measured["waited_for"] else ""
             lines.append(f"{PHASES[phase]:<{width}}  {span(seconds):>10}  {'█' * max(round(BAR * seconds / most), 1)}{note}")
         lines.append("```")
-    lines += [
+    return lines
+
+
+def everybody(measured: Mapping[str, Any]) -> List[str]:
+    """The lines that follow ``section``, folded: every participant with its time, tool calls and tokens."""
+    lines = [
         "<details>", "<summary>Every participant: time, tool calls and tokens</summary>", "",
         "| Who | Time | With the model | Opening code | Waited for a slot | Tool calls | Tokens | Model |",
         "|---|---|---|---|---|---|---|---|",
@@ -507,6 +532,8 @@ def starts(
 
 
 def _zone(name: Any) -> Optional[dt.tzinfo]:
+    if name == "UTC":
+        return dt.timezone.utc  # the default must not need a time zone database
     if isinstance(name, str) and name.strip() and ZoneInfo is not None:
         try:
             return ZoneInfo(name.strip())
@@ -529,6 +556,14 @@ def clock(moment: dt.datetime, where: dt.tzinfo, *, day: bool = False, named: bo
     return moment.astimezone(where).strftime(("%m-%d " if day else "") + "%H:%M" + (" %Z" if named else ""))
 
 
+def period(low: dt.datetime, high: dt.datetime, where: dt.tzinfo, to: str = " to ") -> str:
+    """"19:20 to 19:32 KST"; both ends named in full when the day or the clock changes between them."""
+    first, last = low.astimezone(where), high.astimezone(where)
+    alike = first.tzname() == last.tzname()
+    day = first.date() != last.date()
+    return f"{clock(low, where, day=day, named=not alike)}{to}{clock(high, where, day=day)}"
+
+
 _WORDS = {
     "ko": {
         "to": " ~ ", "started": "시작", "expected": "예상 완료", "finished": "종료", "took": "{span} 걸렸습니다",
@@ -538,6 +573,9 @@ _WORDS = {
         "queued": "대기 중", "place": "앞에 {ahead}건이 기다리고 있습니다", "next": "다음 차례입니다", "running": "지금 {running}건을 리뷰하고 있습니다",
         "start": "예상 시작", "about": "{time}쯤", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다.",
         "draft": "이 PR은 다시 초안이 되어 대기열에서 빠졌습니다. 리뷰 준비가 되면 다시 들어갑니다.",
+        "broken": "커밋 `{head}`의 리뷰가 끝나기 전에 중단되었습니다. 게시된 리뷰는 없습니다.",
+        "again": "자동으로 다시 시도합니다(커밋당 최대 {attempts}번). 새로 push하면 바로 리뷰합니다.",
+        "why": "원인은 대시보드에 있습니다",
     },
     "en": {
         "to": " to ", "started": "Started", "expected": "Expected to finish", "finished": "Finished", "took": "took {span}",
@@ -547,6 +585,9 @@ _WORDS = {
         "queued": "Queued", "place": "{ahead} ahead of this one", "next": "this one is next", "running": "{running} under review now",
         "start": "Expected to start", "about": "about {time}", "becomes": "Once the review starts, this comment shows its progress.",
         "draft": "This pull request is a draft again and left the queue. It comes back once it is ready for review.",
+        "broken": "The review of commit `{head}` broke off before it was finished. No review was posted.",
+        "again": "It is tried again automatically, up to {attempts} times per commit. A new push is reviewed right away.",
+        "why": "The dashboard has the reason",
     },
 }
 
@@ -564,12 +605,12 @@ def schedule_lines(
     begun = f"**{say['started']}** {clock(started, where, day=True)}"
     if finished:
         took = say["took"].format(span=span((now - started).total_seconds()))
-        return [f"{begun} · **{say['finished']}** {clock(now, where)} · {took}"]
+        other_day = started.astimezone(where).date() != now.astimezone(where).date()
+        return [f"{begun} · **{say['finished']}** {clock(now, where, day=other_day)} · {took}"]
     if expected is None:
         return [begun, "", say["unknown"]]
-    low, high = (started + dt.timedelta(seconds=seconds) for seconds in (expected.low, expected.high))
-    until = f"{clock(low, where, named=False)}{say['to']}{clock(high, where)}"
-    lines = [f"{begun} · **{say['expected']}** {until}", ""]
+    low, high = expected.ends(started)
+    lines = [f"{begun} · **{say['expected']}** {period(low, high, where, say['to'])}", ""]
     if now > high:
         names = ", ".join(say["since"].format(name=name, span=span(seconds)) for name, seconds in working)
         return lines + [say["late"] + (" " + say["working"].format(names=names) if names else "")]
@@ -583,6 +624,13 @@ def queue_lines(language: str, ahead: int, running: int, start: Optional[dt.date
     if start is not None:
         parts.append(f"**{say['start']}** " + say["about"].format(time=clock(start, where)))
     return [" · ".join(parts), "", say["becomes"]]
+
+
+def broken_lines(language: str, head: str, attempts: int, link: str = "") -> List[str]:
+    """An attempt that ended without a word of its own: nothing runs or waits any more, whatever the comment said before."""
+    say = words(language)
+    return [say["broken"].format(head=head), *([say["again"].format(attempts=attempts)] if attempts > 1 else []),
+            *([f"[{say['why']}]({link})."] if link else [])]
 
 
 def next_five(moment: dt.datetime) -> dt.datetime:

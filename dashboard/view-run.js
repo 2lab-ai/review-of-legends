@@ -13,7 +13,7 @@
  *     the attempt status and the agent fractions are separate lines.
  */
 
-import { cell, domId, el, field, headerCell, statusChip } from './dom.js';
+import { cell, domId, el, field, headerCell, statusChip, ticking } from './dom.js';
 import { failureDetail, hopFacts, omittedNote } from './attempts.js';
 import {
   agentProgress,
@@ -334,8 +334,38 @@ function failureDetails(agent, runId) {
   ]);
 }
 
-/** Where the time of the attempt went: the orchestrator's words and one bar per phase; for a running one,
- *  when it should be done. Attempts from before the time account have none. */
+/** Every model that worked on the attempt, the longest first after the orchestrator: how long it was with the
+ *  model, opened code, or waited for a slot or for the reviewers it had called. */
+function participantsTable(people) {
+  if (!Array.isArray(people) || people.length === 0) return null;
+  const time = (label, seconds) => cell(label, [
+    el('span', { class: 'mono', text: seconds > 0 ? formatDurationSeconds(seconds) : '—' }),
+  ], { mono: true });
+  return el('details', { class: 'why', id: 'time-participants' }, [
+    el('summary', { text: `Every participant (${people.length})` }),
+    el('div', { class: 'tablewrap' }, [
+      el('table', { class: 'table' }, [
+        el('caption', { class: 'sr-only', text: 'Time per participant' }),
+        el('thead', {}, [el('tr', {}, [
+          headerCell('Who'), ...['Time', 'With the model', 'Opening code', 'Waited for reviewers', 'Waited for a slot', 'Tool calls']
+            .map((label) => headerCell(label, { mono: true })),
+        ])]),
+        el('tbody', {}, people.map((person) => el('tr', { class: 'row' }, [
+          cell('Who', [el('span', { text: person.name })]),
+          time('Time', person.seconds),
+          time('With the model', person.model_seconds),
+          time('Opening code', person.tools),
+          time('Waited for reviewers', person.others),
+          time('Waited for a slot', person.waited),
+          cell('Tool calls', [el('span', { class: 'mono', text: String(person.calls) })], { mono: true }),
+        ]))),
+      ]),
+    ]),
+  ]);
+}
+
+/** Where the time of the attempt went: the orchestrator's words, one bar per phase and the participants; for a
+ *  running one, when it should be done. Attempts from before the time account have none. */
 export function timeSection(run) {
   const timing = run && run.timing && typeof run.timing === 'object' ? run.timing : null;
   if (!timing || typeof timing.total !== 'number') return null;
@@ -346,8 +376,8 @@ export function timeSection(run) {
     el('h2', { class: 'section__heading', id: 'time-heading', text: 'Where the time went' }),
     el('p', { class: 'tablenote' }, [
       run.status === 'running'
-        ? el('span', { text: expectedFinish(run) || 'still running' })
-        : el('span', { text: `took ${formatDurationSeconds(timing.total)}` }),
+        ? ticking(() => expectedFinish(run) || 'still running')
+        : el('span', { text: timing.running ? 'ended before its time was measured' : `took ${formatDurationSeconds(timing.total)}` }),
       usual ? el('span', { text: usual }) : null,
       typeof timing.queued === 'number' ? el('span', { text: `waited ${formatDurationSeconds(timing.queued)} before it started` }) : null,
     ]),
@@ -366,6 +396,7 @@ export function timeSection(run) {
         ]))),
       ]),
     ]),
+    participantsTable(timing.participants),
   ]);
 }
 
