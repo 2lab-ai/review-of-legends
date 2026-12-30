@@ -31,7 +31,13 @@
     "model": "",
     "effort": "high",
     "timeout_seconds": 5400,
-    "max_reviewer_runs": 16
+    "max_reviewer_runs": 16,
+    "make_reviewers": true
+  },
+  "_memory_comment": "What the orchestrator keeps about each repository: pages it writes itself (dashboard page Memory) and the repository's own .rol/orchestrator.md and .rol/memory/*.md at the base commit. read_only_authors: pull requests of these accounts, like those from a fork, never lead to a saved page or reviewer. See docs/operations.md 'Memory of a repository'.",
+  "memory": {
+    "enabled": true,
+    "read_only_authors": ["dependabot[bot]", "renovate[bot]"]
   },
   "mentions": {
     "default_reply_language": "en"

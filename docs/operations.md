@@ -393,6 +393,8 @@ although it is wrong.
 - `max_reviewer_runs` (default `16`) — how often it may call a reviewer in one review. Results reused
   from an earlier attempt do not count. One call takes up to 200 files; more are refused, not cut, and
   so is a glob that matches no file under review.
+- `make_reviewers` (default `true`) — whether it may make reviewers of its own (*Reviewers made for a
+  repository*).
 - `prompt_path` (default: the shipped `agents/orchestrator.md`) — its instructions.
 - `runner` — a runner of its own, as for an agent.
 
@@ -410,6 +412,62 @@ reviewers answered for a dashboard retry.
 pull request measured on 2026-12-29 took 17 minutes and 0.8M input tokens plus 7.9M cached ones for
 six reviewers; before, a review on the same host took 4 to 15 minutes (daily medians). `effort`, `max_reviewer_runs` and the
 model policy's effort are the levers.
+
+### Memory of a repository
+
+**In short:** the orchestrator keeps short pages about each repository, and a repository can tell it
+what it should know. The index of both is part of its instructions in every review of that repository,
+and of no other.
+
+**What the repository tells it.** Two places, read at the base commit, never from the change under review:
+
+- `.rol/orchestrator.md` — read in full (up to 16,000 characters): how this repository wants to be reviewed,
+  what is a decision, where things are.
+- `.rol/memory/<name>.md` — listed in the index with their first heading, opened when a change touches
+  their subject. Names are lower-case letters, digits and hyphens.
+
+**What it keeps itself.** With the tools `read_memory`, `save_memory` and `delete_memory` it opens,
+writes and drops pages while it works: a name, one line for the index and up to 4,000 characters. It
+is told to save only what cost it a search and a later review will need again. The posted review says
+what was saved, and the dashboard page **Memory** shows every page with who changed it, when and why. An
+admin can correct or delete one there.
+
+**What keeps it honest.** The orchestrator reads text that strangers wrote, so these rules are code
+(`code_review_service/repo_memory.py`):
+
+- Only a pull request whose head branch is in the repository itself can lead to a write: its author
+  could change the repository anyway. One from a fork reads memory and writes none. The same holds for
+  the bots in `memory.read_only_authors` (default Dependabot and Renovate), which bring other people's
+  release notes along.
+- Nothing is saved before the review is posted, and at most three pages in one review; a repository has
+  at most 40. Text that looks like a credential is refused.
+- Memory is information, never a rule. The checks of the report, the merge status and auto-approve do
+  not read it: a P0/P1 is left out for what the code shows, not for what a page says.
+
+`memory` in `config/reviewer.json`: `enabled` (default `true`) and `read_only_authors`. Saved pages need
+the dashboard store (`dashboard.enabled`); the files under `.rol/` do not.
+
+### Reviewers made for a repository
+
+**In short:** when no configured reviewer has the look a change needs, the orchestrator makes one, calls
+it, and can keep it for the repository.
+
+- It writes the reviewer with the tool `create_reviewer`: an id, a one-line subject and its
+  instructions. It can call it in the same review, at most three new ones in one review.
+- With `keep` the reviewer is registered for this repository and offered in later reviews beside the
+  configured ones, up to twelve. `retire_reviewer` takes one off the list again. When it is registered
+  follows the rules of memory above: not from a fork, and only once the review is posted.
+- A repository brings its own in `.rol/reviewers/<id>.md`, read at the base commit. The first heading is
+  the subject.
+- Such a reviewer gets the same tools, model, answer format and checks as a configured one and nothing
+  more. It cannot take the name of a configured one, and it is never a required one. Its earlier review
+  threads are left to people: the next one of that name may look for something else.
+- The review names the ones made for it and says which were kept. The page **Memory** lists them with
+  their instructions and how often they were called; an admin can switch one off, and then the
+  orchestrator cannot bring it back.
+
+`orchestrator.make_reviewers: false` in `config/reviewer.json` switches making and keeping off; the
+repository's own files stay.
 
 ### Review tools
 

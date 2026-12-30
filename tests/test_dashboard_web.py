@@ -7327,6 +7327,63 @@ class ServiceSummaryTest(AppTestCase):
                 )
 
 
+class MemoryPageTest(AppTestCase):
+    """/api/memory: what the orchestrator keeps about a repository. On the real store."""
+
+    PAGE = {"page": "locks", "hook": "Who holds the lock", "text": "See /src/lock.py: cond, then state.", "why": "It took a search."}
+    REVIEWER = {"id": "wire-format", "subject": "The wire format", "instructions": "Look at bytes. " * 10, "why": "Nobody else does."}
+
+    def setUp(self) -> None:
+        super().setUp()
+        from code_review_service.dashboard_store import DashboardStore
+
+        self.real = DashboardStore(self.service_root / "data" / "real.sqlite3")
+        self.real.write_memory("owner/repo", [self.PAGE], "orchestrator", 40, pr=7)
+        self.real.write_reviewers("owner/repo", [self.REVIEWER], "orchestrator", 12, pr=7)
+
+    def signed_in(self, admin: bool) -> tuple[TestClient, dict[str, Any]]:
+        self.oauth.token = {"access_token": "at", "userinfo": dict(ADMIN_USERINFO if admin else VIEWER_USERINFO)}
+        client = self.make_client(store=self.real)
+        return client, self.login(client)
+
+    def send(self, client: TestClient, identity: dict[str, Any], method: str, path: str, body: Any = None):
+        return client.request(method, "/api/memory/" + path, content=None if body is None else json.dumps(body), headers=self.auth_headers(identity))
+
+    def test_everybody_reads_and_nobody_but_an_admin_writes(self) -> None:
+        self.assertEqual(self.make_client(store=self.real).get("/api/memory/owner/repo").status_code, 401)
+        client, identity = self.signed_in(admin=False)
+        self.assertIn({"repo": "owner/repo", "pages": 1, "reviewers": 1}, client.get("/api/memory").json()["repositories"])
+        self.real.write_memory("owner/repo", [{**self.PAGE, "page": "second"}], ADMIN_EMAIL, 40)
+        kept = client.get("/api/memory/Owner/Repo").json()
+        self.assertEqual([(row["page"], row["text"], row["updated_by"]) for row in kept["pages"]],
+                         [("locks", self.PAGE["text"], "orchestrator"), ("second", self.PAGE["text"], "an admin")])
+        self.assertEqual((kept["reviewers"][0]["id"], kept["log"][0]["page"]), ("wire-format", "second"))
+        self.assertNotIn(ADMIN_EMAIL, json.dumps(kept))
+        for method, path, body in (("PUT", "owner/repo/pages/locks", {"hook": "h", "text": "t"}), ("DELETE", "owner/repo/pages/locks", None),
+                                   ("PUT", "owner/repo/reviewers/wire-format", {"enabled": False}), ("DELETE", "owner/repo/reviewers/wire-format", None)):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.send(client, identity, method, path, body).status_code, 403)
+
+    def test_an_admin_corrects_it(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        saved = self.send(client, identity, "PUT", "owner/repo/pages/locks", {"hook": "Lock order", "text": "state, then cond"}).json()
+        self.assertEqual([(row["hook"], row["text"], row["updated_by"]) for row in saved["pages"]], [("Lock order", "state, then cond", ADMIN_EMAIL)])
+        off = self.send(client, identity, "PUT", "owner/repo/reviewers/wire-format", {"enabled": False}).json()
+        self.assertFalse(off["reviewers"][0]["enabled"])
+        self.assertEqual(self.send(client, identity, "DELETE", "owner/repo/reviewers/wire-format").json()["reviewers"], [])
+        self.assertEqual(self.send(client, identity, "DELETE", "owner/repo/pages/locks").json()["pages"], [])
+        self.assertEqual(self.send(client, identity, "DELETE", "owner/repo/reviewers/wire-format").status_code, 404)
+
+    def test_what_is_not_valid_is_refused(self) -> None:
+        client, identity = self.signed_in(admin=True)
+        for path, body in (("owner/repo/pages/Bad", {"hook": "h", "text": "t"}), ("owner/repo/pages/ok", {"hook": "", "text": "t"}),
+                           ("owner/repo/pages/ok", {"hook": "h", "text": "password: hunter2hunter2"}), ("owner/repo/pages/ok", {"hook": "h", "text": "t", "pr": 1}),
+                           ("owner/repo/reviewers/wire-format", {"enabled": "no"}), ("own_er/repo/pages/ok", {"hook": "h", "text": "t"})):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.send(client, identity, "PUT", path, body).status_code, 400)
+        self.assertEqual(client.put("/api/memory/owner/repo/pages/ok", content="{}").status_code, 403, "no CSRF token")
+
+
 class NotificationsTest(AppTestCase):
     """/api/notifications: one's own channels, and for an admin how everybody is told (notify.py). On the real store."""
 

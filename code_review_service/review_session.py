@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import orchestrator, review_mcp, review_tools, timing
+from . import made_reviewers, orchestrator, repo_memory, review_mcp, review_tools, timing
 
 #: Kept for the orchestrator to check the answers and write the report once the reviewers are done.
 REPORT_RESERVE_SECONDS = 600
@@ -85,7 +85,10 @@ class ReviewSession:
     same commit: they count as runs, and the orchestrator reads them first.
     ``timeline`` is the clock of the whole attempt, ``size`` the characters of
     diff under review and ``usual`` how long past reviews of that size took
-    (timing.py).
+    (timing.py). ``memory`` is what the orchestrator knows about the repository
+    and stages for later (repo_memory.py), ``roster`` makes and registers
+    reviewers of this repository (made_reviewers.py; those it has are in
+    ``agents`` already); None switches either off.
     """
 
     def __init__(
@@ -109,6 +112,8 @@ class ReviewSession:
         timeline: Optional[timing.Timeline] = None,
         size: Optional[int] = None,
         usual: Optional[timing.Range] = None,
+        memory: Optional[repo_memory.Memory] = None,
+        roster: Optional[made_reviewers.Roster] = None,
     ) -> None:
         self.change = change
         self.agents = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
@@ -137,6 +142,8 @@ class ReviewSession:
         self._closed = False
         self.timeline = timeline or timing.Timeline()
         self.explained = timing.Explanation()
+        self.memory = memory
+        self.roster = roster
         self._size = size
         self._usual = usual
         self._meters: Dict[str, timing.Meter] = {}
@@ -179,7 +186,11 @@ class ReviewSession:
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
         )
         self._own_reader = reader
-        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents))
+        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents), more=self.roster is not None)
+        if self.roster is not None:
+            definitions = definitions + self.roster.definitions()
+        if self.memory is not None:
+            definitions = definitions + self.memory.definitions()
         meter = self._meter(orchestrator.ID)
         meter.began()
         self.timeline.enter(timing.READING)
@@ -235,7 +246,30 @@ class ReviewSession:
             return self._run_reviewers(args)
         if name == orchestrator.SUBMIT_REPORT:
             return self._submit(args)
+        if name in made_reviewers.TOOLS and self.roster is not None:
+            return self._change_roster(name, args)
+        if name in repo_memory.TOOLS and self.memory is not None:
+            with self._lock:
+                if self.report is not None and name != repo_memory.READ:
+                    return "the report has been accepted; the review is over", True
+                return self.memory.call(name, args)
         return self._own_reader.call(name, args)
+
+    def _change_roster(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+        assert self.roster is not None
+        with self._lock:
+            if self.report is not None:
+                return "the report has been accepted; the review is over", True
+            wanted = str(args.get("id") or "").strip()
+            if any(run.agent == wanted and run.result is None for run in self.runs):
+                return f"{wanted} is at work: change it once it has answered", True
+            answer, failed = self.roster.call(name, args)
+            if not failed:
+                here = {reviewer.id: reviewer.about() for reviewer in self.roster.reviewers}
+                for agent in self.roster.ids():
+                    self.agents.pop(agent, None)
+                self.agents.update(here)
+            return answer, failed
 
     def status(self) -> str:
         with self._lock:

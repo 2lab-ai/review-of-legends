@@ -66,6 +66,10 @@ class FakeStore:
         self.settings: dict = {}
         self.fail_settings = False
         self.past_reviews: list = []
+        self.memory: dict = {}
+        self.memory_writes: list = []
+        self.reviewers: dict = {}
+        self.reviewer_writes: list = []
 
     # -- events ---------------------------------------------------------
     def _emit(self, kind: str, run_id, payload) -> None:
@@ -89,6 +93,21 @@ class FakeStore:
 
     def review_times(self, repo=""):
         return list(self.past_reviews)
+
+    # -- memory per repository ---------------------------------------------
+    def memory_pages(self, repo):
+        return list(self.memory.get(repo.lower(), []))
+
+    def write_memory(self, repo, edits, updated_by, max_pages, pr=None, run_id=None):
+        self.memory_writes.append((repo, list(edits), pr, run_id))
+        return [edit["page"] for edit in edits]
+
+    def repo_reviewers(self, repo):
+        return list(self.reviewers.get(repo.lower(), []))
+
+    def write_reviewers(self, repo, edits, updated_by, max_kept, pr=None, run_id=None, used=()):
+        self.reviewer_writes.append((repo, list(edits), pr, list(used)))
+        return [edit["id"] for edit in edits]
 
     # -- notifications: nobody is known and nothing waits ------------------
     def notify_people(self):

@@ -75,6 +75,7 @@ MAX_TIMING_CHARS = 24_000
 #: Anybody who may comment can save a setting, so the table is bounded; the outbox keeps its newest rows.
 MAX_NOTIFY_PEOPLE = 2_000
 MAX_NOTICES = 2_000
+MAX_MEMORY_LOG = 200
 #: What a dashboard retry re-runs (``options["scope"]``): only the agents without
 #: a kept result, or every agent. A request without a scope runs every agent.
 RETRY_SCOPE_OPTION = "scope"
@@ -224,6 +225,45 @@ CREATE TABLE IF NOT EXISTS contributor_identities (
     user_id       INTEGER NOT NULL DEFAULT 0,
     verified_at   TEXT NOT NULL,
     comment_url   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS repo_memory (
+    repo       TEXT NOT NULL,
+    page       TEXT NOT NULL,
+    hook       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    pr         INTEGER,
+    run_id     TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    PRIMARY KEY (repo, page)
+);
+CREATE TABLE IF NOT EXISTS repo_memory_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo       TEXT NOT NULL,
+    page       TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    hook       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    why        TEXT NOT NULL,
+    pr         INTEGER,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_log ON repo_memory_log (repo, id);
+CREATE TABLE IF NOT EXISTS repo_reviewers (
+    repo         TEXT NOT NULL,
+    id           TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    pr           INTEGER,
+    run_id       TEXT,
+    uses         INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    updated_at   TEXT NOT NULL,
+    updated_by   TEXT NOT NULL,
+    PRIMARY KEY (repo, id)
 );
 
 CREATE TABLE IF NOT EXISTS notify_people (
@@ -1780,6 +1820,134 @@ class DashboardStore:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT display_login AS login, email, user_id FROM contributor_identities ORDER BY login").fetchall()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------- memory per repository (repo_memory.py)
+    # The caller has checked each page (repo_memory.check_page). ``repo_memory_log``
+    # keeps what every write replaced, so a page can be brought back by hand.
+
+    def memory_pages(self, repo: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT page, hook, text, pr, run_id, updated_at, updated_by FROM repo_memory WHERE repo = ? ORDER BY page",
+                (_require_text(repo, "repo").lower(),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def memory_repositories(self) -> Dict[str, int]:
+        """Repository (lower case) -> how many pages it has."""
+        with self._connect() as conn:
+            return {row["repo"]: row["n"] for row in conn.execute("SELECT repo, COUNT(*) AS n FROM repo_memory GROUP BY repo ORDER BY repo")}
+
+    def write_memory(
+        self, repo: str, edits: Sequence[Dict[str, Any]], updated_by: str, max_pages: int, pr: Optional[int] = None,
+        run_id: Optional[str] = None,
+    ) -> List[str]:
+        """Save or delete pages (``{"page", "hook", "text", "why", "delete"}``) in one transaction; the names written.
+
+        A new page beyond ``max_pages`` is left out: another review of the
+        repository may have filled the last place since this one began.
+        """
+        repo = _require_text(repo, "repo").lower()
+        updated_by = _require_text(updated_by, "updated_by")
+        written = []
+        with self._write() as conn:
+            for edit in edits:
+                page = _require_text(edit["page"], "page")
+                row = conn.execute("SELECT * FROM repo_memory WHERE repo = ? AND page = ?", (repo, page)).fetchone()
+                if edit.get("delete"):
+                    if row is None:
+                        continue
+                    conn.execute("DELETE FROM repo_memory WHERE repo = ? AND page = ?", (repo, page))
+                else:
+                    count = conn.execute("SELECT COUNT(*) AS n FROM repo_memory WHERE repo = ?", (repo,)).fetchone()["n"]
+                    if row is None and count >= max_pages:
+                        continue
+                    conn.execute(
+                        "INSERT INTO repo_memory (repo, page, hook, text, pr, run_id, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                        " ON CONFLICT(repo, page) DO UPDATE SET hook = excluded.hook, text = excluded.text, pr = excluded.pr,"
+                        " run_id = excluded.run_id, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                        (repo, page, str(edit["hook"]), str(edit["text"]), pr, run_id, _now(), updated_by))
+                action = "deleted" if edit.get("delete") else "replaced" if row is not None else "added"
+                conn.execute(
+                    "INSERT INTO repo_memory_log (repo, page, action, hook, text, why, pr, updated_at, updated_by)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (repo, page, action, row["hook"] if row is not None else "", row["text"] if row is not None else "",
+                     str(edit.get("why") or ""), pr, _now(), updated_by))
+                written.append(page)
+            conn.execute(
+                "DELETE FROM repo_memory_log WHERE repo = ? AND id NOT IN"
+                " (SELECT id FROM repo_memory_log WHERE repo = ? ORDER BY id DESC LIMIT ?)", (repo, repo, MAX_MEMORY_LOG))
+            if written:
+                self._emit(conn, "memory_updated", run_id, {"repo": repo, "pages": written})
+        return written
+
+    # Reviewers the orchestrator registered (made_reviewers.py); the log above keeps
+    # what a write replaced under the page name ``reviewer:<id>``.
+
+    def repo_reviewers(self, repo: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, subject, instructions, enabled, pr, uses, last_used_at, updated_at, updated_by FROM repo_reviewers"
+                " WHERE repo = ? ORDER BY id", (_require_text(repo, "repo").lower(),)).fetchall()
+        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+    def reviewer_repositories(self) -> Dict[str, int]:
+        with self._connect() as conn:
+            return {row["repo"]: row["n"] for row in conn.execute("SELECT repo, COUNT(*) AS n FROM repo_reviewers GROUP BY repo ORDER BY repo")}
+
+    def write_reviewers(
+        self, repo: str, edits: Sequence[Dict[str, Any]], updated_by: str, max_kept: int, pr: Optional[int] = None,
+        run_id: Optional[str] = None, used: Sequence[str] = (),
+    ) -> List[str]:
+        """Register, change or remove reviewers in one transaction, and count the kept ones that were ``used``.
+
+        An edit is ``{"id", "subject", "instructions", "why"}``, ``{"id", "enabled"}`` or ``{"id", "delete", "why"}``.
+        """
+        repo = _require_text(repo, "repo").lower()
+        updated_by = _require_text(updated_by, "updated_by")
+        written = []
+        with self._write() as conn:
+            for name in used:
+                conn.execute("UPDATE repo_reviewers SET uses = uses + 1, last_used_at = ? WHERE repo = ? AND id = ?", (_now(), repo, name))
+            for edit in edits:
+                name = _require_text(edit["id"], "id")
+                row = conn.execute("SELECT * FROM repo_reviewers WHERE repo = ? AND id = ?", (repo, name)).fetchone()
+                if edit.get("delete") or "enabled" in edit:
+                    if row is None:
+                        continue
+                    if edit.get("delete"):
+                        conn.execute("DELETE FROM repo_reviewers WHERE repo = ? AND id = ?", (repo, name))
+                        action = "deleted"
+                    else:
+                        conn.execute("UPDATE repo_reviewers SET enabled = ?, updated_at = ?, updated_by = ? WHERE repo = ? AND id = ?",
+                                     (1 if edit["enabled"] else 0, _now(), updated_by, repo, name))
+                        action = "switched on" if edit["enabled"] else "switched off"
+                else:
+                    count = conn.execute("SELECT COUNT(*) AS n FROM repo_reviewers WHERE repo = ?", (repo,)).fetchone()["n"]
+                    if row is None and count >= max_kept:
+                        continue
+                    conn.execute(
+                        "INSERT INTO repo_reviewers (repo, id, subject, instructions, pr, run_id, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                        " ON CONFLICT(repo, id) DO UPDATE SET subject = excluded.subject, instructions = excluded.instructions, pr = excluded.pr,"
+                        " run_id = excluded.run_id, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                        (repo, name, str(edit["subject"]), str(edit["instructions"]), pr, run_id, _now(), updated_by))
+                    action = "replaced" if row is not None else "added"
+                conn.execute(
+                    "INSERT INTO repo_memory_log (repo, page, action, hook, text, why, pr, updated_at, updated_by)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (repo, "reviewer:" + name, action, row["subject"] if row is not None else "", row["instructions"] if row is not None else "",
+                     str(edit.get("why") or ""), pr, _now(), updated_by))
+                written.append(name)
+            if written:
+                self._emit(conn, "memory_updated", run_id, {"repo": repo, "reviewers": written})
+        return written
+
+    def memory_log(self, repo: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """What was written, newest first; ``hook`` and ``text`` are what the write replaced."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT page, action, hook, text, why, pr, updated_at, updated_by FROM repo_memory_log WHERE repo = ?"
+                " ORDER BY id DESC LIMIT ?", (_require_text(repo, "repo").lower(), max(1, min(int(limit), MAX_MEMORY_LOG)))).fetchall()
         return [dict(row) for row in rows]
 
     # ------------------------------------------------- notifications (notify.py)

@@ -35,10 +35,12 @@ from . import approver
 from . import contributors
 from . import dashboard_execution
 from . import gate
+from . import made_reviewers
 from . import mentions
 from . import notify
 from . import orchestrator
 from . import pr_diff
+from . import repo_memory
 from . import review_limits
 from . import review_scope
 from . import review_session
@@ -378,6 +380,7 @@ def load_config(path: Path) -> dict[str, Any]:
     review_caps(config)
     try:
         notify.settings(config)
+        repo_memory.settings(config)
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
     time_zone = config.get("display_time_zone")
@@ -1330,6 +1333,8 @@ def validate_orchestrator_config(config: dict[str, Any]) -> None:
                          "it covers the whole review, reviewers included")
     if not isinstance(block.get("prompt_path", ""), str):
         raise ValueError("config.orchestrator.prompt_path must be a path")
+    if not isinstance(block.get("make_reviewers", True), bool):
+        raise ValueError("config.orchestrator.make_reviewers must be true or false")
 
 
 def resolve_orchestrator(config: dict[str, Any], stored: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3342,6 +3347,39 @@ def load_repository_rules_from_git(source_dir: Path, trusted_ref: str) -> str:
         used_bytes += len(content.encode("utf-8"))
         chunks.append(f"## {relative}\n\n{content.strip()}\n")
     return "\n".join(chunks).strip()
+
+
+#: Everything a repository may keep under ``.rol/`` for its reviews, read at most this far.
+MAX_ROL_FILES = 80
+MAX_ROL_BYTES = 400_000
+
+
+def load_rol_files(source_dir: Path, trusted_ref: str) -> dict[str, str]:
+    """The Markdown files under ``.rol/`` at the base commit: path -> text (repo_memory.own_files reads them).
+
+    At the base commit, never the head: a pull request cannot instruct its own
+    review. Like the rules, a clone that cannot be read fails the review
+    instead of passing for a repository that brings nothing.
+    """
+    listed = run_command(
+        ["git", "-C", str(source_dir), "ls-tree", "-r", "-l", "-z", trusted_ref, "--", repo_memory.FOLDER], timeout=60)
+    if listed.returncode != 0:
+        raise ServiceError(f"failed to list {repo_memory.FOLDER}/ at {trusted_ref}: {(listed.stderr or listed.stdout).strip()[:300]}")
+    found: dict[str, str] = {}
+    left = MAX_ROL_BYTES
+    for entry in listed.stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        parts = meta.split()
+        if len(parts) < 4 or parts[1] != "blob" or parts[0] == "120000" or not parts[3].isdigit():
+            continue
+        if not path.endswith(".md") or review_scope.is_secret_path(path) or int(parts[3]) > left or len(found) >= MAX_ROL_FILES:
+            continue
+        shown = run_command(["git", "-C", str(source_dir), "show", f"{trusted_ref}:{path}"], timeout=60)
+        if shown.returncode != 0:
+            raise ServiceError(f"failed to read {path} at {trusted_ref}: {(shown.stderr or shown.stdout).strip()[:300]}")
+        found[path] = shown.stdout
+        left -= int(parts[3])
+    return found
 
 
 def _tree_bytes(path: Path) -> int:
@@ -5547,6 +5585,8 @@ def build_review_body(
     summary_ran: bool = False,
     time_account: dict[str, Any] | None = None,
     time_explained: timing.Explanation | None = None,
+    kept: list[repo_memory.Edit] | None = None,
+    roster: made_reviewers.Roster | None = None,
 ) -> str:
     """The review body. ``thread_plan`` gives the lifecycle sections (findings not
     posted again because of an open or an answered earlier thread, threads
@@ -5567,7 +5607,8 @@ def build_review_body(
     (``called`` names them, ``counts`` is orchestrator.counts_line) open the body,
     and every finding it did not post is listed with the reason. ``time_account``
     (timing.record) and the orchestrator's words on it (``time_explained``) say how
-    long the review took and why."""
+    long the review took and why. ``kept`` are the pages of memory it writes,
+    ``roster`` the reviewers it made or retired."""
     plan = thread_plan or ThreadPlan()
     still_open, resolving, feedback = plan.held_back, plan.resolve, plan.feedback
     head_sha = pr.get("head", {}).get("sha", "")
@@ -5643,6 +5684,8 @@ def build_review_body(
         if report.reviewer_choice:
             lines[-1] += f" {plain_report_text(report.reviewer_choice)}"
         lines.extend(["", counts])
+        made = made_reviewers.made_lines(roster, plain_report_text) if roster else []
+        lines.extend(["", *made] if made else [])
     lines.extend(["", "### Agent summaries"])
     if report is not None and len(results) > 1:
         lines.append("_As each reviewer wrote it, before the orchestrator checked and merged the findings._")
@@ -5687,11 +5730,13 @@ def build_review_body(
     else:
         lines.append("No line-level findings were produced for added lines in this diff.")
     lines.append("")
+    time_at = len(lines)
+    if kept:
+        lines.extend([*repo_memory.saved_lines(kept, plain_report_text), ""])
     footer = "_Generated by Review of Legends._"
     # The lifecycle sections take only what the rest of the body leaves under
     # GitHub's limit, so they never turn a body that fit into a refused review.
     budget = [MAX_REVIEW_BODY_CHARS - len("\n".join(lines)) - len(footer) - 1]
-    time_at = len(lines)
     if not_read:
         # First in the budget: a reader must be able to tell what no agent saw.
         head = ["### Files this review did not read"]
@@ -8142,7 +8187,36 @@ def review_pr(
 
         try:
             repository_rules = load_repository_rules(source_dir, trusted_ref=base_sha)
+            memory_settings = repo_memory.settings(config)
+            memory: repo_memory.Memory | None = None
+            rol_files = load_rol_files(source_dir, base_sha) if base_sha else {}
+            read_only = repo_memory.why_read_only(pr, memory_settings["read_only_authors"])
+            if memory_settings["enabled"]:
+                pages, unkept = recorder.memory(repo)
+                memory = repo_memory.Memory(pages, repo_memory.own_files(rol_files), read_only=read_only or unkept)
+                log(f"{repo} pr #{number}: memory: {len(pages)} page(s), {len(memory.own.pages)} of the repository's own"
+                    + (f", {repo_memory.LEAD_FILE}" if memory.own.lead else "")
+                    + (f"; read only: {memory.read_only}" if memory.read_only else ""))
+                for left_out in memory.own.notes:
+                    log(f"{repo} pr #{number}: {left_out}")
             by_id = {str(agent["id"]): agent for agent in agents}
+            configured_ids = frozenset(by_id)
+            # Beside the configured reviewers: the repository's own, and those the orchestrator makes or
+            # registered in earlier reviews (made_reviewers.py). To the rest of this function they are
+            # reviewers like the others, on the attempt's model and never required.
+            taken = {str(agent.get("id")) for agent in config.get("agents") or []} | set(by_id)
+            own_reviewers, unused = made_reviewers.own_reviewers(rol_files, taken)
+            for left_out in unused:
+                log(f"{repo} pr #{number}: {left_out}")
+
+            def add_reviewer(reviewer: made_reviewers.Reviewer) -> None:
+                agent_settings[reviewer.id] = {"required": False, "prompt": None, "model": None}
+                prompt_kwargs[reviewer.id] = {"prompt_text": reviewer.instructions}
+                by_id[reviewer.id] = {"id": reviewer.id, "focus": reviewer.subject}
+
+            roster = made_reviewers.Roster(
+                recorder.kept_reviewers(repo), own_reviewers, taken, read_only=read_only or ("" if recorder.has_store else "there is no store to keep it in"),
+                on_made=add_reviewer) if lead_settings["make_reviewers"] else None
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
                 if visual_meta:
@@ -8159,9 +8233,12 @@ def review_pr(
             prompt_kwargs = {
                 agent_id: {"prompt_text": text} for agent_id, text in prompt_texts.items() if text is not None
             }
+            for reviewer in roster.reviewers if roster else own_reviewers:
+                add_reviewer(reviewer)
             lead_instructions = orchestrator_instructions(lead_settings, config_path.parent)
+            # The repository's own note to the orchestrator is an instruction like the rules; its memory is not.
             instructions_key = review_instructions_key(
-                {**prompt_texts, orchestrator.ID: lead_instructions}, repository_rules, review_language)
+                {**prompt_texts, orchestrator.ID: lead_instructions + (memory.own.lead if memory else "")}, repository_rules, review_language)
             lifecycle = finding_lifecycle_settings(config)
             answered_kwargs: dict[str, Any] = {}  # filled below, before anyone is called
 
@@ -8218,7 +8295,9 @@ def review_pr(
                             review_scope.is_secret_path(str(item.get(key))) for key in ("filename", "previous_filename")))
             session = review_session.ReviewSession(
                 change,
-                [{"id": agent_id, "about": reviewer_subject(agent, prompt_texts.get(agent_id))} for agent_id, agent in by_id.items()],
+                [{"id": agent_id, "about": reviewer_subject(by_id[agent_id], prompt_texts.get(agent_id))}
+                 for agent_id in by_id if agent_id in configured_ids]
+                + [{"id": reviewer.id, "about": reviewer.about()} for reviewer in (roster.reviewers if roster else own_reviewers)],
                 call_reviewer,
                 in_review=in_review,
                 outside={path: review_scope.REASON_TEXT.get(reason, reason) for path, reason in scope.excluded},
@@ -8235,6 +8314,8 @@ def review_pr(
                 timeline=timeline,
                 size=diff_size,
                 usual=usual_time,
+                memory=memory,
+                roster=roster,
             )
             for run in session.runs:
                 show_run(run)
@@ -8369,7 +8450,8 @@ def review_pr(
                     session, config, config_path.parent, source_dir, repo, pr,
                     with_language(orchestrator.render_prompt(
                         repo, pr, lead_instructions, effort=str(lead_ladder.get("effort") or ""),
-                        repository_rules=repository_rules, required=required_ids, **answered_kwargs, **scope_kwargs,
+                        repository_rules=repository_rules, required=required_ids, memory=memory.block() if memory else "",
+                        **answered_kwargs, **scope_kwargs,
                     ), review_language),
                     lead_settings, artifact_root=run_dir, policy=lead_ladder,
                 )
@@ -8578,9 +8660,11 @@ def review_pr(
                     allowed=allowed_lines,
                     diff_anchors=diff_anchors,
                 ),
+                # A reviewer of this repository only may look for something else the next time under the
+                # same name: that it raised nothing again does not show that its earlier finding is fixed.
                 succeeded=frozenset(
                     str(result.get("agent")) for result in successful_agents if result.get("reused") is not True
-                ),
+                ) - ({str(agent_id) for agent_id in by_id} - configured_ids),
                 # Only files under review whose diff is GitHub's: a rename in the clone also counts its old
                 # name as read, and a model may open files the review leaves out.
                 seen={agent: read & ({str(item.get("filename")) for item in scope.reviewed} - differing)
@@ -8666,6 +8750,7 @@ def review_pr(
                 invoked=[*session.results(), lead_result],
                 summary_ran=bool(config.get("executive_summary", {}).get("enabled", False)),
                 time_account=time_account(), time_explained=session.explained,
+                kept=memory.edits if memory else [], roster=roster,
             )
 
             if dry_run:
@@ -8803,6 +8888,11 @@ def review_pr(
                 total_agents=len(called),
                 llm=attempt_llm(),
             )
+            if roster:
+                kept_ids = {item.id for item in roster.reviewers if item.origin == made_reviewers.KEPT}
+                recorder.register(repo, number, roster.edits(), made_reviewers.MAX_KEPT, sorted(kept_ids & set(called)))
+            if memory:
+                recorder.remember(repo, number, [dataclasses.asdict(edit) for edit in memory.edits], repo_memory.MAX_PAGES)
             if verdict_failures:
                 required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
             else:

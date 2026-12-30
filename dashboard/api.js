@@ -98,6 +98,32 @@ export class ApiClient {
     return this.request('/api/contributor/code', { method: 'POST', body: { github_login: githubLogin }, csrf: true });
   }
 
+  /** What the orchestrator keeps about each repository (memory.js). */
+  memoryRepositories() {
+    return this.request('/api/memory', { method: 'GET' });
+  }
+
+  memory(repo, rest = '', options = { method: 'GET' }) {
+    const path = [...repo.split('/'), ...(rest ? rest.split('/') : [])].map(encodeURIComponent).join('/');
+    return this.request(`/api/memory/${path}`, options);
+  }
+
+  putMemoryPage(repo, page, body) {
+    return this.memory(repo, `pages/${page}`, { method: 'PUT', body, csrf: true });
+  }
+
+  deleteMemoryPage(repo, page) {
+    return this.memory(repo, `pages/${page}`, { method: 'DELETE', csrf: true });
+  }
+
+  switchReviewer(repo, id, enabled) {
+    return this.memory(repo, `reviewers/${id}`, { method: 'PUT', body: { enabled }, csrf: true });
+  }
+
+  deleteReviewer(repo, id) {
+    return this.memory(repo, `reviewers/${id}`, { method: 'DELETE', csrf: true });
+  }
+
   /** Your own accounts and, for an admin, everybody (notifications.js). */
   notifications() {
     return this.request('/api/notifications', { method: 'GET' });
