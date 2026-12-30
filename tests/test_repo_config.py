@@ -529,12 +529,9 @@ class RepositoryFileTest(unittest.TestCase):
             self.assertEqual((None, ""), svc.read_repository_config(self._client(), "a" * 40))
 
     def test_a_body_cut_short_is_a_passing_failure(self) -> None:
-        def urlopen(request, timeout=None):
-            response = _Response(b'{"exclude')
-            response.headers = {"Content-Length": "40"}
-            return response
-
-        with mock.patch.object(svc.urllib.request, "urlopen", urlopen), mock.patch.object(svc.time, "sleep"):
+        response = _Response(b'{"exclude')
+        response.headers = {"Content-Length": "40"}
+        with mock.patch.object(svc.urllib.request, "urlopen", lambda request, timeout=None: response):
             with self.assertRaisesRegex(svc.ServiceError, "cut short") as caught:
                 self._client().repository_file(".github/rol.config", "abc")
         self.assertTrue(caught.exception.transport_error)

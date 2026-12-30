@@ -921,7 +921,7 @@ def review_repositories(config: dict[str, Any], store: Any, logged: dict[str, st
 
 def run_command(
     args: list[str],
-    timeout: int,
+    timeout: float,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -2166,9 +2166,10 @@ class GitHubClient:
                 me = self.request("GET", "user")
             except ServiceError as exc:
                 status = getattr(exc, "status_code", None)
-                if status == 429 or (status == 403 and "rate limit" in str(exc).lower()):
-                    # Refused for the rate limit: raised and not remembered, so the
-                    # caller backs off and the next call asks again.
+                if (status == 429 or (status == 403 and "rate limit" in str(exc).lower())
+                        or getattr(exc, "transport_error", False)):
+                    # Refused for the rate limit, or no answer: raised and not remembered, so
+                    # the caller backs off and the next call asks again.
                     raise
                 self._bot_login = ""
                 return self._bot_login
@@ -2185,22 +2186,7 @@ class GitHubClient:
             raise ServiceError(f"gh auth token failed: {detail}")
         return proc.stdout.strip()
 
-    def request(self, method: str, endpoint: str, body: Any | None = None, **options: Any) -> Any:
-        """One GitHub API call (_request's options). A GET that the network broke is sent again, twice.
-
-        Only a GET: anything else may have been done although its answer was
-        lost. Nor one with a ``deadline``, whose caller counts its requests.
-        """
-        for pause in TRANSPORT_RETRY_PAUSES:
-            try:
-                return self._request(method, endpoint, body, **options)
-            except ServiceError as exc:
-                if method != "GET" or options.get("deadline") is not None or not getattr(exc, "transport_error", False):
-                    raise
-            time.sleep(pause)
-        return self._request(method, endpoint, body, **options)
-
-    def _request(
+    def request(
         self,
         method: str,
         endpoint: str,
@@ -2317,7 +2303,11 @@ class GitHubClient:
                         # Revoked installation token: mint anew next time. The
                         # failed request is not retried (no double POST).
                         drop_github_app_token(self.github_app, token)
-                    detail = exc.read().decode("utf-8", errors="replace")
+                    try:
+                        detail = exc.read().decode("utf-8", errors="replace")
+                    except (OSError, http.client.HTTPException) as cut:
+                        # The status came, and it is what decides whether a POST may have been applied.
+                        detail = f"(its body broke off: {type(cut).__name__})"
                     # Carry the status/transport shape on the error: whether a
                     # failed POST may still have been applied server-side is not
                     # recoverable from the message text alone.
@@ -3158,22 +3148,47 @@ def app_git_auth_env(token: str, base: dict[str, str] | None = None) -> dict[str
 TRANSPORT_RETRY_PAUSES = (1.0, 5.0)
 
 
-def run_network_command(args: list[str], timeout: int, env: dict[str, str] | None, target: Path | None = None) -> Any:
-    """``run_command`` for a clone or a fetch, run again when it fails: at most ``timeout`` seconds in all.
+def read_again(read: Callable[[], Any]) -> Any:
+    """``read()``, made again after each of TRANSPORT_RETRY_PAUSES when the network broke it.
+
+    For the reads a whole attempt hangs on, not for every GET: the watcher's are
+    made again with its next round, the dashboard's are counted, and what follows
+    an approval must not wait.
+    """
+    for pause in TRANSPORT_RETRY_PAUSES:
+        try:
+            return read()
+        except ServiceError as exc:
+            if not getattr(exc, "transport_error", False):
+                raise
+            log(f"{exc}; trying again in {pause:.0f}s")
+        time.sleep(pause)
+    return read()
+
+
+def run_network_command(
+    what: str, args: list[str], timeout: int, env: dict[str, str] | None, target: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """``run_command`` for a clone or a fetch, run again when it fails: ``timeout`` seconds in all.
 
     ``target`` is the directory a clone creates: what a failed one left is
     removed before the next, which refuses a directory that is not empty.
     """
     ends = time.monotonic() + timeout
-    for pause in (*TRANSPORT_RETRY_PAUSES, None):
-        done = run_command(args, timeout=max(int(ends - time.monotonic()), 1), env=env)
-        if done.returncode == 0 or pause is None or time.monotonic() + pause >= ends:
-            return done
-        log(f"{' '.join(args[:3])} failed, trying again in {pause:.0f}s: {_redacted_detail(' '.join((done.stderr or done.stdout).split()))[-200:]}")
+    done = run_command(args, timeout=timeout, env=env)
+    for pause in TRANSPORT_RETRY_PAUSES:
+        if done.returncode == 0 or time.monotonic() + pause >= ends:
+            break
+        # Not what git said: a trace the host has turned on may hold a proxy's password.
+        log(f"{what} failed (exit {done.returncode}), trying again in {pause:.0f}s")
         time.sleep(pause)
         if target is not None and target.exists():
             _remove_tree(target)
-    raise AssertionError("unreachable")
+        left = ends - time.monotonic()
+        if left <= 0:
+            break
+        done = run_command(args, timeout=left, env=env)
+    return done
 
 
 def clone_pr_source(
@@ -3189,12 +3204,14 @@ def clone_pr_source(
     """Clone ``repo`` and check out the PR head; ``env`` (``app_git_auth_env``) carries
     the App's credential to the network steps, None keeps the host's gh login."""
     clone = run_network_command(
-        [gh_bin, "repo", "clone", repo, str(run_dir), "--", "--no-checkout"], timeout, env, target=run_dir)
+        f"cloning {repo} for pr #{pr_number}", [gh_bin, "repo", "clone", repo, str(run_dir), "--", "--no-checkout"], timeout, env, target=run_dir)
     if clone.returncode != 0:
         detail = (clone.stderr or clone.stdout).strip()
         raise ServiceError(f"failed to clone {repo}: {detail}")
 
-    fetch = run_network_command(["git", "-C", str(run_dir), "fetch", "origin", f"refs/pull/{pr_number}/head"], timeout, env)
+    fetch = run_network_command(
+        f"fetching the head of {repo} pr #{pr_number}",
+        ["git", "-C", str(run_dir), "fetch", "origin", f"refs/pull/{pr_number}/head"], timeout, env)
     if fetch.returncode != 0:
         detail = (fetch.stderr or fetch.stdout).strip()
         raise ServiceError(f"failed to fetch PR #{pr_number} source: {detail}")
@@ -3233,7 +3250,8 @@ def clone_pr_source(
     if base_sha:
         has_base = run_command(["git", "-C", str(run_dir), "cat-file", "-e", f"{base_sha}^{{commit}}"], timeout=30)
         if has_base.returncode != 0:
-            base_fetch = run_network_command(["git", "-C", str(run_dir), "fetch", "origin", base_sha], timeout, env)
+            base_fetch = run_network_command(
+                f"fetching the base of {repo} pr #{pr_number}", ["git", "-C", str(run_dir), "fetch", "origin", base_sha], timeout, env)
             if base_fetch.returncode != 0:
                 detail = (base_fetch.stderr or base_fetch.stdout).strip()
                 raise ServiceError(f"failed to fetch PR #{pr_number} base {base_sha}: {detail}")
@@ -3841,9 +3859,9 @@ def list_files_of_base(client: Any, pr: dict[str, Any], number: Any) -> tuple[li
     named, head = pr.get("base") or {}, (pr.get("head") or {}).get("sha")
     base = str(named.get("sha") or "")
     for _ in range(MAX_LISTINGS):
-        listed = client.list_files(number)
+        listed = read_again(lambda: client.list_files(number))
         try:
-            current = client.get_pr(number)
+            current = read_again(lambda: client.get_pr(number))
             now = current.get("base") or {}
         except Exception as exc:  # noqa: BLE001 - see above
             log(f"{client.repo} pr #{number}: the base commit could not be read again: {exc}")
@@ -8600,10 +8618,6 @@ def review_pr(
                 if isinstance(posted, dict):
                     review_url = str(posted.get("html_url", "") or "")
             except ServiceError as exc:
-                # Surface the failure on the live progress comment so it does not
-                # stay stuck at "Posting PR review", then let run_once isolate it.
-                progress("Failed to post PR review", note=str(exc),
-                )
                 if post_outcome_is_uncertain(exc):
                     # The POST may have been applied before the error surfaced. Park the
                     # head in the ledger as UNVERIFIED so the next poll cycle cannot
@@ -8643,6 +8657,10 @@ def review_pr(
                         f"posting the review failed: {exc}",
                         stage=dashboard_execution.POSTING_REJECTED_STAGE,
                     )
+                # Surface the failure on the live progress comment so it does not stay stuck at
+                # "Posting PR review", then let run_once isolate it. After the ledger entry: a
+                # process that ends during this must not find the head unreviewed.
+                progress("Failed to post PR review", note=str(exc))
                 finish_ui_diff()
                 cleanup_review_run_dir(run_dir, config)
                 raise
