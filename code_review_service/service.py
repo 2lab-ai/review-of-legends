@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1972,6 +1973,24 @@ def _redacted_detail(text: str) -> str:
     return " ".join(text.split())[:GITHUB_APP_ERROR_DETAIL_CHARS]
 
 
+def _broken_connection(what: str, exc: BaseException) -> ServiceError:
+    """The error for a connection that broke. ``request_sent`` is False when it was never set up.
+
+    An HTTPException's own text is left out: it can be a line some proxy sent.
+    """
+    error = ServiceError(f"{what}: " + (
+        type(exc).__name__ if isinstance(exc, http.client.HTTPException) and not isinstance(exc, OSError)
+        else str(exc) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"))
+    error.transport_error = True  # type: ignore[attr-defined]
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+    # http.client resolves the name, connects, opens a proxy's tunnel and shakes hands in
+    # connect(); the request goes out after it. The class of the error does not tell.
+    error.request_sent = not any(  # type: ignore[attr-defined]
+        frame.f_code.co_name == "connect" and frame.f_globals.get("__name__") == "http.client"
+        for frame, _ in traceback.walk_tb(cause.__traceback__))
+    return error
+
+
 def _not_sent_error(message: str) -> ServiceError:
     # Raised before the caller's own GitHub request was sent (a failed mint, a
     # request that could not be built), so at posting time it is a clean
@@ -2245,6 +2264,7 @@ class GitHubClient:
                     f"GitHub API {method} {url} not sent: {type(exc).__name__}: {_redacted_detail(str(exc))}"
                 ) from None
 
+            succeeded = False
             try:
                 left = None if deadline is None else deadline - time.monotonic()
                 if left is not None and left <= 0:
@@ -2254,6 +2274,7 @@ class GitHubClient:
                     raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
                                        f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
                 with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
+                    succeeded = True
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
                     expected = str(response.headers.get("Content-Length") or "").strip()
@@ -2306,7 +2327,10 @@ class GitHubClient:
                     try:
                         detail = exc.read().decode("utf-8", errors="replace")
                     except (OSError, http.client.HTTPException) as cut:
-                        # The status came, and it is what decides whether a POST may have been applied.
+                        if method == "GET":
+                            # What a refused read means is in its body: a 404 may be a missing file or commit.
+                            raise _broken_connection(f"GitHub API GET {url} failed: {exc.code}, and its body", cut) from cut
+                        # The status decides whether a write may have been applied.
                         detail = f"(its body broke off: {type(cut).__name__})"
                     # Carry the status/transport shape on the error: whether a
                     # failed POST may still have been applied server-side is not
@@ -2317,9 +2341,8 @@ class GitHubClient:
             except (OSError, http.client.HTTPException) as exc:
                 # URLError, and what urllib lets through as it is: a connection that broke or
                 # timed out while the answer was read. GitHub may have done what it was asked.
-                detail = str(exc) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
-                error = ServiceError(f"GitHub API {method} {url} failed: {detail}")
-                error.transport_error = True  # type: ignore[attr-defined]
+                error = _broken_connection(f"GitHub API {method} {url} failed", exc)
+                error.succeeded = succeeded  # type: ignore[attr-defined]
                 raise error from exc
 
             # Parsed per call, also from the cache, so no caller shares objects.
@@ -2445,7 +2468,13 @@ class GitHubClient:
         }
         if comments:
             payload["comments"] = comments
-        return self.request("POST", f"repos/{self.repo}/pulls/{number}/reviews", payload)
+        try:
+            return self.request("POST", f"repos/{self.repo}/pulls/{number}/reviews", payload)
+        except ServiceError as exc:
+            if getattr(exc, "succeeded", False):
+                log(f"{self.repo} pr #{number}: GitHub took the review, but its answer broke off; the link to it is missing")
+                return {}
+            raise
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         """The ``data`` of a GraphQL call, or ServiceError.
@@ -3146,6 +3175,8 @@ def app_git_auth_env(token: str, base: dict[str, str] | None = None) -> dict[str
 #: Seconds before a call the network broke is made again, each once. A failed attempt of a
 #: review waits auto_retry_backoff_seconds (ten minutes), which is long for a dropped connection.
 TRANSPORT_RETRY_PAUSES = (1.0, 5.0)
+#: A clone or fetch with less time than this left is not begun again: it would only be cut off.
+MIN_RETRY_SECONDS = 60.0
 
 
 def read_again(read: Callable[[], Any]) -> Any:
@@ -3177,7 +3208,7 @@ def run_network_command(
     ends = time.monotonic() + timeout
     done = run_command(args, timeout=timeout, env=env)
     for pause in TRANSPORT_RETRY_PAUSES:
-        if done.returncode == 0 or time.monotonic() + pause >= ends:
+        if done.returncode == 0 or time.monotonic() + pause + MIN_RETRY_SECONDS > ends:
             break
         # Not what git said: a trace the host has turned on may hold a proxy's password.
         log(f"{what} failed (exit {done.returncode}), trying again in {pause:.0f}s")
@@ -3185,7 +3216,7 @@ def run_network_command(
         if target is not None and target.exists():
             _remove_tree(target)
         left = ends - time.monotonic()
-        if left <= 0:
+        if left < MIN_RETRY_SECONDS:
             break
         done = run_command(args, timeout=left, env=env)
     return done
@@ -8659,7 +8690,9 @@ def review_pr(
                     )
                 # Surface the failure on the live progress comment so it does not stay stuck at
                 # "Posting PR review", then let run_once isolate it. After the ledger entry: a
-                # process that ends during this must not find the head unreviewed.
+                # process that ends during this must not find the head unreviewed, nor leave the
+                # required check pending for good.
+                required_status("error", "review did not finish; check the dashboard")
                 progress("Failed to post PR review", note=str(exc))
                 finish_ui_diff()
                 cleanup_review_run_dir(run_dir, config)

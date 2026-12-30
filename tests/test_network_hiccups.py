@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import shutil
+import socket
 import sys
 import tempfile
 import unittest
@@ -47,6 +48,25 @@ BROKEN = (
     ("half way", lambda: Answer(breaks=http.client.IncompleteRead(b"{"))),
     ("in the handshake", lambda: urllib.error.URLError("[SSL: UNEXPECTED_EOF_WHILE_READING]")),
 )
+
+
+class Line:
+    """A socket whose other end says ``said`` to whatever it is sent."""
+
+    def __init__(self, said: bytes) -> None:
+        self.said = said
+
+    def sendall(self, data: bytes) -> None:
+        pass
+
+    def makefile(self, *args: object, **kwargs: object) -> io.BytesIO:
+        return io.BytesIO(self.said)
+
+    def setsockopt(self, *args: object) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 def client() -> svc.GitHubClient:
@@ -92,6 +112,44 @@ class RequestTest(unittest.TestCase):
                     error = self.refused("POST", urllib.error.HTTPError(
                         "https://api.github.com", code, "no", Message(), Answer(breaks=breaks)))
                     self.assertEqual((error.status_code, svc.post_outcome_is_uncertain(error)), (code, uncertain))
+
+    def test_a_refused_read_whose_text_breaks_off_is_no_answer(self) -> None:
+        """Its text tells a missing file from a missing commit, and a limit from a lost permission."""
+        for code in (403, 404):
+            with self.subTest(code):
+                broken = urllib.error.HTTPError("https://api.github.com", code, "no", Message(), Answer(breaks=http.client.IncompleteRead(b"{")))
+                error = self.refused("GET", broken)
+                self.assertEqual((error.transport_error, hasattr(error, "status_code")), (True, False))
+                patch, _ = answering([urllib.error.HTTPError("https://api.github.com", code, "no", Message(), Answer(breaks=TimeoutError()))])
+                with patch, self.assertRaises(svc.ServiceError):
+                    client().repository_file(".github/rol.config", "a" * 40)
+
+    def unsent(self, connecting: Exception, proxy: str = "") -> svc.ServiceError:
+        """The error of a POST whose connection fails in http.client itself, the way ``connecting`` says."""
+        proxies = {"https": proxy} if proxy else {}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        kwargs = {"return_value": Line(b"nonsense from http://user:secret@proxy.example\r\n")} if proxy else {"side_effect": connecting}
+        with mock.patch.object(svc.urllib.request, "urlopen", opener.open), mock.patch("socket.create_connection", **kwargs), \
+             self.assertRaises(svc.ServiceError) as caught:
+            client().request("POST", "repos/o/r/pulls/1/reviews", {})
+        return caught.exception
+
+    def test_a_post_that_never_left_is_no_unknown_outcome(self) -> None:
+        for name, error in (
+            ("no name", self.unsent(socket.gaierror(8, "nodename nor servname provided"))),
+            ("no route", self.unsent(OSError(65, "No route to host"))),
+            ("a proxy that talks nonsense", self.unsent(OSError(), proxy="http://proxy.example:3128")),
+        ):
+            with self.subTest(name):
+                self.assertEqual((error.transport_error, error.request_sent), (True, False))
+                self.assertFalse(svc.post_outcome_is_uncertain(error), "no review can be there: the commit is tried again")
+                self.assertNotIn("secret", str(error), "this text reaches the pull request")
+
+    def test_a_review_github_took_is_posted_although_the_answer_breaks_off(self) -> None:
+        patch, asked = answering([Answer(breaks=TimeoutError("timed out"))])
+        with patch, mock.patch.object(svc, "log"):
+            self.assertEqual(client().create_review(1, "a" * 40, "body", []), {})
+        self.assertEqual(len(asked), 1)
 
     def test_who_the_bot_is_is_asked_again_after_no_answer(self) -> None:
         """An empty name kept for good would make every progress update a new comment."""
@@ -140,23 +198,32 @@ class PostedOnceTest(unittest.TestCase):
         lost.transport_error = True
         client = _FakeClient()
         client.create_review = mock.Mock(side_effect=lost)
+        client.repo = "owner/repo"
         state: dict = {"reviewed": {}}
-        kept: list = []
+        saved: list = []
+        statuses: list = []
         upsert = client.upsert_issue_comment
 
         def progress(number, marker, body):
             if "Failed to post PR review" in body:
-                kept.append(dict(state["reviewed"]))
+                # What a daemon that starts again at this moment would find.
+                saved.append((svc.load_state(state_path), list(statuses)))
             return upsert(number, marker, body)
 
         client.upsert_issue_comment = progress
+        client.create_commit_status = lambda sha, state, description, url="", context="": statuses.append((context, state))
         pr = {"number": 3, "head": {"sha": "abc123456789"}, "title": "t", "body": "", "user": {"login": "x"}}
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: run_dir.mkdir(parents=True, exist_ok=True)), \
              mock.patch.object(svc, "run_agent", lambda agent, *a, **k: {"agent": agent["id"], "summary": "", "findings": []}):
+            state_path = Path(tmp) / "state.json"
+            config = _make_config(Path(tmp) / "work")
+            config["agents"][0]["required"] = True
             with self.assertRaises(svc.ServiceError):
-                svc.review_pr(client, _make_config(Path(tmp) / "work"), ROOT / "config" / "reviewer.json", pr, state)
-        self.assertTrue(kept[0]["3"]["post_outcome_unknown"], "in the ledger before anything else goes over the network")
+                svc.review_pr(client, config, ROOT / "config" / "reviewer.json", pr, state, state_path=state_path, full_state=state)
+        ((ledger, shown),) = saved
+        self.assertTrue(ledger["reviewed"]["3"]["post_outcome_unknown"], "on disk before anything else goes over the network")
+        self.assertEqual([state for context, state in shown if "required" in context][-1], "error", "and no required check waits for good")
         self.assertTrue(svc.head_already_reviewed(state, 3, "abc123456789"), "the poll loop leaves this commit alone")
 
 
@@ -169,7 +236,7 @@ class CloneTest(unittest.TestCase):
         clones: list = []
         pauses: list = []
 
-        self.allowed: list = []
+        self.allowed = []
         self.clock = 0.0
 
         def run(args, timeout, cwd=None, env=None):
@@ -213,16 +280,35 @@ class CloneTest(unittest.TestCase):
         self.assertEqual((type(error), len(clones)), (svc.ServiceError, 1))
 
     def test_all_tries_share_one_time_limit(self) -> None:
+        self.clone([1, 1, 0], timeout=200, took=40)
+        self.assertEqual(self.allowed, [200, 159.0, 114.0])
         self.clone([1, 1, 0], timeout=100, took=40)
-        self.assertEqual(self.allowed, [100, 59.0, 14.0])
+        self.assertEqual(self.allowed, [100], "one with less than a minute left would only be cut off")
+
+    def test_a_fetch_the_network_broke_is_made_again_the_same_way(self) -> None:
+        for wanted in ("refs/pull/9/head", "b" * 40):
+            fetches: list = []
+
+            def run(args, timeout, cwd=None, env=None):
+                if args[-1] == wanted:
+                    fetches.append((args, env))
+                    return mock.Mock(returncode=0 if len(fetches) == 3 else 1, stdout="", stderr="early EOF")
+                return mock.Mock(returncode=1 if "cat-file" in args else 0, stdout="abc123456789\n" if "rev-parse" in args else "", stderr="")
+
+            with self.subTest(wanted), tempfile.TemporaryDirectory() as tmp, mock.patch.object(svc, "run_command", run), \
+                 mock.patch.object(svc.time, "sleep"), mock.patch.object(svc, "log"):
+                svc.clone_pr_source("o/r", 9, "abc123456789", Path(tmp) / "src", base_sha="b" * 40, env={"GIT": "auth"})
+                self.assertEqual(len(fetches), 3)
+                self.assertEqual(fetches, [fetches[0]] * 3)
+                self.assertEqual(fetches[0][1], {"GIT": "auth"})
 
         def slow_removal(path):
             shutil.rmtree(path)
-            self.clock += 100
+            self.clock += 200
             return 0
 
         with mock.patch.object(svc, "_remove_tree", slow_removal):
-            error, clones, _ = self.clone([1, 0], timeout=100)
+            error, clones, _ = self.clone([1, 0], timeout=200)
         self.assertIn("unexpected EOF", str(error), "the error is the clone's, not that of one begun with no time left")
         self.assertEqual(len(clones), 1)
 
