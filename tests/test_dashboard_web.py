@@ -1706,14 +1706,16 @@ class RunsApiTest(AppTestCase):
         self.store.force_run(timing={
             "total": 1500.04, "queued": 480, "size": 40_000, "secret": "x", "usual": {"low": 1, "middle": 2, "high": 3, "samples": 9},
             "phases": {"reviewers": 900, "made-up": 3, "reading": float("nan")},
-            "participants": [{"name": "security", "seconds": 600, "waited": -3, "calls": {"diff": 2, "search": 3}, "model": "m"}, "?"],
+            "participants": [{"name": "security", "seconds": 600, "waited": -3, "calls": {"diff": 2, "search": 3}, "model": "m", "input_tokens": 70}, "?"],
             "explained": "Read /Users/ci/workspace/x.py", "causes": [{"who": "reviewers", "why": "Many callers."}, None],
         })
         found = client.get("/api/runs").json()["runs"][0]["timing"]
         self.assertEqual(found, {
             "total": 1500.0, "running": False, "queued": 480.0, "usual": {"low": 1.0, "middle": 2.0, "high": 3.0},
             "phases": [{"id": "reviewers", "label": "Reviewers at work", "seconds": 900.0}],
-            "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5}],
+            "participants": [{"name": "security", "seconds": 600.0, "waited": 0.0, "tools": 0.0, "others": 0.0, "model_seconds": 0.0, "calls": 5,
+                              "input_tokens": 70, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None}],
+            "cut": False,
             "explained": found["explained"], "causes": [{"who": "Reviewers at work", "why": "Many callers."}],
         })
         self.assertNotIn("/Users/ci", found["explained"])

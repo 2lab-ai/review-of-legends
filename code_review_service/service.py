@@ -240,6 +240,9 @@ DEFAULT_MAX_CONCURRENT_UPDATE_REVIEWS = 2
 # mutation plus save_state, which takes it again.
 STATE_LOCK = threading.RLock()
 
+#: Past its usual time a review says who is at work, and again after this many seconds.
+OVERDUE_NOTE_SECONDS = 180.0
+
 #: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
 RUNNING = timing.Running()
 
@@ -2512,30 +2515,33 @@ class GitHubClient:
             payload["target_url"] = target_url
         return self.request("POST", f"repos/{self.repo}/statuses/{sha}", payload)
 
-    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
+    def list_issue_comments(self, number: int, deadline: float | None = None) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
-        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True)
+        return self.request("GET", f"repos/{self.repo}/issues/{number}/comments?{query}", paginate=True, deadline=deadline)
 
-    def create_issue_comment(self, number: int, body: str) -> Any:
-        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
+    def create_issue_comment(self, number: int, body: str, deadline: float | None = None) -> Any:
+        return self.request("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body}, deadline=deadline)
 
-    def update_issue_comment(self, comment_id: int, body: str) -> Any:
-        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
+    def update_issue_comment(self, comment_id: int, body: str, deadline: float | None = None) -> Any:
+        return self.request("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body}, deadline=deadline)
 
-    def upsert_issue_comment(self, number: int, marker: str, body: str) -> Any:
+    def upsert_issue_comment(self, number: int, marker: str, body: str, deadline: float | None = None) -> Any:
+        """Edit the comment that starts with ``marker``, or post one. ``deadline``: as in ``request``, for all of it."""
         # Only update an existing marker comment if it was authored by the
         # same identity the daemon uses to post. A different PR participant
-        # who copy-pasted the marker text must not be edited.
+        # who copy-pasted the marker text must not be edited; nor a reply of ours
+        # that quotes it, so it counts at the start only.
         bot_login = self.bot_login()
-        for comment in self.list_issue_comments(number):
-            if marker not in str(comment.get("body", "")):
+        limit: dict[str, Any] = {} if deadline is None else {"deadline": deadline}
+        for comment in self.list_issue_comments(number, **limit):
+            if not str(comment.get("body", "")).lstrip().startswith(marker):
                 continue
             user = comment.get("user") or {}
             author = str(user.get("login", "") or "")
             if not bot_login or author != bot_login:
                 continue
-            return self.update_issue_comment(int(comment["id"]), body)
-        return self.create_issue_comment(number, body)
+            return self.update_issue_comment(int(comment["id"]), body, **limit)
+        return self.create_issue_comment(number, body, **limit)
 
     # Every PR comment of the repository updated since a time: what the
     # scheduler reads for @review-of-legends commands (mentions.py), oldest
@@ -4956,7 +4962,6 @@ def run_orchestrator(
         )
     finally:
         session.disconnect(tools)
-        session.settle()
     result: dict[str, Any] = {"agent": orchestrator.ID, "summary": "", "findings": [], "llm": run.llm}
     if session.report is None:
         why = run.failure or "it ended without an accepted report"
@@ -5756,7 +5761,7 @@ def build_review_body(
         # Shown above the lists, but it takes only what they leave: a body that is nearly full
         # loses the table of participants first, then the whole of it.
         told: list[str] = []
-        for part in (timing.section(time_account, time_explained or timing.Explanation(), plain_report_text),
+        for part in (timing.section(time_account, time_explained or timing.Explanation(), inert_text),
                      timing.everybody(time_account)):
             size = sum(len(line) + 1 for line in part) + 1
             if size > budget[0]:
@@ -5766,6 +5771,11 @@ def build_review_body(
         lines[time_at:time_at] = [*told, ""] if told else []
     lines.append(footer)
     return "\n".join(lines)
+
+
+def inert_text(text: str) -> str:
+    """``plain_report_text`` in which a handle notifies nobody and an address is no link."""
+    return plain_report_text(text).replace("@", "@\u200b").replace("://", ":\u200b//")
 
 
 def code_span(text: str) -> str:
@@ -7877,8 +7887,78 @@ def review_pr(
     # repository rules, the outline stage, posting, a crash — turns it into error
     # in the finally below, so a re-run of a head never keeps an earlier success.
     required_status("pending", f"required reviewers running: {', '.join(required_ids)}")
-    # The live comment says that this attempt waits or runs until something below says how it ended.
-    comment_open = not dry_run and progress_comment_enabled(config)
+    session: review_session.ReviewSession | None = None
+    usual_time: timing.Range | None = None
+    diff_size: int | None = None
+    # The orchestrator first; a reviewer gets its row when it is called.
+    progress_entries: dict[str, dict[str, Any]] = {orchestrator.ID: {
+        "agent": orchestrator.ID, "focus": "Chooses the reviewers, checks what they say, writes the report",
+        "status": "queued", "summary": "—",
+    }}
+    summary_meta: dict[str, Any] = {}
+    visual_meta: dict[str, Any] = {}
+    progress_lock = threading.Lock()  # the reviewers' threads, this one and the overdue one all write the comment
+    shown = {"phase": "", "note": ""}
+    alone: dict[str, float] = {}  # who works while no reviewer does, and since when
+    ended = threading.Event()  # nothing writes the comment any more
+
+    def progress(phase: str, note: str = "", over: bool = False) -> None:
+        """Bring the live comment up to date; ``over``: the attempt has ended, posted or not."""
+        with progress_lock:
+            shown.update(phase=phase, note=note)
+            if over:
+                ended.set()
+                recorder.open_comment = None
+            show_progress(phase, note, over)
+
+    def show_progress(phase: str, note: str, over: bool) -> None:
+        now = dt.datetime.now(dt.timezone.utc)
+        # The orchestrator waits for the reviewers it called: it is at work only without them.
+        working = (session.at_work() if session is not None else []) or [
+            (name, time.monotonic() - since) for name, since in list(alone.items())]
+        try_update_progress_comment(
+            client,
+            config,
+            pr,
+            str(head_sha),
+            dict(progress_entries),
+            phase,
+            started_at,
+            dry_run,
+            note=note,
+            policy=policy,
+            summary_meta=summary_meta or None,
+            visual_meta=visual_meta or None,
+            schedule=timing.schedule_lines(
+                progress_language, started_at, usual_time, now, time_zone, finished=over, working=working,
+                sized=diff_size is not None),
+        )
+
+    def still_running(first: float) -> None:
+        """Past the usual time (``first`` seconds from now) say who is at work, and again while the attempt lasts."""
+        wait = first
+        while not ended.wait(wait):
+            wait = OVERDUE_NOTE_SECONDS
+            try:
+                with progress_lock:
+                    if not ended.is_set():
+                        show_progress(shown["phase"], shown["note"], False)
+            except Exception as exc:  # noqa: BLE001 - only a comment
+                log(f"{client.repo} pr #{number}: WARNING updating the overdue progress comment failed: {exc}")
+
+    def time_account() -> dict[str, Any]:
+        """The measured record of this attempt as it stands."""
+        if session is None:
+            return timing.record(timeline, [], size=diff_size, expected=usual_time)
+        return {
+            **session.measured(),
+            "explained": session.explained.text,
+            "causes": [{"who": who, "why": why} for who, why in session.explained.causes],
+        }
+
+    if not dry_run and progress_comment_enabled(config):
+        # It says that this attempt waits or runs until something below says how it ended (say_broken_off).
+        recorder.open_comment = progress_language
     try:
         # ``ladder`` is what every runner argv receives; ``policy`` is what the PR
         # and the attempt publish, and it is withheld unless every argv runs it.
@@ -7890,6 +7970,7 @@ def review_pr(
             policy = None
         recorder.stage("fetching", llm=llm_record(policy, []))
 
+        progress("Fetching the change")
         log(f"{client.repo} pr #{number}: fetching changed files")
         base_sha = str((pr.get("base") or {}).get("sha") or "")
         try:
@@ -7934,6 +8015,11 @@ def review_pr(
                 if required_ids:  # said again with the time, where the merge box shows it
                     done = timing.period(*usual_time.ends(started_at), time_zone)
                     required_status("pending", f"required reviewers running: {', '.join(required_ids)}; done about {done}")
+                progress("Fetching the change")
+                if recorder.open_comment is not None:
+                    threading.Thread(target=still_running, args=(max(usual_time.high - timeline.total(), 0.0) + 1,), daemon=True,
+                                     name=f"overdue-{number}").start()
+            recorder.timing(time_account())  # so far: the dashboard shows when it should be done
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue
@@ -7998,8 +8084,6 @@ def review_pr(
         # review, a quorum failure, an exception in any stage — the clone is removed
         # on the way out; only the small review artifacts stay behind.
         ui_diff_job: ui_diff.Job | None = None
-        session: review_session.ReviewSession | None = None
-        overdue: threading.Timer | None = None
 
         def finish_ui_diff() -> None:
             """Join the UI diff (if one runs) and put its section on the outline comment.
@@ -8038,64 +8122,7 @@ def review_pr(
 
         try:
             repository_rules = load_repository_rules(source_dir, trusted_ref=base_sha)
-            # The orchestrator first; a reviewer gets its row when it is called.
-            progress_entries: dict[str, dict[str, Any]] = {orchestrator.ID: {
-                "agent": orchestrator.ID, "focus": "Chooses the reviewers, checks what they say, writes the report",
-                "status": "queued", "summary": "—",
-            }}
             by_id = {str(agent["id"]): agent for agent in agents}
-            summary_meta: dict[str, Any] = {}
-            visual_meta: dict[str, Any] = {}
-
-            progress_lock = threading.Lock()  # the reviewers' threads, this one and the timer below all write it
-            shown = {"phase": "", "note": ""}
-            alone: dict[str, float] = {}  # who works while no reviewer does, and since when
-
-            def progress(phase: str, note: str = "", over: bool = False) -> None:
-                """Bring the live comment up to date; ``over``: the attempt has ended, posted or not."""
-                nonlocal comment_open
-                with progress_lock:
-                    shown.update(phase=phase, note=note)
-                    if over:
-                        overdue.cancel()
-                        comment_open = False
-                    show_progress(phase, note, over)
-
-            def show_progress(phase: str, note: str, over: bool) -> None:
-                now = dt.datetime.now(dt.timezone.utc)
-                # The orchestrator waits for the reviewers it called: it is at work only without them.
-                working = (session.at_work() if session is not None else []) or [
-                    (name, time.monotonic() - since) for name, since in list(alone.items())]
-                try_update_progress_comment(
-                    client,
-                    config,
-                    pr,
-                    str(head_sha),
-                    dict(progress_entries),
-                    phase,
-                    started_at,
-                    dry_run,
-                    note=note,
-                    policy=policy,
-                    summary_meta=summary_meta or None,
-                    visual_meta=visual_meta or None,
-                    schedule=timing.schedule_lines(
-                        progress_language, started_at, usual_time, now, time_zone, finished=over, working=working),
-                )
-
-            def still_running() -> None:
-                """The usual time is over and nothing else may write the comment for a while: say who is still at work."""
-                try:
-                    with progress_lock:
-                        if not overdue.finished.is_set():
-                            show_progress(shown["phase"], shown["note"], False)
-                except Exception as exc:  # noqa: BLE001 - on a timer's thread, and only a comment
-                    log(f"{repo} pr #{number}: WARNING updating the overdue progress comment failed: {exc}")
-
-            overdue = threading.Timer(
-                max(usual_time.high - timeline.total(), 0) + 1 if usual_time else threading.TIMEOUT_MAX, still_running)
-            overdue.daemon = True
-
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
                 if visual_meta:
@@ -8191,20 +8218,6 @@ def review_pr(
             )
             for run in session.runs:
                 show_run(run)
-            if usual_time:
-                overdue.start()
-
-            def time_account() -> dict[str, Any]:
-                """The measured record of this attempt, with the runs beside the session."""
-                summary = timing.of_run("executive-summary", summary_meta)
-                return {
-                    **session.measured([summary] if summary else []),
-                    "explained": session.explained.text,
-                    "causes": [{"who": who, "why": why} for who, why in session.explained.causes],
-                }
-
-            recorder.timing(time_account())  # so far: the dashboard shows when it should be done
-
             # The visual outline runs before the reviewers so whoever opens the PR sees
             # the shape of the change first. Everything here is best effort: no failure
             # of it may cost the review.
@@ -8594,6 +8607,7 @@ def review_pr(
             # posted review header (built below) carries them too.
             if config.get("executive_summary", {}).get("enabled", False):
                 alone["executive-summary"] = time.monotonic()
+                session.beside_began("executive-summary")
                 agent_summary = run_executive_summary_agent(
                     config,
                     config_path.parent,
@@ -8611,6 +8625,7 @@ def review_pr(
                     **({"left_out": report.left} if report.left else {}),
                     **language_kwargs,
                 )
+                session.beside_ended("executive-summary", summary_meta)
                 alone.pop("executive-summary", None)
                 summary_body = build_executive_summary_body(
                     config, client, pr, files, results, findings + unposted, agent_summary
@@ -8672,7 +8687,7 @@ def review_pr(
             # the durable posting intent a crash could not be told apart from a clean
             # failure, so the recorder refuses and the POST does not happen.
             recorder.stage("posting", required=True)
-            comment_open = False  # from here on "no review was posted" may be untrue
+            recorder.open_comment = None  # from here on "no review was posted" may be untrue
             review_url = ""
             try:
                 try:
@@ -8865,10 +8880,7 @@ def review_pr(
                 # the UI diff below is joined (minutes); the outer finally then
                 # finds nothing open.
                 required_status("error", "review did not finish; check the dashboard")
-            if overdue is not None:
-                overdue.cancel()
-                with progress_lock:  # its last write may be on the way: nothing of this attempt is written after it
-                    pass
+            ended.set()  # the joins below may take minutes in which nobody works on the review
             if session is not None:
                 session.close()
             finish_ui_diff()
@@ -8878,15 +8890,39 @@ def review_pr(
         if status_open:
             # The review POST may even have landed (outcome unknown), so no "retry" advice.
             required_status("error", "review did not finish; check the dashboard")
-        if comment_open:
-            page = required_status_target(config, recorder.run_id, pr)
-            lines = timing.broken_lines(
-                progress_language, str(head_sha)[:12], auto_retry_limits(config)[0], page if "/#run/" in page else "")
-            marker = config.get("progress_marker", PROGRESS_MARKER)
-            try:
-                client.upsert_issue_comment(number, marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
-            except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt is on its way up
-                log(f"{client.repo} pr #{number}: WARNING saying that the attempt broke off failed: {exc}")
+        ended.set()
+        with progress_lock:  # a last write may be on its way: nothing of this attempt is written after this
+            pass
+        if timeline.running:  # it raised: what was measured until then is all there will be
+            timeline.stop()
+            recorder.timing(time_account())
+
+
+def say_broken_off(
+    client: Any, config: dict[str, Any], pr: Any, recorder: dashboard_execution.DashboardRecorder | None,
+    failure: dict[str, Any] | None = None, known: bool = False,
+) -> None:
+    """The attempt raised: its live comment must not say that it waits or runs. Never raises.
+
+    ``failure`` is the commit's entry in the ledger of failed attempts; with
+    ``known`` it decides what is said about another automatic one.
+    """
+    language = getattr(recorder, "open_comment", None)
+    if language is None or not isinstance(pr, dict):
+        return
+    recorder.open_comment = None
+    again: str | None = None
+    if known:
+        resume = next_auto_retry_at(config, failure) if failure else None
+        again = "" if resume is None else timing.clock(resume, timing.zone(config.get("display_time_zone")), day=True)
+    page = required_status_target(config, recorder.run_id, pr)
+    marker = config.get("progress_marker", PROGRESS_MARKER)
+    lines = timing.broken_lines(
+        language, str((pr.get("head") or {}).get("sha") or "")[:12], again, page if "/#run/" in page else "")
+    try:
+        client.upsert_issue_comment(int(pr["number"]), marker, "\n".join([marker, "", "## Auto Review Interrupted", "", *lines]))
+    except Exception as exc:  # noqa: BLE001 - only a comment; what stopped the attempt matters more
+        log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
 
 
 def run_once(args: argparse.Namespace) -> int:
@@ -9137,27 +9173,29 @@ def record_baseline(
 
 def count_raised_review(
     state: dict[str, Any], state_path: Path, repository: str, pr: Any, dry_run: bool = False
-) -> None:
+) -> dict[str, Any] | None:
     """A review that raised (clone, diff fetch, GitHub API) counts toward the
     head's automatic retry limit too, as stage "error"; otherwise it would be
     re-run every cycle. A head already in the ledger (posted, or parked as an
-    unverified POST) is never retried, so it is not counted."""
+    unverified POST) is never retried, so it is not counted. The entry, None
+    when nothing was counted."""
     if dry_run or not isinstance(pr, dict):
-        return
+        return None
     head = str((pr.get("head") or {}).get("sha") or "")
     try:
         number = int(pr.get("number"))
     except (TypeError, ValueError):
-        return
+        return None
     with STATE_LOCK:
         repository_state = repo_state(state, repository)
         if not head or head_already_reviewed(repository_state, number, head):
-            return
-        record_review_failure(repository_state, number, head, "error")
+            return None
+        entry = record_review_failure(repository_state, number, head, "error")
         try:
             save_state(state_path, state)
         except OSError as exc:
             log(f"{repository} pr #{number}: WARNING state save after a raised review failed: {exc}")
+        return dict(entry)
 
 
 def run_poll_review(
@@ -9204,13 +9242,13 @@ def run_poll_review(
         # here, otherwise it stays "running" until the next daemon restart. A
         # no-op once the attempt is already terminal.
         recorder.failed(f"review raised: {exc}")
-        count_raised_review(state, state_path, repository, pr, dry_run=dry_run)
+        say_broken_off(client, config, pr, recorder, count_raised_review(state, state_path, repository, pr, dry_run=dry_run), known=True)
         return False
     except Exception as exc:  # noqa: BLE001 - isolate per-PR failures
         pr_number = pr.get("number") if isinstance(pr, dict) else "?"
         log(f"{repository} pr #{pr_number}: skipped due to unexpected error: {exc}")
         recorder.failed(f"review raised: {exc}")
-        count_raised_review(state, state_path, repository, pr, dry_run=dry_run)
+        say_broken_off(client, config, pr, recorder, count_raised_review(state, state_path, repository, pr, dry_run=dry_run), known=True)
         return False
     return True
 

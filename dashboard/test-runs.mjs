@@ -36,6 +36,8 @@ import {
   retryChoices,
   retryPanelState,
   retryScopeLabel,
+  applyEventsSince,
+  lastEventId,
   runChangeFromEvent,
   runIdsWithActiveRetry,
   upsertRun,
@@ -247,6 +249,20 @@ describe('events applied to runs', () => {
       id: 14, kind: 'run_updated', run_id: 'run-1', created_at: '2026-09-11T08:06:00+00:00', payload: { status: 'running', timing },
     });
     assert.deepEqual(change.patch.timing, timing);
+  });
+
+  it('does not let a read that began before an event undo it', () => {
+    const event = (id, payload, run = 'run-1') => ({ id, kind: 'run_updated', run_id: run, created_at: '2026-09-11T08:06:00+00:00', payload });
+    const before = [event(20, { status: 'running', timing: { total: 3, running: true } })];
+    const seen = lastEventId(before);
+    assert.equal(seen, 20);
+    const buffer = [...before, event(21, { status: 'running', timing: { total: 900, running: false } }), event(22, { status: 'failed' }, 'run-2')];
+    const answered = { id: 'run-1', status: 'running', title: 't', timing: { total: 3, running: true } };
+    const row = applyEventsSince(answered, buffer, seen);
+    assert.deepEqual([row.timing.total, row.status, row.title], [900, 'running', 't']);
+    assert.equal(applyEventsSince(answered, before, seen), answered);
+    assert.equal(applyEventsSince(null, buffer, 0), null);
+    assert.equal(lastEventId([]), 0);
   });
 
   it('carries the kept agent ids on run_updated so the retry buttons switch live', () => {

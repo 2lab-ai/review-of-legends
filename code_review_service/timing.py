@@ -132,6 +132,11 @@ class Meter:
         self._model = ""
         self._attempts = 1
 
+    def waits(self) -> None:
+        """For a slot, from now."""
+        with self._lock:
+            self._asked = self._clock()
+
     def began(self) -> None:
         with self._lock:
             self._began = self._clock()
@@ -190,16 +195,6 @@ class Meter:
                 "attempts": self._attempts,
                 **self._usage,
             }
-
-
-def of_run(name: str, llm: Any) -> Optional[Dict[str, Any]]:
-    """The record of a run that used no meter (the outline, the summary), from the runner's own; None without one."""
-    seconds = llm.get("elapsed_seconds") if isinstance(llm, dict) else None
-    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
-        return None
-    meter = Meter(name, lambda: 0.0)
-    meter.closed(llm)
-    return {**meter.record(), "seconds": _round(seconds), "model_seconds": _round(seconds)}
 
 
 def _is_model(name: Any) -> bool:
@@ -571,10 +566,10 @@ _WORDS = {
         "unknown": "예상 완료 시각은 아직 말할 수 없습니다. 참고할 지난 리뷰가 부족합니다.",
         "late": "평소보다 오래 걸리고 있습니다.", "working": "지금 일하는 중: {names}.", "since": "{name} ({span}째)",
         "queued": "대기 중", "place": "앞에 {ahead}건이 기다리고 있습니다", "next": "다음 차례입니다", "running": "지금 {running}건을 리뷰하고 있습니다",
-        "start": "예상 시작", "about": "{time}쯤", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다.",
-        "draft": "이 PR은 다시 초안이 되어 대기열에서 빠졌습니다. 리뷰 준비가 되면 다시 들어갑니다.",
+        "start": "예상 시작", "about": "{time}쯤", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다. 초안으로 바꾸면 대기열에서 빠집니다.",
         "broken": "커밋 `{head}`의 리뷰가 끝나기 전에 중단되었습니다. 게시된 리뷰는 없습니다.",
-        "again": "자동으로 다시 시도합니다(커밋당 최대 {attempts}번). 새로 push하면 바로 리뷰합니다.",
+        "again": "{time} 이후에 자동으로 다시 시도합니다. 새 커밋을 올리면 바로 리뷰합니다.",
+        "stopped": "이 커밋은 더 이상 자동으로 다시 시도하지 않습니다. 새 커밋을 올리면 리뷰합니다.",
         "why": "원인은 대시보드에 있습니다",
     },
     "en": {
@@ -583,10 +578,10 @@ _WORDS = {
         "unknown": "When it will finish cannot be said yet: there are too few past reviews to go by.",
         "late": "This is taking longer than usual.", "working": "At work now: {names}.", "since": "{name} (for {span})",
         "queued": "Queued", "place": "{ahead} ahead of this one", "next": "this one is next", "running": "{running} under review now",
-        "start": "Expected to start", "about": "about {time}", "becomes": "Once the review starts, this comment shows its progress.",
-        "draft": "This pull request is a draft again and left the queue. It comes back once it is ready for review.",
+        "start": "Expected to start", "about": "about {time}", "becomes": "Once the review starts, this comment shows its progress. A draft leaves the queue.",
         "broken": "The review of commit `{head}` broke off before it was finished. No review was posted.",
-        "again": "It is tried again automatically, up to {attempts} times per commit. A new push is reviewed right away.",
+        "again": "It is tried again automatically, not before {time}. A new push is reviewed right away.",
+        "stopped": "This commit is not tried again automatically. A new push is reviewed as usual.",
         "why": "The dashboard has the reason",
     },
 }
@@ -598,9 +593,12 @@ def words(language: str) -> Dict[str, str]:
 
 def schedule_lines(
     language: str, started: dt.datetime, expected: Optional[Range], now: dt.datetime, where: dt.tzinfo, *,
-    finished: bool = False, working: Sequence[Tuple[str, float]] = (),
+    finished: bool = False, working: Sequence[Tuple[str, float]] = (), sized: bool = True,
 ) -> List[str]:
-    """When the review started and when it will be done, or was; past the upper end, who is still ``working`` and for how long."""
+    """When the review started and when it will be done, or was; past the upper end, who is still ``working`` and for how long.
+
+    ``sized`` False: the change has not been read yet, so nothing is said about its end.
+    """
     say = words(language)
     begun = f"**{say['started']}** {clock(started, where, day=True)}"
     if finished:
@@ -608,7 +606,7 @@ def schedule_lines(
         other_day = started.astimezone(where).date() != now.astimezone(where).date()
         return [f"{begun} · **{say['finished']}** {clock(now, where, day=other_day)} · {took}"]
     if expected is None:
-        return [begun, "", say["unknown"]]
+        return [begun, "", say["unknown"]] if sized else [begun]
     low, high = expected.ends(started)
     lines = [f"{begun} · **{say['expected']}** {period(low, high, where, say['to'])}", ""]
     if now > high:
@@ -626,11 +624,16 @@ def queue_lines(language: str, ahead: int, running: int, start: Optional[dt.date
     return [" · ".join(parts), "", say["becomes"]]
 
 
-def broken_lines(language: str, head: str, attempts: int, link: str = "") -> List[str]:
-    """An attempt that ended without a word of its own: nothing runs or waits any more, whatever the comment said before."""
+def broken_lines(language: str, head: str, again: Optional[str], link: str = "") -> List[str]:
+    """An attempt that ended without a word of its own: nothing runs or waits any more, whatever the comment said before.
+
+    ``again``: when the service tries the commit again by itself; "" when it does not, None when nobody here knows.
+    """
     say = words(language)
-    return [say["broken"].format(head=head), *([say["again"].format(attempts=attempts)] if attempts > 1 else []),
-            *([f"[{say['why']}]({link})."] if link else [])]
+    lines = [say["broken"].format(head=head)]
+    if again is not None:
+        lines.append(say["again"].format(time=again) if again else say["stopped"])
+    return lines + ([f"[{say['why']}]({link})."] if link else [])
 
 
 def next_five(moment: dt.datetime) -> dt.datetime:

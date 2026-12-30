@@ -173,14 +173,14 @@ class RunnerTest(_Case):
         self.server._endpoints[self.token].heard = heard.append
 
         def script(request):
-            if request["model"] == "m-1":
-                return use(("echo", {"text": "a"})) if turns(request) == 0 else (400, {"error": {"type": "invalid_request_error", "message": "no"}})
+            if request["model"] == "m-1":  # its second answer is cut off: refused, but paid for
+                return use(("echo", {"text": "a"})) if turns(request) == 0 else {**say("half an ans"), "stop_reason": "max_tokens"}
             return use(("echo", {"text": "b"})) if turns(request) == 0 else use(("hand_in", {"ok": True}))
 
         code, _, meta, _ = self.run_runner(script, "--final-tool", "hand_in", "--attempts", "1", "--fallback-model", "m-2")
         self.assertEqual((code, meta["model"]), (0, "m-2"))
-        self.assertEqual([(told["model"], told["usage"]["input_tokens"]) for told in heard], [("m-1", 10), ("m-2", 20), ("m-2", 30)])
-        self.assertEqual((meta["usage"]["input_tokens"], meta["usage"]["output_tokens"]), (30, 6))
+        self.assertEqual([(told["model"], told["usage"]["input_tokens"]) for told in heard], [("m-1", 10), ("m-2", 30), ("m-2", 40)])
+        self.assertEqual((meta["usage"]["input_tokens"], meta["usage"]["output_tokens"]), (40, 8))
 
     def test_a_passing_error_in_the_middle_keeps_the_conversation(self) -> None:
         failed = []

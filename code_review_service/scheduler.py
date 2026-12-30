@@ -78,6 +78,9 @@ QUEUE_NOTE_AFTER_SECONDS = 45.0
 # not more often than this for one PR, and only so many of them per watch.
 QUEUE_NOTE_INTERVAL_SECONDS = 180.0
 QUEUE_NOTES_PER_TICK = 3
+# Seconds one of them may take, looking for the comment among the PR's others included:
+# the watcher writes it, and the PR's review does not start meanwhile.
+QUEUE_NOTE_SECONDS = 30.0
 # How often an idle thread re-checks the pause sentinel and a busy lock.
 PAUSE_POLL_SECONDS = 5.0
 # How often the watcher prunes run dirs past their retention (never strips clones).
@@ -275,8 +278,8 @@ class ReviewScheduler:
         self._seen_draft: Set[Key] = set()
         self._skip_logged: Dict[Key, Tuple[str, str]] = {}
         # The PRs told that they wait: what their comment says (None: it could not be written) and
-        # when it may be written again (watcher thread only), and the one being written, whose
-        # review must not start meanwhile.
+        # when it may be written again, on the monotonic clock (watcher thread only), and the one
+        # being written, whose review must not start meanwhile.
         self._queue_noted: Dict[Key, Tuple[Optional[Tuple[Any, ...]], float]] = {}
         self._noting: Optional[Key] = None
         # The contributor gate (gate.py): who may be reviewed, decided with caches.
@@ -1607,11 +1610,8 @@ class ReviewScheduler:
             queue = sorted((job for job in self._queue.values()
                             if job.key not in self._in_flight and not self._stale_reason(job)), key=Job.rank)
             running = list(self._in_flight.items())
-            left = [key for key in self._queue_noted if key not in self._queue]
-            drafts = [key for key in left if key in self._seen_draft and key not in self._in_flight and self._queue_noted[key][0]]
-        for key in left:
-            if key not in drafts:
-                del self._queue_noted[key]  # under review, closed or merged: that comment is not ours any more
+            # Under review, closed, merged or a draft: that comment is not ours any more.
+            self._queue_noted = {key: noted for key, noted in self._queue_noted.items() if key in self._queue}
         waiting = [job for job in queue if now - job.queued_at >= QUEUE_NOTE_AFTER_SECONDS]
         begins = self._expected_starts(queue, running, now) if waiting else {}
         where = timing.zone(self.config.get("display_time_zone"))
@@ -1622,28 +1622,19 @@ class ReviewScheduler:
             start = begins.get(job.key)
             says = (job.head, ahead, len(running), start)
             said, resume_at = self._queue_noted.get(job.key, (None, float("-inf")))
-            if says == said or now < resume_at:
+            if says == said or self._monotonic() < resume_at:
                 continue
             budget -= 1
             lines = timing.queue_lines(self._language_of(job.pr), ahead, len(running), start, where)
             try:
-                if not self._write_queue_note(job.repo, job.number, lines, job):
+                if not self._write_queue_note(job, lines):
                     continue
-                self._queue_noted[job.key] = (says, now + QUEUE_NOTE_INTERVAL_SECONDS)
+                self._queue_noted[job.key] = (says, self._monotonic() + QUEUE_NOTE_INTERVAL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - only a comment: the review starts all the same
-                self._queue_noted[job.key] = (None, now + max(self.slow_interval, QUEUE_NOTE_INTERVAL_SECONDS))
+                self._queue_noted[job.key] = (None, self._monotonic() + max(self.slow_interval, QUEUE_NOTE_INTERVAL_SECONDS))
                 _log("%s pr #%d: WARNING writing its place in the queue failed: %s" % (job.repo, job.number, exc))
                 if _rate_limit_refusal(exc):
                     return True
-        for key in drafts[:max(budget, 0)]:
-            try:
-                if not self._write_queue_note(key[0], key[1], [timing.words(self._language_of(None))["draft"]]):
-                    continue
-            except Exception as exc:  # noqa: BLE001
-                _log("%s pr #%d: WARNING saying that it left the queue failed: %s" % (key[0], key[1], exc))
-                if _rate_limit_refusal(exc):
-                    return True
-            del self._queue_noted[key]
         return False
 
     def _expected_starts(self, queue: List[Job], running: List[Tuple[Key, str]], now: float) -> Dict[Key, dt.datetime]:
@@ -1668,26 +1659,26 @@ class ReviewScheduler:
             settings = dashboard_execution.DashboardRecorder(self.store, logger=_log).pr_author(login)
         return mentions.welcome_language(mentions.stored_language((settings or {}).get("lang")), self.config)
 
-    def _write_queue_note(self, repo: str, number: int, lines: List[str], job: Optional[Job] = None) -> bool:
-        """Write the comment while its review is held back; False when there is nothing to say any more.
+    def _write_queue_note(self, job: Job, lines: List[str]) -> bool:
+        """Write the comment while its review is held back; False when ``job`` does not wait any more.
 
         Under a lease, like all that writes for a review: a ``once`` of another
         process cannot review the PR meanwhile, and one that did before is in the
-        ledger, which a lease taken from idle has just re-read. ``job`` is the
-        queue entry the lines were written for; without one the PR left the queue.
+        ledger, which a lease taken from idle has just re-read.
         """
-        key = (repo.lower(), number)
+        key = job.key
         with self._cond:
             if not self._lease_locked("queue-note"):
                 return False
-            if key in self._in_flight or self._queue.get(key) is not job or (job is not None and self._stale_reason(job)):
+            if key in self._in_flight or self._queue.get(key) is not job or self._stale_reason(job):
                 self._unlease_locked()
                 return False
             self._noting = key
         marker = self.config.get("progress_marker", svc.PROGRESS_MARKER)
         try:
-            self._client_factory(repo).upsert_issue_comment(
-                number, marker, "\n".join([marker, "", "## Auto Review Queued", "", *lines]))
+            self._client_factory(job.repo).upsert_issue_comment(
+                job.number, marker, "\n".join([marker, "", "## Auto Review Queued", "", *lines]),
+                deadline=time.monotonic() + QUEUE_NOTE_SECONDS)
             return True
         finally:
             with self._cond:
@@ -1758,13 +1749,14 @@ class ReviewScheduler:
         updates_allowed = self._pool_busy[UPDATE] < self.update_cap
         best: Optional[Job] = None
         for job in self._queue.values():
-            if job.key in self._in_flight or job.key == self._noting:
+            if job.key in self._in_flight:
                 continue
             if job.kind == UPDATE and not updates_allowed:
                 continue
             if best is None or job.rank() < best.rank():
                 best = job
-        return best
+        # The next one is being told that it waits: its slot stays free for the moment that takes.
+        return None if best is not None and best.key == self._noting else best
 
     def _warn_capped_locked(self) -> None:
         for job in self._queue.values():
@@ -2030,22 +2022,26 @@ class ReviewScheduler:
             halted = self._halt_reason()
             if halted:
                 raise self._defer_retry(halted)
-            return svc.review_pr(
-                client,
-                config,
-                self.config_path,
-                fresh,
-                bucket,
-                dry_run=False,
-                force=force,
-                state_path=self.state_path,
-                full_state=state,
-                recorder=recorder,
-                model_policy=model_policy,
-                # Checked against the head of ``fresh`` inside review_pr.
-                reuse_results=reuse_results,
-                rereview=rereview,
-            )
+            try:
+                return svc.review_pr(
+                    client,
+                    config,
+                    self.config_path,
+                    fresh,
+                    bucket,
+                    dry_run=False,
+                    force=force,
+                    state_path=self.state_path,
+                    full_state=state,
+                    recorder=recorder,
+                    model_policy=model_policy,
+                    # Checked against the head of ``fresh`` inside review_pr.
+                    reuse_results=reuse_results,
+                    rereview=rereview,
+                )
+            except Exception:
+                svc.say_broken_off(client, config, fresh, recorder)
+                raise
         finally:
             with self._cond:
                 self._in_flight.pop(key, None)

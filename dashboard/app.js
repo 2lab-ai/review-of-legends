@@ -13,6 +13,7 @@ import { footerText, formatCount, relativeFromEpochMillis } from './format.js';
 import {
   BUCKETS,
   applyRetryUpdates,
+  applyEventsSince,
   applyRunChange,
   applySourcePage,
   bucketAccepts,
@@ -25,6 +26,7 @@ import {
   latestRetryFor,
   mergeRuns,
   pendingSources,
+  lastEventId,
   pushEvent,
   retryAttemptFor,
   activeRetryFor,
@@ -275,6 +277,7 @@ async function loadBucketPage(bucket, { more = false } = {}) {
   model.loading = true;
   model.error = null;
   render();
+  const seen = lastEventId(state.events);
   try {
     const pages = await Promise.all(sources.map((source) => api.runs({
       status: source.status,
@@ -284,7 +287,7 @@ async function loadBucketPage(bucket, { more = false } = {}) {
     let runs = more ? model.runs : [];
     sources.forEach((source, index) => {
       const page = pages[index] || {};
-      const rows = Array.isArray(page.runs) ? page.runs : [];
+      const rows = (Array.isArray(page.runs) ? page.runs : []).map((run) => applyEventsSince(run, state.events, seen));
       runs = mergeRuns(runs, rows);
       model.sources = applySourcePage(model.sources, source.status, page.next_offset);
     });
@@ -305,13 +308,14 @@ async function loadBucketPage(bucket, { more = false } = {}) {
 async function refreshBucket(bucket) {
   const model = state.buckets[bucket];
   if (!model.loaded || model.loading) return;
+  const seen = lastEventId(state.events);
   try {
     const pages = await Promise.all(
       bucketStatuses(bucket).map((status) => api.runs({ status, limit: PAGE_SIZE, offset: 0 })),
     );
     let runs = model.runs;
     pages.forEach((page) => {
-      const rows = Array.isArray(page && page.runs) ? page.runs : [];
+      const rows = (Array.isArray(page && page.runs) ? page.runs : []).map((run) => applyEventsSince(run, state.events, seen));
       runs = mergeRuns(runs, rows);
     });
     // Drop rows that no longer belong to this bucket (running -> failed).
@@ -351,9 +355,10 @@ async function loadRun(runId, { silent = false } = {}) {
     state.detail.loading = true;
   }
   if (!silent) render();
+  const seen = lastEventId(state.events);
   try {
     const data = await api.run(runId);
-    const run = data && data.run ? data.run : null;
+    const run = applyEventsSince(data && data.run ? data.run : null, state.events, seen);
     if (state.detail.runId !== runId) return;
     state.detail.run = run;
     state.detail.error = run ? null : describeApiError({ status: 404 });
@@ -1339,6 +1344,8 @@ function onStreamEvent(event) {
     if (state.detail.runId && change.runId === state.detail.runId) {
       if (change.kind === 'patch' && state.detail.run) {
         state.detail.run = { ...state.detail.run, ...change.patch };
+        // Too large for an event: the attempt itself has the participants.
+        if (change.patch.timing && change.patch.timing.cut) refreshers.detail.schedule();
         // A run open in the tab can fail live; the retry panel then needs the catalog.
         if (shouldLoadCatalog(state.settings, isRetryable(state.detail.run))) loadSettings({ keepDraft: true });
       } else {

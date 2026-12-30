@@ -177,18 +177,28 @@ export function durationBetween(startIso, endIso) {
   return formatDurationSeconds((end - start) / 1000);
 }
 
+/** Two times of this browser's clock, "19:20 to 19:32"; each with its day or its offset where that differs. */
+export function clockRange(low, high) {
+  const two = (value) => String(value).padStart(2, '0');
+  const [first, last] = [new Date(low), new Date(high)];
+  const otherDay = first.toDateString() !== last.toDateString();
+  const otherClock = first.getTimezoneOffset() !== last.getTimezoneOffset();
+  const text = (time) => {
+    const offset = -time.getTimezoneOffset();
+    return `${otherDay ? `${two(time.getMonth() + 1)}-${two(time.getDate())} ` : ''}${two(time.getHours())}:${two(time.getMinutes())}`
+      + (otherClock ? ` UTC${offset < 0 ? '-' : '+'}${Math.floor(Math.abs(offset) / 60)}${offset % 60 ? `:${two(Math.abs(offset) % 60)}` : ''}` : '');
+  };
+  return `${text(first)} to ${text(last)}`;
+}
+
 /** When a running attempt should be done, from what past reviews of its size took ("19:20 to 19:32", this
  *  browser's time); null for one that ended and while there is nothing to go by. */
 export function expectedFinish(run, now = Date.now()) {
   const usual = run && run.status === 'running' && run.timing ? run.timing.usual : null;
   const start = parseIso(run && run.created_at);
   if (!usual || start === null || typeof usual.low !== 'number' || typeof usual.high !== 'number') return null;
-  const at = (seconds) => {
-    const time = new Date(start + seconds * 1000);
-    return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
-  };
-  if (now > start + usual.high * 1000) return `longer than usual, expected by ${at(usual.high)}`;
-  return `expected to finish ${at(usual.low)} to ${at(usual.high)}`;
+  const range = clockRange(start + usual.low * 1000, start + usual.high * 1000);
+  return now > start + usual.high * 1000 ? `longer than usual, expected ${range}` : `expected to finish ${range}`;
 }
 
 /** Counts in the navigation are *loaded* counts, so "50+" is the honest label

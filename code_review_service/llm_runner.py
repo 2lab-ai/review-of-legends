@@ -351,11 +351,13 @@ def call_messages(
     messages: list | None = None,
     tools: list | None = None,
     turn: dict | None = None,
+    spent: dict | None = None,
 ) -> tuple[str, dict]:
     """POST once. Returns ``(text, response_meta)`` or raises a RunnerError.
 
     With ``tools`` the reply may be tool calls instead of an answer: its content
-    blocks are put in ``turn["content"]`` and the text is "" then.
+    blocks are put in ``turn["content"]`` and the text is "" then. The tokens of
+    the reply are added to ``spent``, also those of one that is refused here.
     """
     request = urllib.request.Request(
         base_url.rstrip("/") + "/v1/messages",
@@ -405,6 +407,8 @@ def call_messages(
             raise RunnerError(f"non-JSON response: {raw[:500]}") from exc
         if not isinstance(body, dict):
             raise RunnerError(f"non-object JSON response: {raw[:500]}")
+        if spent is not None:
+            _add_usage(spent, _usage_record(body))
         if tools and turn is not None and tool_uses(body):
             turn["content"] = body["content"]
             text = ""
@@ -557,7 +561,7 @@ def converse(
             try:
                 return call_messages(
                     args.base_url, model, "", args.max_tokens, effort, left(), args.api_key,
-                    quota_skip=quota_skip, messages=messages, tools=tools.definitions, turn=turn,
+                    quota_skip=quota_skip, messages=messages, tools=tools.definitions, turn=turn, spent=tools.spent,
                 )
             except QuotaExhaustedError:
                 raise
@@ -573,7 +577,6 @@ def converse(
         turn: dict = {}
         text, response_meta = ask(turn)
         _add_usage(usage, response_meta.get("usage"))
-        _add_usage(tools.spent, response_meta.get("usage"))
         response_meta.update(usage=usage, tool_calls=tools.calls)
         tools.told = {"model": model, "usage": dict(tools.spent)}
         if "content" not in turn:

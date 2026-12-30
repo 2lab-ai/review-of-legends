@@ -1228,15 +1228,34 @@ class DashboardStore:
             if row is None:
                 raise ValueError("unknown run: %s" % run_id)
             conn.execute("UPDATE runs SET timing = ? WHERE id = ?", (encoded, run_id))
-            self._emit(conn, "run_updated", run_id, {"status": row["status"], "timing": _timing_for_event(record)})
+            self._emit(conn, "run_updated", run_id, {
+                "status": row["status"], "timing": self._timing_for_event(record, self.max_json_chars - 200)})
+
+    @staticmethod
+    def _timing_for_event(record: Dict[str, Any], limit: int) -> Dict[str, Any]:
+        """The time account as an event carries it, in ``limit`` characters: what a page shows of each participant.
+
+        Where that is still too much the participants stay behind and ``cut`` tells a page to read the attempt again.
+        """
+        people = [{
+            **{key: value for key, value in item.items() if key not in ("calls", "model", "attempts")},
+            "calls": {"all": sum((item.get("calls") or {}).values())},
+        } for item in record.get("participants") or []]
+        for smaller in ({"participants": people}, {"participants": [], "cut": True},
+                        {"participants": [], "waited_for": [], "causes": [], "explained": "", "cut": True}):
+            fitted = {**record, **smaller}
+            if len(json.dumps(fitted, ensure_ascii=False)) <= limit:
+                break
+        return fitted
 
     def review_times(self, repo: str = "", limit: int = 60) -> List[Dict[str, Any]]:
         """``{"repo", "seconds", "size"}`` of the newest posted reviews, for timing.usual.
 
         ``repo``'s own newest ones are among them however busy the others are.
-        An attempt without a finished time account (from before there was one, or
-        whose last write failed) counts from its first to its last write, when
-        an orchestrator led it: the reviews before that worked another way.
+        An attempt from before the time account counts from its first to its last
+        write, when an orchestrator led it: the reviews before that worked
+        another way. One whose account was never finished is left out: its last
+        write may be that of a replay long after its end.
         """
         wanted = (
             "SELECT id, seq, repo, timing, created_at, updated_at FROM runs"
@@ -1253,10 +1272,10 @@ class DashboardStore:
         for row in rows:
             kept = _decode_json(row["timing"])
             kept = kept if isinstance(kept, dict) else {}
+            if kept.get("running"):
+                continue
             size = kept.get("size")
-            seconds = kept.get("total")
-            if seconds is None or kept.get("running"):
-                seconds = _seconds_between(row["created_at"], row["updated_at"])
+            seconds = kept.get("total") if kept else _seconds_between(row["created_at"], row["updated_at"])
             if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0:
                 found.append({"repo": row["repo"], "seconds": float(seconds), "size": size})
         return found
@@ -2143,15 +2162,6 @@ def _run_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
-
-
-def _timing_for_event(record: Dict[str, Any]) -> Dict[str, Any]:
-    """The time account as an event carries it: what a page shows of each participant, or the event would be too large."""
-    people = [{
-        **{key: item.get(key) for key in ("name", "seconds", "waited", "tools", "others", "model_seconds")},
-        "calls": {"all": sum((item.get("calls") or {}).values())},
-    } for item in record.get("participants") or []]
-    return {**record, "participants": people}
 
 
 def _seconds_between(first: Any, last: Any) -> Optional[float]:

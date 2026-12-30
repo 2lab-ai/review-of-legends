@@ -395,6 +395,8 @@ class DashboardRecorder:
         self._store = store
         self._waited = waited
         self._requested_at = requested_at
+        #: The language of the live comment while it says that this attempt waits or runs; None once it says how that ended.
+        self.open_comment = None  # type: Optional[str]
         self._trigger = trigger
         self._retry_of = retry_of
         self._request_id = request_id

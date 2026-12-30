@@ -246,6 +246,21 @@ export function applyRunChange(runs, bucket, change) {
   return { runs: upsertRun(runs, updated), missing: false };
 }
 
+/** The newest event id a page has seen; with `applyEventsSince` it makes a read and the stream agree. */
+export function lastEventId(buffer) {
+  return (buffer || []).reduce((newest, event) => Math.max(newest, event.id), 0);
+}
+
+/** A row as the server answered it, brought up to date with what the stream said while the answer was on its way:
+ *  a read that began before an event must not undo it. */
+export function applyEventsSince(run, buffer, seen) {
+  if (!run) return run;
+  return eventsForRun(buffer, run.id)
+    .filter((event) => event.id > seen)
+    .map(runChangeFromEvent)
+    .reduce((row, change) => (change && change.kind === 'patch' ? { ...row, ...change.patch } : row), run);
+}
+
 /** Bounded ring buffer for the live trail. Duplicate ids (a replay after
  *  reconnect) are collapsed, and ordering follows the store's monotonic id. */
 export function pushEvent(buffer, event, max = 1000) {

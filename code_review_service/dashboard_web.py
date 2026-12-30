@@ -495,7 +495,9 @@ def project_timing(value: Any) -> Optional[Dict[str, Any]]:
             "name": sanitize_text(item.get("name", ""), 64),
             **{key: _seconds(item.get(key)) or 0.0 for key in ("seconds", "waited", "tools", "others", "model_seconds")},
             "calls": sum(count for count in (item.get("calls") or {}).values() if isinstance(count, int)),
+            **{key: _optional_int(item.get(key)) for key in timing.TOKENS},
         } for item in people],
+        "cut": value.get("cut") is True,  # an event without the participants: the attempt itself has them
         "explained": sanitize_text(value.get("explained") or "", timing.MAX_EXPLAINED_CHARS),
         "causes": [{
             "who": timing.PHASES.get(str(item.get("who")), sanitize_text(item.get("who", ""), 64)),

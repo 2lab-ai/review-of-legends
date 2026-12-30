@@ -19,7 +19,9 @@ if str(ROOT) not in sys.path:
 from code_review_service import orchestrator as orc
 from code_review_service import service as svc
 from code_review_service import timing
+from tests.test_dashboard_integration import FakeStore
 from tests.test_orchestrated_review import KEEP, Review, call, report
+from tests.test_progress_comment import _FakeClient, _make_config
 from tests.test_scheduler import OPENED_TS, REPO, SchedulerTestCase, pr, wait_for
 
 SEOUL = timing.zone("Asia/Seoul")
@@ -114,7 +116,8 @@ class QueueNotesTest(SchedulerTestCase):
         def with_comments(repo: str):
             made = client(repo)
 
-            def upsert(number: int, marker: str, body: str) -> None:
+            def upsert(number: int, marker: str, body: str, deadline: float) -> None:
+                self.assertLess(deadline - time.monotonic(), 31, "the watcher and the review wait for it")
                 self.assertEqual(marker, svc.PROGRESS_MARKER)
                 self.writing = scheduler_noting(self.scheduler)
                 if self.refuse is True or number == self.refuse:
@@ -135,7 +138,7 @@ class QueueNotesTest(SchedulerTestCase):
 
     def waiting(self, *numbers: int, **config) -> None:
         """PRs 1 and 9 are under review and fill both slots; ``numbers`` wait behind them."""
-        self.scheduler = self.started(self.make(hard_cap=2, update_cap=1, **config))
+        self.scheduler = self.started(self.make(hard_cap=2, update_cap=1, monotonic=lambda: self.now, **config))
         self.listing.prs[REPO] = [pr(1, "1" * 40), pr(9, "9" * 40)]
         self.scheduler.tick()
         self.assertTrue(wait_for(lambda: sorted(self.jobs.numbers()) == [1, 9]))
@@ -260,7 +263,7 @@ class QueueNotesTest(SchedulerTestCase):
         job = self.scheduler._queue[(REPO, 2)]
         with self.scheduler._cond:
             del self.scheduler._queue[job.key]
-        self.assertFalse(self.scheduler._write_queue_note(REPO, 2, ["late"], job))
+        self.assertFalse(self.scheduler._write_queue_note(job, ["late"]))
         self.assertEqual(self.notes, [])
 
     def test_no_comment_while_another_process_holds_the_executor(self) -> None:
@@ -305,15 +308,35 @@ class QueueNotesTest(SchedulerTestCase):
             self.scheduler._run_review(self.scheduler._queue[(REPO, 2)])
         self.assertEqual(run.call_args.kwargs["waited"], 90)
 
-    def test_one_that_becomes_a_draft_again_says_it_left_the_queue(self) -> None:
+    def test_a_draft_is_told_beforehand_that_it_leaves_the_queue(self) -> None:
         self.waiting(2)
         self.now += 60
         self.scheduler.tick()
+        self.assertIn("초안으로 바꾸면 대기열에서 빠집니다", self.notes[-1][1])
         self.listing.prs[REPO][-1]["draft"] = True
         self.scheduler.tick()
-        self.assertIn("다시 초안이 되어", self.notes[-1][1])
+        self.assertEqual(len(self.notes), 1, "so nothing has to be written when it does")
+
+    def test_a_slot_that_comes_free_meanwhile_waits_for_the_one_that_is_next(self) -> None:
+        """Skipped instead, the one that is being told "this one is next" would wait for a whole review more."""
+        self.waiting(2, 3)
+        self.now += 60
+        seen = []
+        original = self.scheduler._client_factory
+
+        def slow(repo: str):
+            if not seen:
+                self.jobs.release(1)
+                wait_for(lambda: len(self.scheduler._in_flight) == 1)
+                time.sleep(0.1)
+            seen.append(sorted(self.jobs.numbers()))
+            return original(repo)
+
+        self.scheduler._client_factory = slow
         self.scheduler.tick()
-        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(seen[0], [1, 9], "PR 3 did not slip in")
+        self.assertTrue(wait_for(lambda: 2 in self.jobs.numbers()))
+        self.assertNotIn(3, self.jobs.numbers())
 
     def test_with_the_progress_comment_off_nothing_is_written(self) -> None:
         self.waiting(2, progress_comment={"enabled": False})
@@ -342,7 +365,8 @@ class InTheReviewTest(Review):
         self.lead_once()
         self.known(1200)
         self.assertTrue(self.review(mentions={"default_reply_language": "en"}, display_time_zone="Asia/Seoul"))
-        for body in self.client.progress_bodies[:-1]:
+        self.assertRegex(self.client.progress_bodies[0], r"\*\*Started\*\* \d\d-\d\d \d\d:\d\d KST\n\n[^*]", "from the first second, before anything is known")
+        for body in self.client.progress_bodies[1:-1]:
             self.assertRegex(body, r"\*\*Started\*\* \d\d-\d\d \d\d:\d\d KST · \*\*Expected to finish\*\* ")
         self.assertRegex(self.client.progress_bodies[-1], r"\*\*Started\*\* .* KST · \*\*Finished\*\* \d\d:\d\d KST · took \d+ s")
         pending = [text for name, state, text in self.client.statuses if name.startswith("review-of-legends/required") and state == "pending"]
@@ -360,7 +384,7 @@ class InTheReviewTest(Review):
             return [report([KEEP])]
 
         self.lead = [[("diff", {})], [call("correctness")], slow]
-        with mock.patch.object(timing, "span", lambda seconds: "a moment"):
+        with mock.patch.object(timing, "span", lambda seconds: "a moment"), mock.patch.object(svc, "OVERDUE_NOTE_SECONDS", 0.05):
             self.assertTrue(self.review(mentions={"default_reply_language": "en"}))
         self.assertEqual(waited, [True])
         self.assertTrue(any("At work now: orchestrator (for a moment)." in body for body in self.client.progress_bodies))
@@ -375,7 +399,8 @@ class InTheReviewTest(Review):
             return [report([KEEP])]
 
         self.lead = [[("diff", {})], [call("correctness", "security")], look]
-        self.assertTrue(self.review(mentions={"default_reply_language": "en"}, max_parallel_agents=1))
+        with mock.patch.object(svc, "OVERDUE_NOTE_SECONDS", 0.05):
+            self.assertTrue(self.review(mentions={"default_reply_language": "en"}, max_parallel_agents=1))
         at_work = [body.split("At work now: ")[1].split("\n")[0] for body in bodies if "At work now: " in body]
         self.assertTrue(at_work)
         self.assertFalse([line for line in at_work if "correctness" in line and "security" in line], at_work)
@@ -397,24 +422,56 @@ class InTheReviewTest(Review):
             self.assertTrue(writing.wait(10))
             raise RuntimeError("out of memory")
 
-        self.lead = [[("diff", {})], [report()]]
-        with mock.patch.object(svc, "try_update_progress_comment", slowly), mock.patch.object(svc, "run_orchestrator", breaks), \
-             mock.patch.object(svc.timing, "broken_lines", lambda *args: order.append("end") or ["broke off"]), \
-             mock.patch.object(svc, "agent_failed", side_effect=RuntimeError("out of memory")), self.assertRaises(RuntimeError):
+        with mock.patch.object(svc, "try_update_progress_comment", slowly), mock.patch.object(svc, "load_repository_rules", breaks), \
+             self.assertRaises(RuntimeError):
             self.review(mentions={"default_reply_language": "en"})
-        self.assertEqual(order, ["timer", "end"])
-        self.assertIn("broke off", self.client.progress_bodies[-1])
+        self.assertEqual(order, ["timer"], "review_pr came back only after that write")
 
-    def test_an_attempt_that_breaks_off_says_so_instead_of_queued(self) -> None:
-        self.known(1200)
-        with mock.patch.object(svc, "list_files_of_base", side_effect=svc.ServiceError("GitHub is away")), \
-             self.assertRaises(svc.ServiceError):
-            self.review(mentions={"default_reply_language": "en"}, dashboard={"public_url": "https://rol.company.example"})
-        (body,) = self.client.progress_bodies
-        head = self.client.pr["head"]["sha"][:12]
-        self.assertIn(f"## Auto Review Interrupted\n\nThe review of commit `{head}` broke off before it was finished. No review was posted.", body)
-        self.assertIn("tried again automatically, up to 3 times per commit", body)
-        self.assertRegex(body, r"\[The dashboard has the reason\]\(https://rol\.company\.example/#run/")
+
+class BrokenOffTest(unittest.TestCase):
+    """What the pull request says after an attempt that raised (service.run_poll_review)."""
+
+    PR = {"number": 3, "head": {"sha": "abc1234567890"}, "base": {"ref": "main"}, "user": {"login": "x"}}
+
+    def attempt(self, state: dict, error: Exception = svc.ServiceError("GitHub is away"), **config) -> list:
+        """The bodies of the comment after one poll review whose file listing raises."""
+        client = _FakeClient()
+        client.repo = "owner/repo"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(svc, "log"), \
+             mock.patch.object(svc, "list_files_of_base", side_effect=error):
+            self.assertFalse(svc.run_poll_review(
+                client, {**_make_config(Path(tmp) / "work"), "mentions": {"default_reply_language": "en"}, **config},
+                ROOT / "config" / "reviewer.json", self.PR, "owner/repo", svc.repo_state(state, "owner/repo"), state, Path(tmp) / "state.json",
+                FakeStore()))
+        return client.progress_bodies
+
+    def test_it_says_that_it_broke_off_and_when_it_is_tried_again(self) -> None:
+        state: dict = {"repositories": {}}
+        bodies = self.attempt(state, dashboard={"public_url": "https://rol.company.example"}, display_time_zone="Asia/Seoul")
+        self.assertIn("## Auto Review In Progress", bodies[0], "no longer queued from the first second")
+        self.assertIn("## Auto Review Interrupted\n\nThe review of commit `abc123456789` broke off before it was finished. No review was posted.", bodies[-1])
+        self.assertRegex(bodies[-1], r"tried again automatically, not before \d\d-\d\d \d\d:\d\d KST")
+        self.assertRegex(bodies[-1], r"\[The dashboard has the reason\]\(https://rol\.company\.example/#run/")
+        self.attempt(state)
+        self.assertIn("This commit is not tried again automatically.", self.attempt(state)[-1], "the third of three")
+
+    def test_one_whose_end_was_said_keeps_that(self) -> None:
+        recorder = mock.Mock(open_comment=None)
+        client = mock.Mock()
+        svc.say_broken_off(client, {}, self.PR, recorder)
+        svc.say_broken_off(client, {}, self.PR, None)
+        client.upsert_issue_comment.assert_not_called()
+
+    def test_only_a_comment_that_begins_with_the_marker_is_edited(self) -> None:
+        with mock.patch.object(svc.GitHubClient, "_load_token", return_value="t" * 20):
+            client = svc.GitHubClient("o/r")
+        client._bot_login = "bot"
+        quoting = {"id": 1, "user": {"login": "bot"}, "body": f"Thank you for `{svc.PROGRESS_MARKER} hello`"}
+        own = {"id": 2, "user": {"login": "bot"}, "body": f"{svc.PROGRESS_MARKER}\n\nQueued"}
+        for there, expected in (([quoting], ("POST", "repos/o/r/issues/7/comments")), ([quoting, own], ("PATCH", "repos/o/r/issues/comments/2"))):
+            with mock.patch.object(client, "request", side_effect=[there, {}]) as request:
+                client.upsert_issue_comment(7, svc.PROGRESS_MARKER, "body")
+            self.assertEqual(request.call_args.args[:2], expected)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ describe('where the time went', () => {
     usual: { low: 1080, middle: 1300, high: 1800 },
     phases: [{ id: 'reading', label: 'Orchestrator reads the change', seconds: 240 }, { id: 'reviewers', label: 'Reviewers at work', seconds: 900 }],
     participants: [
-      { name: 'orchestrator', seconds: 1400, waited: 0, tools: 5, others: 900, model_seconds: 495, calls: 42 },
+      { name: 'orchestrator', seconds: 1400, waited: 0, tools: 5, others: 900, model_seconds: 495, calls: 42, input_tokens: 1200, output_tokens: 30 },
       { name: 'security', seconds: 840, waited: 60, tools: 30, others: 0, model_seconds: 810, calls: 17 },
     ],
     explained: 'The change moves a lock.',
@@ -107,7 +107,8 @@ describe('where the time went', () => {
     const tree = render(run({ timing }));
     const table = [...walkElements(tree)].find((node) => node.id === 'time-participants' || (node.getAttribute && node.getAttribute('id') === 'time-participants'));
     assert.match(table.textContent, /Every participant \(2\)/);
-    assert.match(table.textContent, /security14m13m 30s30s—1m17/);
+    assert.match(table.textContent, /in 1,200 \/ out 30/);
+    assert.match(table.textContent, /security14m13m 30s30s—1m17—/);
     assert.ok(!hasText(render(run({ timing: { ...timing, participants: [] } })), 'Every participant'));
   });
 

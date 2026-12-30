@@ -343,11 +343,11 @@ function participantsTable(people) {
   ], { mono: true });
   return el('details', { class: 'why', id: 'time-participants' }, [
     el('summary', { text: `Every participant (${people.length})` }),
-    el('div', { class: 'tablewrap' }, [
+    el('div', { class: 'tablewrap', tabindex: '0', role: 'region', 'aria-label': 'Time per participant' }, [
       el('table', { class: 'table' }, [
         el('caption', { class: 'sr-only', text: 'Time per participant' }),
         el('thead', {}, [el('tr', {}, [
-          headerCell('Who'), ...['Time', 'With the model', 'Opening code', 'Waited for reviewers', 'Waited for a slot', 'Tool calls']
+          headerCell('Who'), ...['Time', 'With the model', 'Opening code', 'Waited for reviewers', 'Waited for a slot', 'Tool calls', 'Tokens']
             .map((label) => headerCell(label, { mono: true })),
         ])]),
         el('tbody', {}, people.map((person) => el('tr', { class: 'row' }, [
@@ -358,6 +358,7 @@ function participantsTable(people) {
           time('Waited for reviewers', person.others),
           time('Waited for a slot', person.waited),
           cell('Tool calls', [el('span', { class: 'mono', text: String(person.calls) })], { mono: true }),
+          cell('Tokens', [el('span', { class: 'mono', text: formatTokens(person) || '—' })], { mono: true }),
         ]))),
       ]),
     ]),

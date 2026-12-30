@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 
 import {
   agentProgress,
+  clockRange,
   durationBetween,
   expectedFinish,
   footerText,
@@ -82,7 +83,21 @@ describe('when a running attempt should be done', () => {
 
   it('is a range of clock times, and says so once it is over', () => {
     assert.equal(expectedFinish(running, Date.parse(BASE) + 60_000), `expected to finish ${at(BASE, 1080)} to ${at(BASE, 1800)}`);
-    assert.equal(expectedFinish(running, Date.parse(BASE) + 1_900_000), `longer than usual, expected by ${at(BASE, 1800)}`);
+    assert.equal(expectedFinish(running, Date.parse(BASE) + 1_900_000), `longer than usual, expected ${at(BASE, 1080)} to ${at(BASE, 1800)}`);
+  });
+
+  it('names the day or the clock of both ends where they differ', () => {
+    const midnight = new Date(2026, 5, 10, 23, 45).getTime();
+    assert.equal(clockRange(midnight, midnight + 1_800_000), '06-10 23:45 to 06-11 00:15');
+    const zone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    try {
+      const start = Date.parse('2026-11-01T05:50:00Z'); // 01:50 comes twice that night
+      assert.equal(clockRange(start, start + 1_200_000), '01:50 UTC-4 to 01:10 UTC-5');
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
   });
 
   it('is left out for one that ended, and without past reviews to go by', () => {

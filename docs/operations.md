@@ -82,7 +82,7 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 - **When it will be done.** The live comment on the pull request opens with the time the review
   started and the time it should be done, a range taken from the posted reviews of the most similar
   size (*The orchestrator*, "Usual"; with fewer than five there is none). Once the upper end has passed, the comment
-  says so and names who is still at work. When it is over: how long it took. The pending
+  says so and names who is still at work, again every three minutes. When it is over: how long it took. The pending
   `required` status carries the same range, so the merge box shows it too, and so does the dashboard.
 - **While it waits.** A pull request that has waited 45 seconds for a free slot gets the same comment
   with its place in the queue and, when every running review has an estimate, the time it should start.
@@ -91,7 +91,7 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   other repositories too, as a number only: neither their names nor their pull requests. Turn the comment off
   (`progress_comment.enabled`) where even that number must not be seen.
 - **When it breaks off.** An attempt that ends without a review and without a word of its own (GitHub away,
-  the clone failed) says so in that comment, with how often it is tried again and a link to the attempt.
+  the clone failed) says so in that comment, and whether and when the commit is tried again by itself.
 - `display_time_zone` in `config/reviewer.json` is the zone of these times (an IANA name such as
   `Asia/Seoul`; default UTC). They are written in the author's review language when that is Korean or
   English, else in `mentions.default_reply_language`.
@@ -338,14 +338,16 @@ with the time, the tool calls and the tokens of the orchestrator and of every re
   attempt's page, also for an attempt that posted nothing.
 - The orchestrator reads them while it works (tool `review_metrics`), its own among them, and explains
   them in its report. In a review of ten minutes or more its explanation has to name the phase or the
-  reviewer that took the longest. If it does not, it is asked once more, with the numbers; after that the
-  review is posted with what it said.
+  reviewer that took the longest. If it does not, its report is accepted as it is and it is asked once
+  for the explanation alone, with the numbers; the review is posted whatever comes of that.
 - What happens after the report (the executive summary, the post) cannot be in that explanation. When it
   took the longest, the section says so itself.
 - The tokens are those of every model a run used, one that failed before the fallback answered among them.
 - The section gives way when a review is close to GitHub's size limit: first the table, then the rest.
 - *Usual* is the range of the 15 posted reviews of the most similar size, the same repository first,
-  without the fastest and the slowest fifth. With fewer than five there is none.
+  without the fastest and the slowest fifth. With fewer than five there is none. Reviews of all
+  repositories of the service count, so the range on a public pull request may come from private ones:
+  lengths only, never a name. It is on the comment, on the `required` status and in the review.
 
 **What the service checks.** The report is a model's answer, so these rules are code
 (`code_review_service/orchestrator.py`):
