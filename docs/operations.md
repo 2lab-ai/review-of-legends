@@ -56,6 +56,10 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 - Reviews are not posted unless the orchestrator handed in a report, `min_successful_agents` of the
   agents it called answered (all of them when it called fewer), and every **required** agent it called
   finished (see *Configure agents*).
+- **A dropped connection is no failed attempt.** A GitHub read, a clone or a fetch that the network
+  breaks is made again after 1 and after 5 seconds. A write is never repeated: when the answer to the
+  review's POST is lost, the review may be on the pull request, so the commit counts as reviewed, with an
+  unknown outcome, and nothing posts it a second time.
 - A head whose review was not posted (quorum or a required agent failed, or the review raised: a
   clone timeout, a diff fetch or GitHub API error — stage `error`) is retried by the poll
   loop at most `auto_retry_attempts` times in total (default 3), waiting

@@ -2185,7 +2185,22 @@ class GitHubClient:
             raise ServiceError(f"gh auth token failed: {detail}")
         return proc.stdout.strip()
 
-    def request(
+    def request(self, method: str, endpoint: str, body: Any | None = None, **options: Any) -> Any:
+        """One GitHub API call (_request's options). A GET that the network broke is sent again, twice.
+
+        Only a GET: anything else may have been done although its answer was
+        lost. Nor one with a ``deadline``, whose caller counts its requests.
+        """
+        for pause in TRANSPORT_RETRY_PAUSES:
+            try:
+                return self._request(method, endpoint, body, **options)
+            except ServiceError as exc:
+                if method != "GET" or options.get("deadline") is not None or not getattr(exc, "transport_error", False):
+                    raise
+            time.sleep(pause)
+        return self._request(method, endpoint, body, **options)
+
+    def _request(
         self,
         method: str,
         endpoint: str,
@@ -2309,8 +2324,11 @@ class GitHubClient:
                     error = ServiceError(f"GitHub API {method} {url} failed: {exc.code} {detail}")
                     error.status_code = int(exc.code)  # type: ignore[attr-defined]
                     raise error from exc
-            except urllib.error.URLError as exc:
-                error = ServiceError(f"GitHub API {method} {url} failed: {exc}")
+            except (OSError, http.client.HTTPException) as exc:
+                # URLError, and what urllib lets through as it is: a connection that broke or
+                # timed out while the answer was read. GitHub may have done what it was asked.
+                detail = str(exc) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
+                error = ServiceError(f"GitHub API {method} {url} failed: {detail}")
                 error.transport_error = True  # type: ignore[attr-defined]
                 raise error from exc
 
@@ -3135,6 +3153,29 @@ def app_git_auth_env(token: str, base: dict[str, str] | None = None) -> dict[str
     return env
 
 
+#: Seconds before a call the network broke is made again, each once. A failed attempt of a
+#: review waits auto_retry_backoff_seconds (ten minutes), which is long for a dropped connection.
+TRANSPORT_RETRY_PAUSES = (1.0, 5.0)
+
+
+def run_network_command(args: list[str], timeout: int, env: dict[str, str] | None, target: Path | None = None) -> Any:
+    """``run_command`` for a clone or a fetch, run again when it fails: at most ``timeout`` seconds in all.
+
+    ``target`` is the directory a clone creates: what a failed one left is
+    removed before the next, which refuses a directory that is not empty.
+    """
+    ends = time.monotonic() + timeout
+    for pause in (*TRANSPORT_RETRY_PAUSES, None):
+        done = run_command(args, timeout=max(int(ends - time.monotonic()), 1), env=env)
+        if done.returncode == 0 or pause is None or time.monotonic() + pause >= ends:
+            return done
+        log(f"{' '.join(args[:3])} failed, trying again in {pause:.0f}s: {_redacted_detail(' '.join((done.stderr or done.stdout).split()))[-200:]}")
+        time.sleep(pause)
+        if target is not None and target.exists():
+            _remove_tree(target)
+    raise AssertionError("unreachable")
+
+
 def clone_pr_source(
     repo: str,
     pr_number: int,
@@ -3147,20 +3188,13 @@ def clone_pr_source(
 ) -> None:
     """Clone ``repo`` and check out the PR head; ``env`` (``app_git_auth_env``) carries
     the App's credential to the network steps, None keeps the host's gh login."""
-    clone = run_command(
-        [gh_bin, "repo", "clone", repo, str(run_dir), "--", "--no-checkout"],
-        timeout=timeout,
-        env=env,
-    )
+    clone = run_network_command(
+        [gh_bin, "repo", "clone", repo, str(run_dir), "--", "--no-checkout"], timeout, env, target=run_dir)
     if clone.returncode != 0:
         detail = (clone.stderr or clone.stdout).strip()
         raise ServiceError(f"failed to clone {repo}: {detail}")
 
-    fetch = run_command(
-        ["git", "-C", str(run_dir), "fetch", "origin", f"refs/pull/{pr_number}/head"],
-        timeout=timeout,
-        env=env,
-    )
+    fetch = run_network_command(["git", "-C", str(run_dir), "fetch", "origin", f"refs/pull/{pr_number}/head"], timeout, env)
     if fetch.returncode != 0:
         detail = (fetch.stderr or fetch.stdout).strip()
         raise ServiceError(f"failed to fetch PR #{pr_number} source: {detail}")
@@ -3199,11 +3233,7 @@ def clone_pr_source(
     if base_sha:
         has_base = run_command(["git", "-C", str(run_dir), "cat-file", "-e", f"{base_sha}^{{commit}}"], timeout=30)
         if has_base.returncode != 0:
-            base_fetch = run_command(
-                ["git", "-C", str(run_dir), "fetch", "origin", base_sha],
-                timeout=timeout,
-                env=env,
-            )
+            base_fetch = run_network_command(["git", "-C", str(run_dir), "fetch", "origin", base_sha], timeout, env)
             if base_fetch.returncode != 0:
                 detail = (base_fetch.stderr or base_fetch.stdout).strip()
                 raise ServiceError(f"failed to fetch PR #{pr_number} base {base_sha}: {detail}")
