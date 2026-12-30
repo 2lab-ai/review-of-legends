@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from code_review_service import scheduler
 from code_review_service import service as svc
 from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 from tests.test_progress_comment import _FakeClient, _make_config
@@ -30,13 +32,11 @@ list_files_of_base = svc.list_files_of_base
 class Answer(io.BytesIO):
     """An HTTP answer; ``breaks`` is raised while its body is read."""
 
-    headers = Message()
-
-    def __init__(self, payload: object = None, breaks: Exception | None = None, raw: bytes | None = None, url: str = "") -> None:
+    def __init__(self, payload: object = None, breaks: Exception | None = None, raw: bytes | None = None, kind: str = "application/json",
+                 status: int = 200) -> None:
         super().__init__(json.dumps(payload).encode() if raw is None else raw)
-        self.breaks = breaks
-        if url:
-            self.url = url
+        self.breaks, self.status, self.headers = breaks, status, Message()
+        self.headers["Content-Type"] = kind + "; charset=utf-8"
 
     def read(self, *args: object) -> bytes:
         if self.breaks is not None:
@@ -48,7 +48,7 @@ BROKEN = (
     ("while it is read", lambda: Answer(breaks=TimeoutError("The read operation timed out"))),
     ("before it came", lambda: http.client.RemoteDisconnected("Remote end closed connection without response")),
     ("half way", lambda: Answer(breaks=http.client.IncompleteRead(b"{"))),
-    ("without a word", lambda: Answer(raw=b'[{"filename": "')),
+    ("in the middle of a word", lambda: Answer(raw=b'[{"filename": "')),
     ("inside a letter", lambda: Answer(raw='"é'.encode()[:-1])),
     ("in the handshake", lambda: urllib.error.URLError("[SSL: UNEXPECTED_EOF_WHILE_READING]")),
 )
@@ -101,6 +101,12 @@ class RequestTest(unittest.TestCase):
         self.assertEqual(len(asked), 1)
         return caught.exception
 
+    def test_an_empty_answer_to_a_read_is_none(self) -> None:
+        self.assertTrue(self.refused("GET", Answer(raw=b"")).transport_error)
+        patch, _ = answering([Answer(raw=b"", status=204), Answer(raw=b"", status=201)])
+        with patch:
+            self.assertEqual([client().request("GET", "x"), client().request("POST", "x", {})], [None, None], "one that has no content")
+
     def test_an_answer_lost_on_the_way_is_a_transport_error_whatever_broke(self) -> None:
         for name, broken in BROKEN:
             for method in ("POST", "GET"):
@@ -118,6 +124,16 @@ class RequestTest(unittest.TestCase):
                     error = self.refused("POST", urllib.error.HTTPError(
                         "https://api.github.com", code, "no", Message(), Answer(breaks=breaks)))
                     self.assertEqual((error.status_code, svc.post_outcome_is_uncertain(error)), (code, uncertain))
+
+    def test_a_limit_that_the_headers_tell_needs_no_text(self) -> None:
+        for name, value in (("Retry-After", "60"), ("X-RateLimit-Remaining", "0")):
+            for method in ("GET", "POST"):
+                headers = Message()
+                headers[name] = value
+                with self.subTest(name, method=method):
+                    error = self.refused(method, urllib.error.HTTPError("https://api.github.com", 403, "no", headers, Answer(breaks=TimeoutError())))
+                    self.assertTrue(scheduler._rate_limit_refusal(error))
+                    self.assertFalse(getattr(error, "transport_error", False), "it is not asked again at once")
 
     def test_a_refused_read_whose_text_breaks_off_is_no_answer(self) -> None:
         """Its text tells a missing file from a missing commit, and a limit from a lost permission."""
@@ -161,16 +177,33 @@ class RequestTest(unittest.TestCase):
                 self.assertEqual(client().create_review(1, "a" * 40, "body", []), {})
                 self.assertEqual(len(asked), 1)
 
-    def test_a_post_that_was_sent_elsewhere_posted_nothing(self) -> None:
-        """urllib follows it as a GET: what comes back is the list of the reviews there are."""
-        for answer in (Answer([], url="https://api.github.com/repositories/7/pulls/1/reviews"),
-                       Answer(breaks=TimeoutError(), url="https://api.github.com/repositories/7/pulls/1/reviews")):
+    def test_a_page_of_something_in_between_is_no_success(self) -> None:
+        for answer in (Answer(raw=b"<html>blocked</html>", kind="text/html"), Answer(breaks=TimeoutError(), kind="text/html")):
             patch, _ = answering([answer])
-            with patch, self.assertRaisesRegex(svc.ServiceError, "redirected and not carried out") as caught:
+            with patch, self.assertRaises(svc.ServiceError) as caught:
                 client().create_review(1, "a" * 40, "body", [])
-            self.assertFalse(svc.post_outcome_is_uncertain(caught.exception))
-        patch, _ = answering([Answer([], url="https://api.github.com/repositories/7/pulls/1/files")])
+            self.assertTrue(svc.post_outcome_is_uncertain(caught.exception))
+
+    def test_a_status_github_took_is_set_although_the_answer_breaks_off(self) -> None:
+        patch, asked = answering([Answer(breaks=TimeoutError()), urllib.error.HTTPError("https://api.github.com", 422, "no", Message(), Answer())])
         with patch:
+            client().create_commit_status("a" * 40, "success", "fine")
+            with self.assertRaises(svc.ServiceError):
+                client().create_commit_status("a" * 40, "success", "fine")
+        self.assertEqual(len(asked), 2)
+
+    def test_a_post_that_is_sent_elsewhere_posted_nothing(self) -> None:
+        """urllib would follow it as a GET, and whatever became of that would be taken for the POST's."""
+        moved = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://api.github.com/repositories/7/%s\r\nContent-Length: 90\r\n\r\n"
+        there = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with mock.patch.object(svc.urllib.request, "urlopen", opener.open), mock.patch("ssl.SSLContext.wrap_socket", lambda self, sock, **more: sock), \
+             mock.patch("socket.create_connection") as connect:
+            connect.side_effect = [Line(moved % b"pulls/1/reviews")]
+            with self.assertRaisesRegex(svc.ServiceError, "redirected and not carried out") as caught:
+                client().create_review(1, "a" * 40, "body", [])
+            self.assertEqual((connect.call_count, svc.post_outcome_is_uncertain(caught.exception)), (1, False))
+            connect.side_effect = [Line(moved.replace(b"90", b"0") % b"pulls/1/files"), Line(there)]
             self.assertEqual(client().list_files(1), [], "a read may go where the repository is now")
 
     def test_a_log_that_cannot_be_written_undoes_nothing(self) -> None:
@@ -207,6 +240,23 @@ class ReadAgainTest(unittest.TestCase):
                     [broken(), broken(), Answer([{"filename": "a"}]), broken(), Answer(current)])
                 self.assertEqual((files, base, confirmed), ([{"filename": "a"}], "b" * 40, True))
                 self.assertEqual((urls, pauses), (["/files"] * 3 + [""] * 2, [1.0, 5.0, 1.0]))
+
+    def test_it_does_not_begin_again_after_its_time(self) -> None:
+        for took, tries in ((svc.READ_AGAIN_SECONDS - 3, 2), (svc.READ_AGAIN_SECONDS, 1)):  # a pause of one second fits, five do not
+            clock = {"now": 0.0}
+
+            def slow() -> None:
+                read.append(clock["now"])
+                clock["now"] += took if len(read) == 1 else 0
+                error = svc.ServiceError("broke")
+                error.transport_error = True
+                raise error
+
+            read: list = []
+            with mock.patch.object(svc.time, "monotonic", lambda: clock["now"]), mock.patch.object(svc, "log"), \
+                 mock.patch.object(svc.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds)), self.assertRaises(svc.ServiceError):
+                svc.read_again(slow)
+            self.assertEqual(len(read), tries)
 
     def test_it_gives_up_after_three(self) -> None:
         error, urls, _ = self.listing([broken() for _, broken in BROKEN[:3]])
@@ -279,6 +329,9 @@ class PostedOnceTest(unittest.TestCase):
         self.assertEqual([context.split("/")[1] for context, state in shown if state != "pending"][:2], ["required", "reviewed"],
                          "first what a merge waits for: nothing sets it later")
         self.assertTrue(svc.head_already_reviewed(state, 3, "abc123456789"), "the poll loop leaves this commit alone")
+        self.assertEqual({key: ledger[svc.UNSENT_CHECKS]["3"][key] for key in ("head", "state")}, {"head": "abc123456789", "state": "error"},
+                         "a daemon that starts again at this moment knows what to send")
+        self.assertEqual(state[svc.UNSENT_CHECKS], {}, "and it is forgotten once it is there")
 
 
 class CloneTest(unittest.TestCase):
@@ -323,6 +376,12 @@ class CloneTest(unittest.TestCase):
         self.assertEqual(self.clone([1, 1, 0]), (None, [False, False, False], [1.0, 5.0]))
         self.assertEqual(self.logged, ["cloning o/r for pr #9 failed (exit 1), trying again in 1s",
                                        "cloning o/r for pr #9 failed (exit 1), trying again in 5s"])
+
+    def test_what_cannot_be_removed_ends_the_tries(self) -> None:
+        with mock.patch.object(svc, "_remove_tree", return_value=0):
+            error, clones, _ = self.clone([1, 128])
+        self.assertIn("unexpected EOF", str(error))
+        self.assertEqual(len(clones), 1, "git would only say that the directory is not empty")
 
     def test_the_third_failure_is_the_attempts(self) -> None:
         error, clones, _ = self.clone([1, 1, 1])

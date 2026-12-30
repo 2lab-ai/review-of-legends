@@ -2069,7 +2069,12 @@ def exchange_github_app_token(app: dict[str, Any], api_version: str = DEFAULT_AP
         error.request_sent = False  # type: ignore[attr-defined]  # the caller's own request, see _not_sent_error
         raise error from None
     try:
-        parsed = json.loads(raw.decode("utf-8"))  # UnicodeDecodeError is a ValueError
+        parsed = json.loads(raw.decode("utf-8"))
+    except ValueError:  # UnicodeDecodeError too: an answer without a length just ends when the connection does
+        error = _not_sent_error(f"{what}: GitHub's answer is not whole")
+        error.transport_error = True  # type: ignore[attr-defined]
+        raise error from None
+    try:
         token = parsed["token"]
         expires = dt.datetime.fromisoformat(str(parsed["expires_at"]).replace("Z", "+00:00"))
     except (ValueError, KeyError, TypeError):
@@ -2261,6 +2266,10 @@ class GitHubClient:
                     if not HTTP_HEADER_VALUE_PATTERN.fullmatch(value):
                         raise ValueError(f"the {name} header value cannot be sent")
                 request = urllib.request.Request(url, data=payload, headers=headers, method=method)
+                if method != "GET":
+                    # urllib would follow the redirect of a POST as a GET, whose answer says nothing about the
+                    # write. With its redirects used up it raises the redirect itself, before it goes anywhere.
+                    request.redirect_dict = dict.fromkeys(range(urllib.request.HTTPRedirectHandler.max_redirections), 1)
             except Exception as exc:  # noqa: BLE001 - see above
                 if getattr(exc, "request_sent", True) is False:
                     raise
@@ -2278,12 +2287,8 @@ class GitHubClient:
                     raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
                                        f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
                 with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
-                    if method != "GET" and getattr(response, "url", url) != url:
-                        # urllib follows the redirect of a write as a GET. The answer is that of the read: nothing was written.
-                        moved = ServiceError(f"GitHub API {method} {url} was redirected and not carried out; was the repository renamed?")
-                        moved.status_code = 301  # type: ignore[attr-defined]
-                        raise moved
-                    succeeded = True
+                    # Its success, and not a page of something between here and GitHub.
+                    succeeded = "json" in str(response.headers.get("Content-Type") or "").lower()
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
                     expected = str(response.headers.get("Content-Length") or "").strip()
@@ -2306,11 +2311,12 @@ class GitHubClient:
                         return body_bytes
                     try:
                         raw = body_bytes.decode("utf-8")
-                        parsed = json.loads(raw) if raw else None
+                        # An answer to a read is never empty, except "no content".
+                        parsed = json.loads(raw) if raw or method == "GET" and getattr(response, "status", 200) != 204 else None
                     except ValueError as exc:
                         # An answer without a length just ends when the connection does: read() raises nothing.
                         cut = ServiceError(f"GitHub API {method} {url}: the answer is not whole ({type(exc).__name__})")
-                        cut.transport_error, cut.succeeded = True, True  # type: ignore[attr-defined]
+                        cut.transport_error, cut.succeeded = True, succeeded  # type: ignore[attr-defined]
                         raise cut from exc
                     link_header = response.headers.get("Link", "")
                     etag = response.headers.get("ETag", "") if conditional else ""
@@ -2341,14 +2347,21 @@ class GitHubClient:
                         # Revoked installation token: mint anew next time. The
                         # failed request is not retried (no double POST).
                         drop_github_app_token(self.github_app, token)
+                    if method != "GET" and exc.code in (301, 302, 303, 307, 308):
+                        moved = ServiceError(f"GitHub API {method} {url} was redirected and not carried out; was the repository renamed?")
+                        moved.status_code = int(exc.code)  # type: ignore[attr-defined]
+                        raise moved from exc
                     try:
                         detail = exc.read().decode("utf-8", errors="replace")
                     except (OSError, http.client.HTTPException) as cut:
-                        if method == "GET" and exc.code != 429:
+                        given = exc.headers or {}
+                        limited = exc.code == 429 or exc.code == 403 and (
+                            given.get("Retry-After") is not None or given.get("X-RateLimit-Remaining") == "0")
+                        if method == "GET" and not limited:
                             # What a refused read means is in its body: a 404 may be a missing file or commit.
                             raise _broken_connection(f"GitHub API GET {url} failed: {exc.code}, and its body", cut) from cut
                         # The status decides whether a write may have been applied.
-                        detail = f"(its body broke off: {type(cut).__name__})"
+                        detail = ("rate limit " if limited else "") + f"(its body broke off: {type(cut).__name__})"
                     # Carry the status/transport shape on the error: whether a
                     # failed POST may still have been applied server-side is not
                     # recoverable from the message text alone.
@@ -2553,7 +2566,12 @@ class GitHubClient:
         payload: dict[str, Any] = {"state": state, "context": context, "description": description}
         if target_url:
             payload["target_url"] = target_url
-        return self.request("POST", f"repos/{self.repo}/statuses/{sha}", payload)
+        try:
+            return self.request("POST", f"repos/{self.repo}/statuses/{sha}", payload)
+        except ServiceError as exc:
+            if getattr(exc, "succeeded", False):
+                return {}  # GitHub took it, and nobody reads the answer
+            raise
 
     def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"per_page": "100"})
@@ -3025,6 +3043,17 @@ def reviewed_status_heads(bucket: dict[str, Any]) -> dict[str, Any]:
     return heads if isinstance(heads, dict) else {}
 
 
+#: In a repository's bucket: PR number -> ``{"head", "context", "state", "description"}`` of the last word on a
+#: required check that never left this host. The watcher sends it (scheduler._send_unsent_checks).
+UNSENT_CHECKS = "unsent_checks"
+
+
+def unsent_checks(bucket: dict[str, Any]) -> dict[str, Any]:
+    """``UNSENT_CHECKS`` of this repository; the caller holds STATE_LOCK."""
+    found = bucket.get(UNSENT_CHECKS)
+    return found if isinstance(found, dict) else {}
+
+
 def record_reviewed_status(bucket: dict[str, Any], number: Any, key: str) -> None:
     """Note that the reviewed status is success at ``key``; the caller holds STATE_LOCK and saves."""
     heads = bucket.get("reviewed_status")
@@ -3207,7 +3236,7 @@ def read_again(read: Callable[[], Any]) -> Any:
         try:
             return read()
         except ServiceError as exc:
-            if not getattr(exc, "transport_error", False) or time.monotonic() - started > READ_AGAIN_SECONDS:
+            if not getattr(exc, "transport_error", False) or time.monotonic() + pause - started > READ_AGAIN_SECONDS:
                 raise
             log(f"{exc}; trying again in {pause:.0f}s")
         time.sleep(pause)
@@ -3232,6 +3261,8 @@ def run_network_command(
         time.sleep(pause)
         if target is not None and target.exists():
             _remove_tree(target)
+            if target.exists():
+                break  # git would refuse it: what failed first is the reason to tell
         left = ends - time.monotonic()
         if left < MIN_RETRY_SECONDS:
             break
@@ -7882,6 +7913,22 @@ def review_pr(
     unfinished_review = "review did not finish; check the dashboard"
     status_context = required_status_context(pr)
 
+    def keep_unsent(state_name: str = "", description: str = "") -> None:
+        """Remember a check for the watcher, or nothing any more: this process may end before the next try."""
+        with STATE_LOCK:
+            unsent = unsent_checks(state)
+            if not state_name and str(number) not in unsent:
+                return
+            unsent.pop(str(number), None)
+            if state_name:
+                unsent[str(number)] = {"head": str(head_sha), "context": status_context, "state": state_name, "description": description}
+            state[UNSENT_CHECKS] = unsent
+            if state_path is not None:
+                try:
+                    save_state(state_path, full_state if full_state is not None else state)
+                except OSError as exc:
+                    log(f"{client.repo} pr #{number}: WARNING state save after an unsent status failed: {exc}")
+
     def required_status(state_name: str, description: str) -> None:
         nonlocal status_open, status_unsent
         if not required_ids or dry_run:
@@ -7899,7 +7946,10 @@ def review_pr(
             log(f"{client.repo} pr #{number}: WARNING {status_context} status {state_name} failed: {exc}")
             if was_open and state_name != "pending" and getattr(exc, "request_sent", True) is False:
                 status_open, status_unsent = True, (state_name, description)  # once more when the attempt ends
+                keep_unsent(state_name, description)
             status_notes.append(f"The {status_context} commit status ({state_name}) could not be set.")
+        else:
+            keep_unsent()
 
     def close_status() -> None:
         """The last word on a check left open: what could not be sent, else that the attempt did not finish."""

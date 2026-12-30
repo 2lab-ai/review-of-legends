@@ -958,7 +958,9 @@ Edit `config/reviewer.json`:
   `main`: `review-of-legends/required/main`). The status links the
   dashboard attempt page when `dashboard.public_url` is set (shipped:
   `https://rol.company.example`), else the PR. A status call that fails is logged and
-  noted on the progress comment; it never fails or delays the review. Repositories without a
+  noted on the progress comment; it never fails or delays the review. A result that could not
+  leave this host is sent again when the attempt ends, and after that with each watch of the
+  repository, also after a restart, until GitHub has it. Repositories without a
   required agent get no required status, and a dry run makes none. Every repository also gets
   `review-of-legends/reviewed/<base branch>` (see *Commit statuses and merge rulesets*).
   `server-architect` ships required (switch it on for backend server repositories). `doctor`
