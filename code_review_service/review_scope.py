@@ -273,6 +273,11 @@ def is_secret_path(path: str) -> bool:
     return _matches(path, _SECRET)
 
 
+def instructs_reviews(file_info: dict[str, Any]) -> bool:
+    """Whether this change, a rename without a line of diff included, touches what later reviews are told."""
+    return any(_matches(str(file_info.get(key) or ""), _INSTRUCTIONS) for key in ("filename", "previous_filename"))
+
+
 def has_generated_header(
     patch: str,
     removed: bool = False,

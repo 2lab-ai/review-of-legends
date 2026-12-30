@@ -1196,29 +1196,30 @@ class ReviewScheduler:
         with self._cond:
             if not self._lease_locked("unsent-checks"):
                 return 0
-        posts, listed = 0, {str(pr.get("number")) for pr in prs}
+        posts, listed = 0, {pr.get("number") for pr in prs}
         try:
             with svc.STATE_LOCK:  # under the lease: taking it from idle reads the state again
-                numbers = list(svc.unsent_checks(svc.repo_state(self.state, repo)))
-            for number in numbers:
+                keys = list(svc.unsent_checks(svc.repo_state(self.state, repo)))
+            for key in keys:
                 if posts >= budget:
                     break
-                with self._cond:
-                    if (repo, int(number)) in self._in_flight:
-                        continue
                 with svc.STATE_LOCK:
-                    check = svc.unsent_checks(svc.repo_state(self.state, repo)).get(number)
+                    check = svc.unsent_checks(svc.repo_state(self.state, repo)).get(key)
                 if check is None:
                     continue
+                number = check.get("pr")  # none in a ledger of v1.9.0: such a check is dropped
+                with self._cond:
+                    if (repo, number) in self._in_flight:
+                        continue
                 if number in listed:
                     posts += 1
                     try:
                         client.create_commit_status(
                             check["head"], check["state"], svc.status_description(check["description"]), check["url"], context=check["context"])
-                        _log("%s pr #%s: %s %s on %s, which could not be sent when its review ended" % (
+                        _log("%s pr #%d: %s %s on %s, which could not be sent when its review ended" % (
                             repo, number, check["context"], check["state"], check["head"][:12]))
                     except Exception as exc:  # noqa: BLE001 - one check never stops the watcher
-                        _log("%s pr #%s: WARNING sending the %s status again failed: %s" % (repo, number, check["context"], exc))
+                        _log("%s pr #%d: WARNING sending the %s status again failed: %s" % (repo, number, check["context"], exc))
                         if _rate_limit_refusal(exc):
                             self._status_rate_limited = True
                             break
@@ -1226,8 +1227,8 @@ class ReviewScheduler:
                             continue
                 with svc.STATE_LOCK:
                     kept = svc.unsent_checks(svc.repo_state(self.state, repo))
-                    if kept.get(number) == check:
-                        del kept[number]
+                    if kept.get(key) == check:
+                        del kept[key]
                         svc.save_state(self.state_path, self.state)
         except Exception as exc:  # noqa: BLE001 - with the next watch
             _log("%s: WARNING sending unsent statuses failed: %s" % (repo, exc))
@@ -1716,7 +1717,7 @@ class ReviewScheduler:
                 try:
                     client = self._client_factory(job.repo)
                     current = client.get_pr(job.number)
-                    if current.get("state") != "open" or svc.is_draft(current) or (current.get("head") or {}).get("sha") != head:
+                    if current.get("state") != "open" or svc.is_draft(current) and not self.review_drafts or (current.get("head") or {}).get("sha") != head:
                         continue  # the queue does not know yet: this comment may be about a newer commit already
                     lines = timing.queue_lines(self._language_of(job.pr), written_at, ahead, len(running), begins.get(job.key), where)
                     with svc.comment_turn(job.repo, job.number):  # a review that starts now writes after this, and finds it

@@ -18,8 +18,9 @@ belongs to a person known here.
 does no network call; ``Notifier`` sends them, each at most once: a row is
 marked as being sent before the request, and one whose outcome is unknown is
 never sent again. Right before, everything is asked again: whether it is still
-wanted, whether a newer message has taken its place, and for a Slack message
-about a private repository whether GitHub lets this very account read it.
+wanted, whether a newer message has taken its place, what the account is called
+now, and for a Slack message whether GitHub lets this very account read the
+repository.
 Nothing in here may cost a review.
 
 Standard library only (macOS's stock Python 3.9).
@@ -353,8 +354,6 @@ def tell(
     block = settings(config)
     if not block["enabled"] or store is None or not run_id:
         return []
-    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
-    public = isinstance(base.get("repo"), dict) and base["repo"].get("private") is False
     told = []
     for person in recipients(pr, everyone(config, store), block["bot_authors"], addresses):
         if not person.wants(event):
@@ -364,7 +363,7 @@ def tell(
         for channel in person.reached_on(slack_ready):
             if store.add_notice(
                     run_id=run_id, user_id=person.user_id, login=person.login, event=event, channel=channel, repo=str(facts["repo"]),
-                    pr=int(facts["number"]), text=message(event, channel, language, facts), private=not public):
+                    pr=int(facts["number"]), text=message(event, channel, language, facts)):
                 told.append((person.login, channel))
     return told
 
@@ -568,13 +567,14 @@ class Notifier:
                 raise Dropped("the review has ended")
             if store.has_newer_result(row):
                 raise Dropped("a newer message about this pull request took its place")
+        client = self._client(str(row["repo"])) if row["event"] != TEST else None
         if row["channel"] == GITHUB:
-            client = self._client(str(row["repo"]))
-            return lambda: self._comment(client, row)
+            login = self._asked(lambda: client.login_of(int(row["user_id"])))
+            return lambda: self._comment(client, row, login)
         token = read_token(token_path(config, self._config_dir))
         if not token:
             raise Refused("Slack is not set up: notifications.slack.token_file names no token")
-        if row["private"] and not self._may_read(row):
+        if client is not None and not self._asked(lambda: self._may_read(client, int(row["user_id"]))):
             raise Dropped("this account cannot read the repository")
         slack = self._slack(token)
         member = person.slack_id
@@ -589,20 +589,31 @@ class Notifier:
             raise Refused("no Slack account is known for this person")
         return lambda: slack.send(member, str(row["text"]))
 
-    def _may_read(self, row: Mapping[str, Any]) -> bool:
-        """Whether GitHub lets this very account read the repository now: by its number, for the login may have a new holder."""
-        permission, number = self._client(str(row["repo"])).collaborator(str(row["login"]))
-        return permission not in (None, "none") and number == int(row["user_id"])
-
-    def _comment(self, client: Any, row: Mapping[str, Any]) -> None:
-        marker = NOTICE_MARKER % str(row["login"]).lower()
+    def _asked(self, ask: Callable[[], Any]) -> Any:
+        """What GitHub answers to a question before a message is sent; one it does not want to be asked now counts as no try."""
         try:
-            posted = client.create_issue_comment(int(row["pr"]), f"{marker}\n@{row['login']} {row['text']}")
+            return ask()
+        except Exception as exc:  # noqa: BLE001 - any other failure is one of the preparation
+            if _limited(exc):
+                raise TryAgain("GitHub asked to wait", _github_wait(exc, self._clock()), limited=True) from exc
+            raise
+
+    @staticmethod
+    def _may_read(client: Any, user_id: int) -> bool:
+        """Whether GitHub lets this very account read the repository now. It says "read" of everybody while the repository is
+        public, so this holds also when it stopped being public since the message was written."""
+        permission, number = client.collaborator(client.login_of(user_id))
+        return permission not in (None, "none") and number == user_id
+
+    def _comment(self, client: Any, row: Mapping[str, Any], login: str) -> None:
+        marker = NOTICE_MARKER % row["user_id"]
+        try:
+            posted = client.create_issue_comment(int(row["pr"]), f"{marker}\n@{login} {row['text']}")
         except Exception as exc:  # noqa: BLE001 - the client's own errors say whether it may have been posted
             status = getattr(exc, "status_code", None)
             if getattr(exc, "request_sent", True) is False:
                 raise TryAgain("GitHub could not be reached") from exc
-            if status == 429 or (status == 403 and "rate limit" in str(exc).lower()):
+            if _limited(exc):
                 raise TryAgain("GitHub asked to wait", _github_wait(exc, self._clock()), limited=True) from exc
             if status in (301, 403, 404, 410, 422):
                 raise Refused(f"GitHub refused the comment: HTTP {status}") from exc
@@ -620,6 +631,11 @@ class Notifier:
             author, other = str((comment.get("user") or {}).get("login") or ""), _comment_id(comment)
             if other and other < mine and author == bot and str(comment.get("body") or "").startswith(marker):
                 client.delete_issue_comment(other)
+
+
+def _limited(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status == 429 or (status == 403 and "rate limit" in str(exc).lower())
 
 
 def _github_wait(exc: BaseException, now: float) -> float:

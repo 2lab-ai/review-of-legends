@@ -2827,6 +2827,14 @@ class GitHubClient:
         return (str(permission) if isinstance(permission, str) and permission else None,
                 notify.account_number(user.get("id")) if isinstance(user, dict) else 0)
 
+    def login_of(self, user_id: int) -> str:
+        """What the account with this number is called now."""
+        found = self.request("GET", f"user/{int(user_id)}")
+        login = str(found.get("login") or "") if isinstance(found, dict) and notify.account_number(found.get("id")) == int(user_id) else ""
+        if not login:
+            raise ServiceError(f"GitHub did not say what account {user_id} is called")
+        return login
+
     def list_waiting_runs(self, head_sha: str) -> list[dict[str, Any]]:
         """Workflow runs of ``head_sha`` waiting for a maintainer's approval (fork pull requests).
 
@@ -3099,9 +3107,9 @@ def reviewed_status_heads(bucket: dict[str, Any]) -> dict[str, Any]:
     return heads if isinstance(heads, dict) else {}
 
 
-#: In a repository's bucket: PR number -> ``{"head", "context", "state", "description", "url"}`` of the last word on a
-#: required check that never left this host. The watcher sends it (scheduler._send_unsent_checks) unless the pull
-#: request has said something newer on the check since.
+#: In a repository's bucket: ``<context>@<head>``, which is what GitHub knows a check by, -> ``{"pr", "head", "context",
+#: "state", "description", "url"}`` of the last word on a required check that never left this host. The watcher sends it
+#: (scheduler._send_unsent_checks) unless something newer has been said on the check since.
 UNSENT_CHECKS = "unsent_checks"
 
 
@@ -8089,13 +8097,13 @@ def review_pr(
     def keep_unsent(state_name: str = "", description: str = "") -> None:
         """Remember a check for the watcher, or nothing any more: this process may end before the next try."""
         with STATE_LOCK:
-            unsent = unsent_checks(state)
-            if not state_name and str(number) not in unsent:
+            unsent, key = unsent_checks(state), f"{status_context}@{head_sha}"
+            if not state_name and key not in unsent:
                 return
-            unsent.pop(str(number), None)
+            unsent.pop(key, None)
             if state_name:
-                unsent[str(number)] = {
-                    "head": str(head_sha), "context": status_context, "state": state_name, "description": description,
+                unsent[key] = {
+                    "pr": int(number), "head": str(head_sha), "context": status_context, "state": state_name, "description": description,
                     "url": required_status_target(config, recorder.run_id, pr)}
             state[UNSENT_CHECKS] = unsent
             if state_path is not None:
@@ -9151,6 +9159,17 @@ def review_pr(
                         save_state(state_path, full_state if full_state is not None else state)
                     except OSError as exc:
                         log(f"{repo} pr #{number}: WARNING state save after review failed: {exc}")
+            # First what a merge waits for: the ledger has the commit now, so nothing else would set it.
+            if verdict_failures:
+                required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
+            else:
+                skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
+                open_ = [agent_id for agent_id in required_ids if agent_id in unfinished]
+                required_status("success", (
+                    f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
+                    else f"no P0/P1 finding; a run of {', '.join(open_)} did not finish" if open_
+                    else f"required reviewers passed: {', '.join(required_ids)}"))
+            reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
             # Only a confirmed GitHub POST (plus the durable ledger record above) may
             # mark the attempt succeeded. Everything after this point is best effort.
             tell(notify.DONE, review_url=review_url, unread=unread, files=len(scope.reviewed), counts=collections.Counter(
@@ -9168,16 +9187,6 @@ def review_pr(
                 repo_id, repo, number, [*(edit.row() for edit in (memory.edits if memory else [])), *roster.edits()],
                 {repo_memory.KIND: repo_memory.MAX_PAGES, made_reviewers.KIND: made_reviewers.MAX_KEPT},
                 used=roster.used(called), may_not=lambda: repo_memory.why_no_access(pr, client.collaborator))  # again: a review takes a while
-            if verdict_failures:
-                required_status("failure", "; ".join(f"{item['agent']}: {item['status']}" for item in verdict_failures))
-            else:
-                skipped = [agent_id for agent_id in required_ids if agent_id not in answered_by]
-                open_ = [agent_id for agent_id in required_ids if agent_id in unfinished]
-                required_status("success", (
-                    f"no P0/P1 finding; the orchestrator did not call {', '.join(skipped)}" if skipped
-                    else f"no P0/P1 finding; a run of {', '.join(open_)} did not finish" if open_
-                    else f"required reviewers passed: {', '.join(required_ids)}"))
-            reviewed_success(f"reviewed ({str(head_sha)[:12]}){scope_note}")
             # G3 runs only here, after a confirmed POST: the review body that names these
             # threads is on the PR. A failed or unknown POST raised above and resolves nothing.
             if thread_plan.resolve:
@@ -9215,6 +9224,7 @@ def review_pr(
                     # Approval rests on GitHub's own per-file patches only.
                     filled=len(filled),
                     base_confirmed=base_confirmed,
+                    instructions=sum(1 for item in files if review_scope.instructs_reviews(item)),
                 ),
                 files_total=len(files),
                 # The approval is for this diff: a retarget or a base that moved under

@@ -332,13 +332,16 @@ class PostedOnceTest(unittest.TestCase):
         self.assertEqual([context.split("/")[1] for context, state in shown if state != "pending"][:2], ["required", "reviewed"],
                          "first what a merge waits for: nothing sets it later")
         self.assertTrue(svc.head_already_reviewed(state, 3, "abc123456789"), "the poll loop leaves this commit alone")
-        self.assertEqual({key: ledger[svc.UNSENT_CHECKS]["3"][key] for key in ("head", "state")}, {"head": "abc123456789", "state": "error"},
+        self.assertEqual({key: (check["pr"], check["state"]) for key, check in ledger[svc.UNSENT_CHECKS].items()},
+                         {"review-of-legends/required@abc123456789": (3, "error")},
                          "a daemon that starts again at this moment knows what to send")
         self.assertEqual(state[svc.UNSENT_CHECKS], {}, "and it is forgotten once it is there")
 
     def test_an_attempt_takes_back_what_an_earlier_one_could_not_send(self) -> None:
-        old = {"head": "abc123456789", "context": "review-of-legends/required/main", "state": "success", "description": "passed", "url": ""}
-        state: dict = {"reviewed": {}, svc.UNSENT_CHECKS: {"3": old}}
+        # That of another pull request with the same commit and base: GitHub has one check for both.
+        key = svc.required_status_context({"base": {"ref": "main"}}) + "@abc123456789"
+        old = {"pr": 2, "head": "abc123456789", "context": key.split("@")[0], "state": "success", "description": "passed", "url": ""}
+        state: dict = {"reviewed": {}, svc.UNSENT_CHECKS: {key: old}}
         seen: list = []
         client = _FakeClient()
         client.repo = "owner/repo"
@@ -353,7 +356,7 @@ class PostedOnceTest(unittest.TestCase):
             config = _make_config(Path(tmp) / "work")
             config["agents"][0]["required"] = True
             svc.review_pr(client, config, ROOT / "config" / "reviewer.json",
-                          {"number": 3, "head": {"sha": "abc123456789"}, "title": "t", "body": "", "user": {"login": "x"}}, state)
+                          {"number": 3, "head": {"sha": "abc123456789"}, "base": {"ref": "main"}, "title": "t", "body": "", "user": {"login": "x"}}, state)
         self.assertEqual(seen[0], ("pending", {}), "an old success must not go out over the check of this attempt")
 
 

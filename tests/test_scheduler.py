@@ -2409,7 +2409,7 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
 
     def with_unsent(self, *numbers: int) -> sched_mod.ReviewScheduler:
         """A scheduler whose ledger holds a check of commit OLD that never left, for each of ``numbers``."""
-        self.unsent = {str(number): {"context": self.REQUIRED, "state": "failure", "description": "correctness: P1", "head": self.OLD,
+        self.unsent = {f"{self.REQUIRED}@{number}": {"pr": number, "context": self.REQUIRED, "state": "failure", "description": "correctness: P1", "head": self.OLD,
                                      "url": f"https://rol.company.example/#run/{number}"} for number in numbers}
         state = self.reviewed_state({str(number): "main@" + self.OLD for number in numbers}, **{svc.UNSENT_CHECKS: dict(self.unsent)})
         return self.started(self.make(state=state))
@@ -2420,7 +2420,7 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
         self.listing.status_error = svc.ServiceError("still no network")
         self.listing.status_error.request_sent = False
         scheduler.tick()
-        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], {"1": self.unsent["1"]}, "with the watch after it; that of a closed pull request goes")
+        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], {self.REQUIRED + "@1": self.unsent[self.REQUIRED + "@1"]}, "with the watch after it; that of a closed pull request goes")
         self.listing.status_error = None
         self.listing.statuses.clear()
         scheduler.tick()
@@ -2434,7 +2434,7 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
         self.listing.prs[REPO] = [pr(1, self.OLD)]
         with mock.patch.dict(scheduler._in_flight, {(REPO, 1): "retry"}):
             scheduler.tick()
-        self.assertEqual((self.listing.statuses, list(self.saved()[svc.UNSENT_CHECKS])), ([], ["1"]))
+        self.assertEqual((self.listing.statuses, self.saved()[svc.UNSENT_CHECKS]), ([], self.unsent))
 
     def test_what_another_process_wrote_meanwhile_counts(self) -> None:
         """Taking the lock from idle reads the state again: a ``once`` may have reviewed the commit since."""
@@ -2461,7 +2461,7 @@ class ReviewedStatusWatchTest(SchedulerTestCase):
         self.listing.status_error.status_code = 429
         scheduler.tick()
         self.assertEqual([context for *_, context in self.listing.statuses], [self.REQUIRED])
-        self.assertEqual(list(self.saved()[svc.UNSENT_CHECKS]), ["1", "2"])
+        self.assertEqual(self.saved()[svc.UNSENT_CHECKS], self.unsent)
 
     def test_a_retargeted_pr_gets_the_new_bases_context(self) -> None:
         scheduler = self.started(self.make(state=self.reviewed_state({"1": "main@" + self.OLD})))

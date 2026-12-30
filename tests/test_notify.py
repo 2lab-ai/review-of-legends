@@ -119,6 +119,9 @@ class RecipientsTest(Stored):
             self.verified("octo", "old@company.example")
         self.verified("renamed", "new@company.example")
         self.assertEqual(notify.everyone(self.config, self.store)[OCTO].emails, ("new@company.example",))
+        self.verified("renamed", "hub@company.example", HUB)  # the login has a new holder
+        self.assertEqual({number: person.emails for number, person in notify.everyone(self.config, self.store).items()}, {HUB: ("hub@company.example",)},
+                         "the address before the last one does not come back")
 
 
 class ChoiceTest(Stored):
@@ -336,12 +339,13 @@ class SendingTest(Stored):
     def notifier(self, answers: list, client=None, **more) -> notify.Notifier:
         self.slack = SlackServer(answers)
         self.addCleanup(self.slack.close)
+        client = client or self.github(chosen=False)
         return notify.Notifier(lambda: self.config, self.folder, lambda: self.store, lambda repo: client, self.log.append,
                                slack=lambda token: notify.Slack(token, self.slack.url), clock=lambda: self.now, **more)
 
-    def queue(self, run: str = "r1", channel: str = "slack", event: str = "done", private: bool = False, user_id: int = OCTO, pr: int = 7) -> bool:
+    def queue(self, run: str = "r1", channel: str = "slack", event: str = "done", user_id: int = OCTO, pr: int = 7) -> bool:
         with mock.patch("code_review_service.dashboard_store.time.time", lambda: self.now):
-            return self.store.add_notice(run, user_id, "octo", event, channel, "acme-corp/app", pr, "hello", private=private)
+            return self.store.add_notice(run, user_id, "octo", event, channel, "acme-corp/app", pr, "hello")
 
     def state(self) -> tuple:
         row = self.store.last_notices()[OCTO]
@@ -487,16 +491,56 @@ class SendingTest(Stored):
                 self.assertEqual(self.state()[0], "dropped")
                 self.assertIn(why, self.state()[1])
 
-    def test_a_private_review_goes_only_to_the_account_that_may_read_it(self) -> None:
+    def test_a_review_goes_only_to_the_account_that_may_read_the_repository_now(self) -> None:
+        """Whether the repository was public when the message was written says nothing about now."""
         for number, (answer, status) in enumerate((
                 (("none", OCTO), "dropped"), (("read", OCTO), "sent"), ((None, 0), "dropped"), (("write", 9999), "dropped"), (svc.ServiceError("down"), "queued"))):
-            client = mock.Mock()
+            client = self.github(chosen=False)
             client.collaborator.side_effect = [answer]
+            client.login_of.side_effect = {OCTO: "octo-renamed"}.get
             with self.subTest(answer=answer):
-                self.queue(f"r{number}", private=True, pr=number + 1)
+                self.queue(f"r{number}", pr=number + 1)
                 self.notifier([FOUND, OK], client).drain()
                 self.assertEqual(self.state()[0], status)
-                client.collaborator.assert_called_once_with("octo")
+                client.collaborator.assert_called_once_with("octo-renamed")
+
+    def test_a_pause_github_asks_for_before_a_slack_message_is_no_try(self) -> None:
+        limit = svc.ServiceError("429")
+        limit.status_code = 429
+        client = self.github(chosen=False)
+        client.collaborator.side_effect = [limit, ("read", OCTO)]
+        self.queue()
+        notifier = self.notifier([FOUND, OK], client)
+        notifier.drain()
+        with self.store._connect() as conn:
+            self.assertEqual([(row["status"], row["attempts"]) for row in conn.execute("SELECT * FROM notices")], [("queued", 0)])
+        self.now += notify.GITHUB_LIMIT_SECONDS + 1
+        notifier.drain()
+        self.assertEqual(self.state()[0], "sent")
+
+    def test_a_test_message_asks_nobody(self) -> None:
+        client = self.github(chosen=False)
+        self.store.add_test_notice(OCTO, "octo", "slack", "hello", 60)
+        self.notifier([FOUND, OK], client).drain()
+        self.assertEqual(self.state()[0], "sent")
+        client.collaborator.assert_not_called()
+
+    def test_a_mention_names_the_account_as_it_is_called_now(self) -> None:
+        client = self.github()
+        client.login_of.side_effect = {OCTO: "octo-renamed"}.get
+        self.queue(channel="github")
+        self.notifier([], client).drain()
+        self.assertEqual(client.comments[-1]["body"], notify.NOTICE_MARKER % OCTO + "\n@octo-renamed hello")
+
+    def test_what_an_account_is_called_is_the_word_of_that_account(self) -> None:
+        with mock.patch.object(svc.GitHubClient, "_load_token", return_value="t" * 20):
+            client = svc.GitHubClient("acme-corp/app")
+        with mock.patch.object(client, "request", return_value={"id": OCTO, "login": "octo"}) as request:
+            self.assertEqual(client.login_of(OCTO), "octo")
+            request.assert_called_once_with("GET", f"user/{OCTO}")
+        for answer in ({"id": OCTO + 1, "login": "other"}, {"id": OCTO}, None):
+            with mock.patch.object(client, "request", return_value=answer), self.assertRaises(svc.ServiceError):
+                client.login_of(OCTO)
 
     def test_whose_permission_github_answered_for(self) -> None:
         with mock.patch.object(svc.GitHubClient, "_load_token", return_value="t" * 20):
@@ -550,10 +594,13 @@ class SendingTest(Stored):
         self.assertIn("does not hold a bot token", self.state()[1])
         self.assertNotIn("hunter2", self.state()[1])
 
-    def github(self) -> mock.Mock:
-        self.store.set_notify_choice(OCTO, "octo", {"channels": ["github"]})
+    def github(self, chosen: bool = True) -> mock.Mock:
+        if chosen:
+            self.store.set_notify_choice(OCTO, "octo", {"channels": ["github"]})
         client = mock.Mock(comments=[], deleted=[])
         client.bot_login.return_value = "rol[bot]"
+        client.login_of.return_value = "octo"
+        client.collaborator.return_value = ("read", OCTO)
         client.create_issue_comment.side_effect = lambda number, body: client.comments.append(
             {"id": 9, "user": {"login": "rol[bot]"}, "body": body}) or client.comments[-1]
         client.list_issue_comments.side_effect = lambda number: client.comments
@@ -562,9 +609,9 @@ class SendingTest(Stored):
 
     def test_a_mention_replaces_the_one_before(self) -> None:
         client = self.github()
-        mine = notify.NOTICE_MARKER % "octo"
+        mine = notify.NOTICE_MARKER % OCTO
         client.comments = [{"id": 1, "user": {"login": "rol[bot]"}, "body": mine + "\n@octo old"},
-                           {"id": 2, "user": {"login": "rol[bot]"}, "body": notify.NOTICE_MARKER % "hub" + "\n@hub theirs"},
+                           {"id": 2, "user": {"login": "rol[bot]"}, "body": notify.NOTICE_MARKER % HUB + "\n@hub theirs"},
                            {"id": 3, "user": {"login": "someone"}, "body": mine + "\ncopied"},
                            {"id": 12, "user": {"login": "rol[bot]"}, "body": mine + "\n@octo newer, from another process"}]
         self.queue(channel="github")
@@ -665,8 +712,7 @@ class InTheReviewTest(Review):
             self.review(notifications=block)
             self.assertEqual(seen, [("x@company.example",)] * 2)
             with self.outbox._connect() as conn:
-                self.assertEqual([(row["user_id"], row["private"]) for row in conn.execute("SELECT * FROM notices")], [(HUB, 1)] * 2,
-                                 "nothing says that the repository is public")
+                self.assertEqual([row["user_id"] for row in conn.execute("SELECT * FROM notices")], [HUB] * 2)
             read.reset_mock()
             self.review(notifications={**block, "enabled": False})
             read.assert_not_called()

@@ -298,6 +298,18 @@ class InTheReviewTest(Review):
         self.assertIn("Nothing was written for later reviews (page test-layout): x cannot push to the repository.", self.client.progress_bodies[-1])
         self.assertEqual(self.store.note_writes, [])
 
+    def test_the_check_a_merge_waits_for_is_set_before_anything_is_kept(self) -> None:
+        self.lead_that_saves()
+        seen = []
+
+        def asked(client, login):
+            seen.append(self.status())
+            return "write", 5002
+
+        with mock.patch.object(review_tests._Client, "collaborator", asked):
+            self.assertTrue(self.review())
+        self.assertEqual(seen, ["pending", "failure"], "a stop during the second question leaves no pending check behind")
+
     def test_the_model_that_takes_over_sees_what_is_staged(self) -> None:
         seen = []
         self.lead = [[("diff", {})], [call("correctness")], [("save_memory", PAGE), ("review_status", {})],
