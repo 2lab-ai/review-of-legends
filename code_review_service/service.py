@@ -240,6 +240,9 @@ DEFAULT_MAX_CONCURRENT_UPDATE_REVIEWS = 2
 # mutation plus save_state, which takes it again.
 STATE_LOCK = threading.RLock()
 
+#: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
+RUNNING = timing.Running()
+
 
 @dataclasses.dataclass(frozen=True)
 class Finding:
@@ -369,6 +372,10 @@ def load_config(path: Path) -> dict[str, Any]:
     ):
         raise ServiceError("config.watch_interval_seconds must be a positive integer")
     review_caps(config)
+    time_zone = config.get("display_time_zone")
+    if time_zone not in (None, "") and not timing.is_zone(time_zone):
+        raise ServiceError(
+            f"config.display_time_zone {time_zone!r} is no time zone of this system: use a name such as Asia/Seoul")
     if "review_drafts" in config and not isinstance(config.get("review_drafts"), bool):
         raise ServiceError("config.review_drafts must be true or false")
     if "reviewed_status" in config and not isinstance(config.get("reviewed_status"), bool):
@@ -5059,7 +5066,9 @@ def build_progress_comment_body(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    schedule: Iterable[str] = (),
 ) -> str:
+    """The live comment of a review. ``schedule`` (timing.schedule_lines): when it started and when it will be done."""
     marker = config.get("progress_marker", PROGRESS_MARKER)
     reviewers = [entry for key, entry in entries.items() if key != orchestrator.ID]
     completed = sum(1 for entry in reviewers if entry.get("status") in {"done", "failed", "skipped"})
@@ -5070,6 +5079,7 @@ def build_progress_comment_body(
         "",
         "## Auto Review In Progress",
         "",
+        *([*schedule, ""] if schedule else []),
         (f"오케스트레이터가 리뷰어 **{total}개**를 호출했습니다." if total else "오케스트레이터가 변경을 읽고 부를 리뷰어를 고릅니다.")
         + " 결과가 도착하는 대로 이 코멘트의 표를 업데이트하고, 오케스트레이터가 확인한 최종 리포트는 별도 PR review 로 제출합니다.",
         "",
@@ -5145,6 +5155,7 @@ def update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    schedule: Iterable[str] = (),
 ) -> None:
     body = build_progress_comment_body(
         config,
@@ -5157,6 +5168,7 @@ def update_progress_comment(
         policy=policy,
         summary_meta=summary_meta,
         visual_meta=visual_meta,
+        schedule=schedule,
     )
     client.upsert_issue_comment(int(pr["number"]), config.get("progress_marker", PROGRESS_MARKER), body)
 
@@ -5174,6 +5186,7 @@ def try_update_progress_comment(
     policy: dict[str, Any] | None = None,
     summary_meta: dict[str, Any] | None = None,
     visual_meta: dict[str, Any] | None = None,
+    schedule: Iterable[str] = (),
 ) -> None:
     if dry_run or not progress_comment_enabled(config):
         return
@@ -5190,6 +5203,7 @@ def try_update_progress_comment(
             policy=policy,
             summary_meta=summary_meta,
             visual_meta=visual_meta,
+            schedule=schedule,
             )
     except ServiceError as exc:
         log(f"{client.repo} pr #{pr.get('number')}: progress comment failed: {exc}")
@@ -7674,6 +7688,7 @@ def review_pr(
     again and edited in place instead of being skipped as already present.
     """
     timeline = timing.Timeline(queued=recorder.waited() if recorder is not None else None)
+    started_at = dt.datetime.now(dt.timezone.utc)
     number = int(pr["number"])
     head_sha = pr.get("head", {}).get("sha")
     if not head_sha:
@@ -7784,6 +7799,8 @@ def review_pr(
     review_language = mentions.stored_language((author_settings or {}).get("lang")) or ""
     # Passed only when set, like a dashboard prompt: no language, no block.
     language_kwargs: dict[str, Any] = {"language": review_language} if review_language else {}
+    progress_language = mentions.reply_language(review_language, config)
+    time_zone = timing.zone(config.get("display_time_zone"))
     if review_language:
         log(f"{client.repo} pr #{number}: writing the review in {review_language}, set by {author_login}")
     if not dry_run and author_settings is not None and not author_settings.get("welcomed_at"):
@@ -7898,6 +7915,12 @@ def review_pr(
             diff_size = diff_chars_needed(list(scope.reviewed))
             diff_limit = (diff_size, max_diff_chars, max_diff_chars_source, bool(patch_gaps))
             usual_time = timing.usual(recorder.review_times(), client.repo, diff_size)
+            if usual_time:
+                RUNNING.expect(client.repo, number, started_at.timestamp() + usual_time.middle)
+                if required_ids:  # said again with the time, where the merge box shows it
+                    done = [timing.clock(started_at + dt.timedelta(seconds=seconds), time_zone, named=named)
+                            for seconds, named in ((usual_time.low, False), (usual_time.high, True))]
+                    required_status("pending", f"required reviewers running: {', '.join(required_ids)}; done about {' to '.join(done)}")
         except Exception as exc:
             # Same rule as the clone below: an attempt that began must reach a
             # terminal state here, or it sits in the dashboard's Active queue
@@ -7963,6 +7986,7 @@ def review_pr(
         # on the way out; only the small review artifacts stay behind.
         ui_diff_job: ui_diff.Job | None = None
         session: review_session.ReviewSession | None = None
+        overdue: threading.Timer | None = None
 
         def finish_ui_diff() -> None:
             """Join the UI diff (if one runs) and put its section on the outline comment.
@@ -8001,7 +8025,6 @@ def review_pr(
 
         try:
             repository_rules = load_repository_rules(source_dir, trusted_ref=base_sha)
-            progress_started_at = dt.datetime.now(dt.timezone.utc)
             # The orchestrator first; a reviewer gets its row when it is called.
             progress_entries: dict[str, dict[str, Any]] = {orchestrator.ID: {
                 "agent": orchestrator.ID, "focus": "Chooses the reviewers, checks what they say, writes the report",
@@ -8011,21 +8034,53 @@ def review_pr(
             summary_meta: dict[str, Any] = {}
             visual_meta: dict[str, Any] = {}
 
-            def progress(phase: str, note: str = "") -> None:
+            progress_lock = threading.Lock()  # the reviewers' threads, this one and the timer below all write it
+            shown = {"phase": "", "note": ""}
+
+            def progress(phase: str, note: str = "", over: bool = False) -> None:
+                """Bring the live comment up to date; ``over``: the attempt has ended, posted or not."""
+                with progress_lock:
+                    shown.update(phase=phase, note=note)
+                    if over:
+                        overdue.cancel()
+                    show_progress(phase, note, over)
+
+            def show_progress(phase: str, note: str, over: bool) -> None:
+                now = dt.datetime.now(dt.timezone.utc)
+                entries = dict(progress_entries)
+                working = [(name, time.monotonic() - entry["since"]) for name, entry in entries.items()
+                           if entry.get("status") == "running" and "since" in entry]
                 try_update_progress_comment(
                     client,
                     config,
                     pr,
                     str(head_sha),
-                    progress_entries,
+                    entries,
                     phase,
-                    progress_started_at,
+                    started_at,
                     dry_run,
                     note=note,
                     policy=policy,
                     summary_meta=summary_meta or None,
                     visual_meta=visual_meta or None,
+                    schedule=timing.schedule_lines(
+                        progress_language, started_at, usual_time, now, time_zone, finished=over,
+                        # The orchestrator waits for the reviewers it called: it is at work only without them.
+                        working=[row for row in working if row[0] != orchestrator.ID] or working),
                 )
+
+            def still_running() -> None:
+                """The usual time is over and nothing else may write the comment for a while: say who is still at work."""
+                try:
+                    with progress_lock:
+                        if not overdue.finished.is_set():
+                            show_progress(shown["phase"], shown["note"], False)
+                except Exception as exc:  # noqa: BLE001 - on a timer's thread, and only a comment
+                    log(f"{repo} pr #{number}: WARNING updating the overdue progress comment failed: {exc}")
+
+            overdue = threading.Timer(
+                max(usual_time.high - timeline.total(), 0) + 1 if usual_time else threading.TIMEOUT_MAX, still_running)
+            overdue.daemon = True
 
             def attempt_llm() -> dict[str, Any]:
                 rows = list(progress_entries.values())
@@ -8069,7 +8124,7 @@ def review_pr(
                 entry = progress_entries.get(run.name)
                 if entry is None:
                     entry = make_progress_entries([by_id[run.agent]], required=required_ids)[run.agent]
-                    entry.update(agent=run.name, status="running")
+                    entry.update(agent=run.name, status="running", since=time.monotonic())
                     progress_entries[run.name] = entry
                 if run.result is None:
                     return
@@ -8122,6 +8177,8 @@ def review_pr(
             )
             for run in session.runs:
                 show_run(run)
+            if usual_time:
+                overdue.start()
 
             def time_account() -> dict[str, Any]:
                 """The measured record of this attempt, with the runs beside the session."""
@@ -8131,6 +8188,8 @@ def review_pr(
                     "explained": session.explained.text,
                     "causes": [{"who": who, "why": why} for who, why in session.explained.causes],
                 }
+
+            recorder.timing(time_account())  # so far: the dashboard shows when it should be done
 
             # The visual outline runs before the reviewers so whoever opens the PR sees
             # the shape of the change first. Everything here is best effort: no failure
@@ -8247,7 +8306,7 @@ def review_pr(
                         f"replies cut at {answered_stats['reply_cut']}")
                     answered_kwargs["answered"] = answered_block
             lead_entry = progress_entries[orchestrator.ID]
-            lead_entry["status"] = "running"
+            lead_entry.update(status="running", since=time.monotonic())
             recorder.agents(progress_entries, stage="agents")
             progress("The orchestrator reads the change and chooses the reviewers")
             log(f"{repo} pr #{number}: orchestrator {lead_ladder['model']} effort={lead_ladder.get('effort') or 'default'} "
@@ -8342,7 +8401,7 @@ def review_pr(
                     note = f"{note} {auto_retry_note(config, entry)}"
                 # An earlier approval that could not be dismissed is said here too:
                 # without a posted review, settle never runs to say it.
-                progress("Review not posted", note=" ".join(filter(None, [note, stale_note, *status_notes])))
+                progress("Review not posted", note=" ".join(filter(None, [note, stale_note, *status_notes])), over=True)
                 # Preserve the run directory (prompts, per-agent stdout/stderr,
                 # response files) so the operator can inspect why agents failed,
                 # but remove the full cloned source to avoid filling service-local
@@ -8604,8 +8663,7 @@ def review_pr(
             except ServiceError as exc:
                 # Surface the failure on the live progress comment so it does not
                 # stay stuck at "Posting PR review", then let run_once isolate it.
-                progress("Failed to post PR review", note=str(exc),
-                )
+                progress("Failed to post PR review", note=str(exc), over=True)
                 if post_outcome_is_uncertain(exc):
                     # The POST may have been applied before the error surfaced. Park the
                     # head in the ledger as UNVERIFIED so the next poll cycle cannot
@@ -8767,13 +8825,13 @@ def review_pr(
                     # Summary is best-effort; do not unwind the recorded review state.
                     log(f"{repo} pr #{number}: executive summary failed: {exc}")
                     progress("Review posted; executive summary failed", note=" ".join(filter(None, [str(exc), posted_notes])),
-                    )
+                             over=True)
                     finish_ui_diff()
                     cleanup_review_run_dir(run_dir, config)
                     return True
             progress("Complete", note=" ".join(filter(None, [
                 f"{review_event} review posted with {len(comments)} inline comments.", posted_notes,
-            ])))
+            ])), over=True)
             finish_ui_diff()
             cleanup_review_run_dir(run_dir, config)
             return True
@@ -8783,11 +8841,14 @@ def review_pr(
                 # the UI diff below is joined (minutes); the outer finally then
                 # finds nothing open.
                 required_status("error", "review did not finish; check the dashboard")
+            if overdue is not None:
+                overdue.cancel()
             if session is not None:
                 session.close()
             finish_ui_diff()
             cleanup_review_run_dir(run_dir, config)
     finally:
+        RUNNING.done(client.repo, number)
         if status_open:
             # The review POST may even have landed (outcome unknown), so no "retry" advice.
             required_status("error", "review did not finish; check the dashboard")

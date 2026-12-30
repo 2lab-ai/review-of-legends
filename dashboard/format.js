@@ -177,6 +177,20 @@ export function durationBetween(startIso, endIso) {
   return formatDurationSeconds((end - start) / 1000);
 }
 
+/** When a running attempt should be done, from what past reviews of its size took ("19:20 to 19:32", this
+ *  browser's time); null for one that ended and while there is nothing to go by. */
+export function expectedFinish(run, now = Date.now()) {
+  const usual = run && run.status === 'running' && run.timing ? run.timing.usual : null;
+  const start = parseIso(run && run.created_at);
+  if (!usual || start === null || typeof usual.low !== 'number' || typeof usual.high !== 'number') return null;
+  const at = (seconds) => {
+    const time = new Date(start + seconds * 1000);
+    return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+  };
+  if (now > start + usual.high * 1000) return `longer than usual, expected by ${at(usual.high)}`;
+  return `expected to finish ${at(usual.low)} to ${at(usual.high)}`;
+}
+
 /** Counts in the navigation are *loaded* counts, so "50+" is the honest label
  *  whenever the server still has a next page. */
 export function formatCount(loaded, hasMore) {

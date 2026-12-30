@@ -19,6 +19,7 @@ import {
   agentProgress,
   agentStatusLabel,
   durationBetween,
+  expectedFinish,
   formatDurationSeconds,
   formatTimestamp,
   prLabel,
@@ -333,8 +334,8 @@ function failureDetails(agent, runId) {
   ]);
 }
 
-/** Where the time of the attempt went: the orchestrator's words and one bar per phase. Attempts from
- *  before the time account, and running ones, have none. */
+/** Where the time of the attempt went: the orchestrator's words and one bar per phase; for a running one,
+ *  when it should be done. Attempts from before the time account have none. */
 export function timeSection(run) {
   const timing = run && run.timing && typeof run.timing === 'object' ? run.timing : null;
   if (!timing || typeof timing.total !== 'number') return null;
@@ -344,7 +345,9 @@ export function timeSection(run) {
   return el('section', { class: 'panel__section', 'aria-labelledby': 'time-heading' }, [
     el('h2', { class: 'section__heading', id: 'time-heading', text: 'Where the time went' }),
     el('p', { class: 'tablenote' }, [
-      el('span', { text: `took ${formatDurationSeconds(timing.total)}` }),
+      run.status === 'running'
+        ? el('span', { text: expectedFinish(run) || 'still running' })
+        : el('span', { text: `took ${formatDurationSeconds(timing.total)}` }),
       usual ? el('span', { text: usual }) : null,
       typeof timing.queued === 'number' ? el('span', { text: `waited ${formatDurationSeconds(timing.queued)} before it started` }) : null,
     ]),

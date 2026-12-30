@@ -15,10 +15,16 @@ only (macOS's stock Python 3.9).
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import math
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover - Python 3.8 and older are not supported
+    ZoneInfo = None  # type: ignore[assignment, misc]
 
 SCHEMA = 1
 ORCHESTRATOR = "orchestrator"
@@ -447,3 +453,138 @@ def section(measured: Mapping[str, Any], explained: Explanation, plain: Callable
             f"| {span(item['waited']) if item['waited'] >= 1 else '—'} | {sum(item['calls'].values())} "
             f"| {_tokens(item) or '—'} | {('`' + item['model'] + '`') if item['model'] else '—'}{attempts} |")
     return lines + ["", "</details>"]
+
+
+# ------------------------------------------------- when it starts and when it ends
+class Running:
+    """When the reviews under way in this process should end, for those that wait behind them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ends: Dict[Tuple[str, int], float] = {}
+
+    def expect(self, repo: str, number: int, end: float) -> None:
+        with self._lock:
+            self._ends[(repo.lower(), number)] = end
+
+    def done(self, repo: str, number: int) -> None:
+        with self._lock:
+            self._ends.pop((repo.lower(), number), None)
+
+    def end_of(self, repo: str, number: int) -> Optional[float]:
+        with self._lock:
+            return self._ends.get((repo.lower(), number))
+
+
+def starts(
+    running: Sequence[Tuple[float, bool]], waiting: Sequence[bool], *, slots: int, update_slots: int, each: float,
+) -> List[float]:
+    """Seconds until each waiting review starts, in the order they are taken.
+
+    ``running`` holds, per review under way, the seconds it still needs and
+    whether it takes an update slot; ``waiting`` whether each one in the queue
+    does. Every waiting review counts ``each`` seconds. An update that finds its
+    own slots taken lets a first review behind it go ahead, as the scheduler does.
+    """
+    busy = [(max(end, 0.0), update) for end, update in running]
+    left = list(enumerate(waiting))
+    found = [math.inf] * len(waiting)
+    now = 0.0
+    while left:
+        for place, update in list(left):
+            if len(busy) >= slots:
+                break
+            if update and sum(1 for _, taken in busy if taken) >= update_slots:
+                continue
+            found[place] = now
+            busy.append((now + each, update))
+            left.remove((place, update))
+        if not left or not busy:
+            break
+        now = min(end for end, _ in busy)
+        busy = [(end, update) for end, update in busy if end > now]
+    return found
+
+
+def _zone(name: Any) -> Optional[dt.tzinfo]:
+    if isinstance(name, str) and name.strip() and ZoneInfo is not None:
+        try:
+            return ZoneInfo(name.strip())
+        except (KeyError, ValueError, OSError):  # ZoneInfoNotFoundError is a KeyError
+            pass
+    return None
+
+
+def is_zone(name: Any) -> bool:
+    return _zone(name) is not None
+
+
+def zone(name: Any) -> dt.tzinfo:
+    """The time zone people read times in (``display_time_zone``); UTC for an unknown name."""
+    return _zone(name) or dt.timezone.utc
+
+
+def clock(moment: dt.datetime, where: dt.tzinfo, *, day: bool = False, named: bool = True) -> str:
+    """"19:02 KST", with ``day`` "12-30 19:02 KST"."""
+    return moment.astimezone(where).strftime(("%m-%d " if day else "") + "%H:%M" + (" %Z" if named else ""))
+
+
+_WORDS = {
+    "ko": {
+        "to": " ~ ", "started": "시작", "expected": "예상 완료", "finished": "종료", "took": "{span} 걸렸습니다",
+        "basis": "비슷한 크기의 최근 리뷰 {samples}건이 걸린 시간({range})을 기준으로 했습니다.",
+        "unknown": "예상 완료 시각은 아직 말할 수 없습니다. 참고할 지난 리뷰가 부족합니다.",
+        "late": "평소보다 오래 걸리고 있습니다.", "working": "지금 일하는 중: {names}.", "since": "{name} ({span}째)",
+        "queued": "대기 중", "place": "앞에 {ahead}건이 기다리고 있습니다", "next": "다음 차례입니다", "running": "지금 {running}건을 리뷰하고 있습니다",
+        "start": "예상 시작", "about": "{time}쯤", "becomes": "리뷰가 시작되면 이 코멘트에 진행 상황이 표시됩니다.",
+        "draft": "이 PR은 다시 초안이 되어 대기열에서 빠졌습니다. 리뷰 준비가 되면 다시 들어갑니다.",
+    },
+    "en": {
+        "to": " to ", "started": "Started", "expected": "Expected to finish", "finished": "Finished", "took": "took {span}",
+        "basis": "Based on how long the last {samples} reviews of a similar size took ({range}).",
+        "unknown": "When it will finish cannot be said yet: there are too few past reviews to go by.",
+        "late": "This is taking longer than usual.", "working": "At work now: {names}.", "since": "{name} (for {span})",
+        "queued": "Queued", "place": "{ahead} ahead of this one", "next": "this one is next", "running": "{running} under review now",
+        "start": "Expected to start", "about": "about {time}", "becomes": "Once the review starts, this comment shows its progress.",
+        "draft": "This pull request is a draft again and left the queue. It comes back once it is ready for review.",
+    },
+}
+
+
+def words(language: str) -> Dict[str, str]:
+    return _WORDS.get(language, _WORDS["en"])
+
+
+def schedule_lines(
+    language: str, started: dt.datetime, expected: Optional[Range], now: dt.datetime, where: dt.tzinfo, *,
+    finished: bool = False, working: Sequence[Tuple[str, float]] = (),
+) -> List[str]:
+    """When the review started and when it will be done, or was; past the upper end, who is still ``working`` and for how long."""
+    say = words(language)
+    begun = f"**{say['started']}** {clock(started, where, day=True)}"
+    if finished:
+        took = say["took"].format(span=span((now - started).total_seconds()))
+        return [f"{begun} · **{say['finished']}** {clock(now, where)} · {took}"]
+    if expected is None:
+        return [begun, "", say["unknown"]]
+    low, high = (started + dt.timedelta(seconds=seconds) for seconds in (expected.low, expected.high))
+    until = f"{clock(low, where, named=False)}{say['to']}{clock(high, where)}"
+    lines = [f"{begun} · **{say['expected']}** {until}", ""]
+    if now > high:
+        names = ", ".join(say["since"].format(name=name, span=span(seconds)) for name, seconds in working)
+        return lines + [say["late"] + (" " + say["working"].format(names=names) if names else "")]
+    return lines + [say["basis"].format(samples=expected.samples, range=spans(expected.low, expected.high))]
+
+
+def queue_lines(language: str, ahead: int, running: int, start: Optional[dt.datetime], where: dt.tzinfo) -> List[str]:
+    """The place of a pull request that waits, and when its review should start."""
+    say = words(language)
+    parts = [f"**{say['queued']}**", say["place"].format(ahead=ahead) if ahead else say["next"], say["running"].format(running=running)]
+    if start is not None:
+        parts.append(f"**{say['start']}** " + say["about"].format(time=clock(start, where)))
+    return [" · ".join(parts), "", say["becomes"]]
+
+
+def next_five(moment: dt.datetime) -> dt.datetime:
+    """Rounded up to five minutes: no queue knows it better."""
+    return moment + dt.timedelta(seconds=-(moment.minute * 60 + moment.second + moment.microsecond / 1e6) % 300)

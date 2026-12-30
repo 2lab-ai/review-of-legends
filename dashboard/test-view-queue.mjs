@@ -29,6 +29,15 @@ function run(overrides = {}) {
 
 const noop = () => {};
 
+describe('a running attempt', () => {
+  it('says when it should be done', () => {
+    const timing = { total: 30, usual: { low: 1080, middle: 1300, high: 1800 } };
+    const tree = render([run({ status: 'running', created_at: new Date().toISOString(), timing })]);
+    assert.match(row(tree, 'run-1').textContent, /expected to finish \d\d:\d\d to \d\d:\d\d/);
+    assert.doesNotMatch(row(render([run({ timing })]), 'run-1').textContent, /expected to finish/);
+  });
+});
+
 function render(runs, route = parseHash('#history')) {
   const previous = globalThis.document;
   globalThis.document = createDomShim().document;

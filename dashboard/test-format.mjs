@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import {
   agentProgress,
   durationBetween,
+  expectedFinish,
   footerText,
   formatCount,
   formatDurationSeconds,
@@ -69,6 +70,25 @@ describe('status vocabulary', () => {
     assert.equal(retryStatusLabel('queued'), 'Queued for dispatch');
     assert.equal(retryStatusLabel('succeeded'), 'Dispatch completed');
     assert.equal(retryStatusLabel('mystery'), 'mystery');
+  });
+});
+
+describe('when a running attempt should be done', () => {
+  const at = (iso, seconds) => {
+    const time = new Date(Date.parse(iso) + seconds * 1000);
+    return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+  };
+  const running = { status: 'running', created_at: BASE, timing: { total: 40, usual: { low: 1080, middle: 1300, high: 1800 } } };
+
+  it('is a range of clock times, and says so once it is over', () => {
+    assert.equal(expectedFinish(running, Date.parse(BASE) + 60_000), `expected to finish ${at(BASE, 1080)} to ${at(BASE, 1800)}`);
+    assert.equal(expectedFinish(running, Date.parse(BASE) + 1_900_000), `longer than usual, expected by ${at(BASE, 1800)}`);
+  });
+
+  it('is left out for one that ended, and without past reviews to go by', () => {
+    for (const run of [null, {}, { ...running, status: 'succeeded' }, { ...running, timing: null }, { ...running, timing: { total: 3, usual: null } }, { ...running, created_at: '' }]) {
+      assert.equal(expectedFinish(run), null);
+    }
   });
 });
 

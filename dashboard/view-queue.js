@@ -9,6 +9,7 @@
 import { cell, el, headerCell, statusChip } from './dom.js';
 import {
   agentProgress,
+  expectedFinish,
   formatCount,
   formatTimestamp,
   prLabel,
@@ -121,6 +122,7 @@ function statusCell(run, { hasActiveRetry }) {
     el('div', { class: 'row__meta' }, [
       run.stage ? el('span', { text: run.stage }) : null,
       progress ? el('span', { text: progress.label }) : null,
+      expectedFinish(run) ? el('span', { text: expectedFinish(run) }) : null,
       hasActiveRetry ? el('span', { class: 'row__flag', text: 'retry dispatch in queue' }) : null,
     ]),
   ]);

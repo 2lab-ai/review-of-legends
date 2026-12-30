@@ -59,9 +59,11 @@
   "summary_marker": "<!-- review-of-legends-executive-summary -->",
   "progress_marker": "<!-- review-of-legends-progress -->",
   "visual_marker": "<!-- review-of-legends-visual-pr -->",
+  "_progress_comment_comment": "The live comment on the pull request: when the review started, when it should be done, and before that its place in the queue. display_time_zone: the zone those times are printed in (an IANA name such as Asia/Seoul).",
   "progress_comment": {
     "enabled": true
   },
+  "display_time_zone": "UTC",
   "dashboard": {
     "_comment": "enabled: record reviews in the history store (data/dashboard/dashboard.sqlite3); author commands (@review-of-legends lang, settings, review, feedback) need it. public_url: the HTTPS origin of the optional web dashboard; commit statuses and retrigger badges link there when set.",
     "enabled": true

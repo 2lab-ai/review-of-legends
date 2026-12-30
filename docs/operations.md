@@ -79,6 +79,18 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   comment — once per PR, never blocking the review. See below.
 - Each posted PR review includes the running service version from `VERSION`. In deployed builds,
   that version is the release tag (for example `v1.0.3`) written by CI (see *Versions*).
+- **When it will be done.** The live comment on the pull request opens with the time the review
+  started and the time it should be done, a range taken from the posted reviews of the most similar
+  size (*The orchestrator*, "Usual"; with fewer than five there is none). Once the upper end has passed, the comment
+  says so and names who is still at work. When it is over: how long it took. The pending
+  `required` status carries the same range, so the merge box shows it too, and so does the dashboard.
+- **While it waits.** A pull request that has waited 45 seconds for a free slot gets the same comment
+  with its place in the queue and, when every running review has an estimate, the time it should start.
+  It is written again when that changes, at most every three minutes for one pull request and three
+  times in one watch.
+- `display_time_zone` in `config/reviewer.json` is the zone of these times (an IANA name such as
+  `Asia/Seoul`; default UTC). They are written in the author's review language when that is Korean or
+  English, else in `mentions.default_reply_language`.
 - While the review agents run, a live progress comment is posted on the PR and updated as each
   agent finishes, showing per-agent focus, status, and a short result summary. Disable it with
   `progress_comment.enabled` set to `false` in `config/reviewer.json`.
