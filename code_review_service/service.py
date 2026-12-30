@@ -2333,8 +2333,9 @@ class GitHubClient:
                     raise ServiceError(f"GitHub API {method} {url}: not sent, {quota} requests left is under the "
                                        f"reserve of {FILL_CHECK_QUOTA_RESERVE:,}")
                 with urllib.request.urlopen(request, timeout=60 if left is None else left) as response:
-                    # Its success, and not a page of something between here and GitHub.
-                    succeeded = "json" in str(response.headers.get("Content-Type") or "").lower()
+                    # Its own success, and not the page of something between here and GitHub.
+                    succeeded = bool(response.headers.get("X-GitHub-Request-Id")) and "json" in str(
+                        response.headers.get("Content-Type") or "").lower()
                     self._note_rate_limit(response.headers)
                     self._note_server_time(response.headers)
                     expected = str(response.headers.get("Content-Length") or "").strip()
@@ -3098,8 +3099,9 @@ def reviewed_status_heads(bucket: dict[str, Any]) -> dict[str, Any]:
     return heads if isinstance(heads, dict) else {}
 
 
-#: In a repository's bucket: PR number -> ``{"head", "context", "state", "description"}`` of the last word on a
-#: required check that never left this host. The watcher sends it (scheduler._send_unsent_checks).
+#: In a repository's bucket: PR number -> ``{"head", "context", "state", "description", "url"}`` of the last word on a
+#: required check that never left this host. The watcher sends it (scheduler._send_unsent_checks) unless the pull
+#: request has said something newer on the check since.
 UNSENT_CHECKS = "unsent_checks"
 
 
@@ -8092,7 +8094,9 @@ def review_pr(
                 return
             unsent.pop(str(number), None)
             if state_name:
-                unsent[str(number)] = {"head": str(head_sha), "context": status_context, "state": state_name, "description": description}
+                unsent[str(number)] = {
+                    "head": str(head_sha), "context": status_context, "state": state_name, "description": description,
+                    "url": required_status_target(config, recorder.run_id, pr)}
             state[UNSENT_CHECKS] = unsent
             if state_path is not None:
                 try:
@@ -8105,6 +8109,7 @@ def review_pr(
         if not required_ids or dry_run:
             return
         was_open, status_open, status_unsent = status_open, state_name == "pending", None
+        keep_unsent()  # first: what an earlier attempt left must not go out after this
         try:
             client.create_commit_status(
                 str(head_sha),
@@ -8119,8 +8124,6 @@ def review_pr(
                 status_open, status_unsent = True, (state_name, description)  # once more when the attempt ends
                 keep_unsent(state_name, description)
             status_notes.append(f"The {status_context} commit status ({state_name}) could not be set.")
-        else:
-            keep_unsent()
 
     def close_status() -> None:
         """The last word on a check left open: what could not be sent, else that the attempt did not finish."""

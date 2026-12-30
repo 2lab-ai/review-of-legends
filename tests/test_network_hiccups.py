@@ -33,10 +33,12 @@ class Answer(io.BytesIO):
     """An HTTP answer; ``breaks`` is raised while its body is read."""
 
     def __init__(self, payload: object = None, breaks: Exception | None = None, raw: bytes | None = None, kind: str = "application/json",
-                 status: int = 200) -> None:
+                 status: int = 200, github: bool = True) -> None:
         super().__init__(json.dumps(payload).encode() if raw is None else raw)
         self.breaks, self.status, self.headers = breaks, status, Message()
         self.headers["Content-Type"] = kind + "; charset=utf-8"
+        if github:
+            self.headers["X-GitHub-Request-Id"] = "0AB1:2"
 
     def read(self, *args: object) -> bytes:
         if self.breaks is not None:
@@ -178,7 +180,8 @@ class RequestTest(unittest.TestCase):
                 self.assertEqual(len(asked), 1)
 
     def test_a_page_of_something_in_between_is_no_success(self) -> None:
-        for answer in (Answer(raw=b"<html>blocked</html>", kind="text/html"), Answer(breaks=TimeoutError(), kind="text/html")):
+        for answer in (Answer(raw=b"<html>blocked</html>", kind="text/html"), Answer(breaks=TimeoutError(), kind="text/html"),
+                       Answer(raw=b'{"error": "blocked', github=False)):
             patch, _ = answering([answer])
             with patch, self.assertRaises(svc.ServiceError) as caught:
                 client().create_review(1, "a" * 40, "body", [])
@@ -332,6 +335,26 @@ class PostedOnceTest(unittest.TestCase):
         self.assertEqual({key: ledger[svc.UNSENT_CHECKS]["3"][key] for key in ("head", "state")}, {"head": "abc123456789", "state": "error"},
                          "a daemon that starts again at this moment knows what to send")
         self.assertEqual(state[svc.UNSENT_CHECKS], {}, "and it is forgotten once it is there")
+
+    def test_an_attempt_takes_back_what_an_earlier_one_could_not_send(self) -> None:
+        old = {"head": "abc123456789", "context": "review-of-legends/required/main", "state": "success", "description": "passed", "url": ""}
+        state: dict = {"reviewed": {}, svc.UNSENT_CHECKS: {"3": old}}
+        seen: list = []
+        client = _FakeClient()
+        client.repo = "owner/repo"
+
+        def set_status(sha, state_name, *args, **kwargs):
+            seen.append((state_name, dict(state[svc.UNSENT_CHECKS])))
+            raise TimeoutError("timed out")
+
+        client.create_commit_status = set_status
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(svc, "list_files_of_base", side_effect=svc.ServiceError("away")), \
+             self.assertRaises(svc.ServiceError):
+            config = _make_config(Path(tmp) / "work")
+            config["agents"][0]["required"] = True
+            svc.review_pr(client, config, ROOT / "config" / "reviewer.json",
+                          {"number": 3, "head": {"sha": "abc123456789"}, "title": "t", "body": "", "user": {"login": "x"}}, state)
+        self.assertEqual(seen[0], ("pending", {}), "an old success must not go out over the check of this attempt")
 
 
 class CloneTest(unittest.TestCase):
