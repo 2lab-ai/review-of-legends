@@ -31,7 +31,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 #: Dashboard store key of the operator's per-repository choices:
 #: ``{"repositories": {"owner/name": {"enabled": bool}}}``.
@@ -493,11 +493,28 @@ def blockers(
     return reasons
 
 
-def approval_body(version: str, head_sha: str) -> str:
-    return (
-        f"Approved automatically by Review of Legends {version}: every changed file was reviewed "
-        f"and every reviewer agent passed on `{head_sha[:12]}` (no P0/P1 finding, no failed required reviewer)."
-    )
+def approval_body(version: str, head_sha: str, dismissed_by: Sequence[str] = ()) -> str:
+    """What the approval says. ``dismissed_by``: who dismissed P0/P1 findings of the pull request (dismissals.py)."""
+    opening = f"Approved automatically by Review of Legends {version}: every changed file was reviewed "
+    if dismissed_by:
+        return opening + (
+            f"and no P0/P1 finding is left open on `{head_sha[:12]}`. Not counted are the ones dismissed on this pull request by "
+            + ", ".join(f"`{login}`" for login in dismissed_by) + "."
+        )
+    return opening + f"and every reviewer agent passed on `{head_sha[:12]}` (no P0/P1 finding, no failed required reviewer)."
+
+
+def can_approve(config: Dict[str, Any], config_dir: Path, repo: str, stored: Any, readable: bool, log: Callable[[str], None]) -> bool:
+    """Whether a passing head of ``repo`` would be approved here at all: the switch is on and there is a usable key."""
+    if not repository_settings(config, repo, stored, readable=readable)["enabled"]:
+        return False
+    return _usable_token(config, config_dir, repo, log)[0] is not None
+
+
+def may_pass(exc: Exception) -> bool:
+    """Whether the same call may work a little later: no answer, a 5xx or a rate limit, not a refusal."""
+    status = _status(exc)
+    return status is None or status >= 500 or status == 408 or is_rate_limited(exc)
 
 
 def _mine_approved(reviews: List[Dict[str, Any]], login: str) -> List[Dict[str, Any]]:
@@ -659,6 +676,8 @@ def settle(
     runner: Callable[..., Any] = subprocess.run,
     scope_base: str = "",
     scope_holds: Optional[Callable[[str], bool]] = None,
+    dismissed_by: Sequence[str] = (),
+    on_failure: Callable[[Exception], None] = lambda exc: None,
 ) -> str:
     """Approve a passing reviewed head, or take back the approver's approval of a failing one.
 
@@ -677,6 +696,8 @@ def settle(
     ``scope_base`` is the base commit the review read its scope at (the
     repository's own file); when the pull request's base moved since,
     ``scope_holds(new base)`` must say that scope still applies there.
+    ``dismissed_by`` goes into the approval's text (approval_body).
+    ``on_failure`` gets the exception that ended this without a decision.
     """
     prefix = f"{repo} pr #{number}"
     wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
@@ -688,7 +709,7 @@ def settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
             runner, prefix, scope_base, scope_holds, wrote=wrote, identity=identity,
-            dismissed=dismissed,
+            dismissed=dismissed, dismissed_by=dismissed_by,
         )
 
     def suffix() -> str:
@@ -726,9 +747,11 @@ def settle(
                             "request's reviews." + suffix())
         return note + suffix()
     except ApproverError as exc:
+        on_failure(exc)
         log(f"{prefix}: WARNING auto-approve failed: {exc}")
         return f"Not approved: {exc}."
     except Exception as exc:  # noqa: BLE001 - the review is posted; approval never fails it
+        on_failure(exc)
         log(f"{prefix}: WARNING auto-approve failed: {exc!r}")
         return "Not approved: auto-approve failed; see the service log."
 
@@ -760,6 +783,7 @@ def _settle(
     wrote: Dict[str, bool],
     identity: Dict[str, str],
     dismissed: Optional[List[int]] = None,
+    dismissed_by: Sequence[str] = (),
 ) -> str:
     """settle, one try. A scope that cannot be checked takes the head's approval back, then raises
     _ScopeUnknown to try again, unless the dismissal failed or GitHub rate-limits. On a retry
@@ -948,7 +972,7 @@ def _settle(
             return refuse("Not approved: the approver key was removed or replaced during the retries.")
     wrote["approval"] = True
     try:
-        posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha), **kwargs)
+        posted = approve(gh_bin, token, repo, number, head_sha, approval_body(version, head_sha, dismissed_by), **kwargs)
     except ApproverError as exc:
         if exc.status is not None and exc.status < 500 and exc.status not in (408, 429):
             raise  # refused: nothing was created

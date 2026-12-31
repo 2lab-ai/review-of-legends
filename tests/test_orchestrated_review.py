@@ -95,6 +95,9 @@ class _Client(_FakeClient):
 class Review(unittest.TestCase):
     """``self.lead``: the orchestrator's turns, each a list of tool calls or a function of the request that gives one."""
 
+    new_client = _Client
+    before = after = None  # other files than BEFORE and AFTER
+
     def setUp(self) -> None:
         self.lead: list = []
         self.reviewers = {"correctness": [LOST], "security": [], "tests": []}
@@ -119,14 +122,15 @@ class Review(unittest.TestCase):
             return found
         return say(json.dumps({"summary": f"{agent} looked", "overall_correctness": "patch is correct", "findings": found}))
 
-    def review(self, required=("correctness",), reuse=None, **config_more):
-        self.client = _Client()
+    def review(self, required=("correctness",), reuse=None, bucket=None, then=None, **config_more):
+        """``bucket``: the repository's part of the ledger; ``then(config, config_path)`` runs before the files go."""
+        self.client = self.new_client()
         self.store = FakeStore()
         self.logged: list = []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             origin = root / "origin"
-            base, head = make_change(origin, BEFORE, AFTER)
+            base, head = make_change(origin, self.before or BEFORE, self.after or AFTER)
             (root / "config").mkdir()
             for agent in self.reviewers:
                 (root / f"{agent}.md").write_text(f"FOCUS OF {agent}.\n\nMore.", encoding="utf-8")
@@ -152,8 +156,10 @@ class Review(unittest.TestCase):
                 reuse = reuse(head, base)
             with mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: git(root, "clone", "-q", str(origin), str(run_dir))), \
                  mock.patch.object(svc, "log", self.logged.append):
-                posted = svc.review_pr(self.client, config, config_path, pr, {"reviewed": {}}, reuse_results=reuse,
+                posted = svc.review_pr(self.client, config, config_path, pr, {"reviewed": {}} if bucket is None else bucket, reuse_results=reuse,
                                        recorder=dx.DashboardRecorder(self.store, logger=lambda message: None))
+                if then is not None:
+                    then(config, config_path)
             traces = list((root / "work").rglob("tools.jsonl"))
             self.trace = [json.loads(line) for line in traces[0].read_text(encoding="utf-8").splitlines()] if traces else []
         self.run_row = next(iter(self.store.runs.values()))

@@ -17,6 +17,8 @@ The report is a model's answer, so this module does not take its word for it:
 - a P0/P1 the report keeps needs such a quote as well: a check that opened
   nothing is no check. Without one the raised findings behind it stay as they
   were raised, and one of the orchestrator's own is not posted;
+- a finding that a person dismissed on this pull request is left out without a
+  word, once it is shown to be that one (dismissals.py);
 - what is wrong goes back to the model, which repairs it; after
   ``MAX_REPAIRS`` rounds the report is settled by these rules instead.
 
@@ -32,7 +34,7 @@ import json
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from . import timing
+from . import dismissals, timing
 
 ID = "orchestrator"
 SETTING = "orchestrator"
@@ -74,6 +76,8 @@ WHY = {
 }
 #: The only reasons that can leave out a P0/P1.
 WHY_BLOCKING = (WRONG, BY_DESIGN)
+#: A person closed it on this pull request. It takes the number of that dismissal, and the review does not mention it.
+DISMISSED = "dismissed"
 LOWERED = "lowered"
 UNPROVEN = "unproven"
 MERGED = "merged"
@@ -97,10 +101,11 @@ _EVIDENCE = {
 }
 
 
-def tool_definitions(agent_ids: Sequence[str], more: bool = False) -> List[Dict[str, Any]]:
+def tool_definitions(agent_ids: Sequence[str], more: bool = False, dismissible: bool = False) -> List[Dict[str, Any]]:
     """The orchestrator's own tools, beside the review tools every reviewer has.
 
-    ``more``: it can make reviewers of its own, so the list of those it may call is open.
+    ``more``: it can make reviewers of its own, so the list of those it may call is open. ``dismissible``: people
+    can dismiss findings of this pull request, also while the review runs.
     """
     tools: List[Dict[str, Any]] = [
         {
@@ -179,7 +184,10 @@ def tool_definitions(agent_ids: Sequence[str], more: bool = False) -> List[Dict[
                             "type": "object",
                             "properties": {
                                 "id": {"type": "string"},
-                                "why": {"type": "string", "enum": list(WHY)},
+                                "why": {"type": "string", "enum": [*WHY, *([DISMISSED] if dismissible else [])]},
+                                **({"dismissed": {
+                                    "type": "string", "description": "only with why \"dismissed\": the id of the dismissed finding it is, such as D3",
+                                }} if dismissible else {}),
                                 "reason": {"type": "string", "description": "one or two plain sentences: what the code really does"},
                                 "observation": {
                                     "type": "boolean",
@@ -295,11 +303,12 @@ def rules_block(repository_rules: str) -> str:
 
 def render_prompt(
     repo: str, pr: Mapping[str, Any], instructions: str, *, effort: str = DEFAULT_EFFORT, repository_rules: str = "",
-    answered: str = "", comments_excluded: bool = False, required: Sequence[str] = (), memory: str = "",
+    answered: str = "", comments_excluded: bool = False, required: Sequence[str] = (), memory: str = "", dismissed: str = "",
 ) -> str:
     """The orchestrator's prompt. It names no changed line: the change is behind the tools.
 
-    ``memory`` is what it knows about the repository from before (repo_memory.Memory.block).
+    ``memory`` is what it knows about the repository from before (repo_memory.Memory.block), ``dismissed`` what
+    people dismissed on this pull request (dismissals.Dismissed.block).
     """
     blocks = [
         "You lead the review of one pull request in an automated review system.",
@@ -312,6 +321,8 @@ def render_prompt(
         blocks.append(memory)
     if answered:
         blocks.append(answered)
+    if dismissed:
+        blocks.append(dismissed)
     if comments_excluded:
         blocks.append(COMMENTS_EXCLUDED)
     if required:
@@ -345,7 +356,7 @@ Begin with {REVIEW_STATUS} and changed_files. You are done when {SUBMIT_REPORT} 
 
 def render_reviewer_prompt(
     repo: str, pr: Mapping[str, Any], agent_prompt: str, *, repository_rules: str = "", answered: str = "",
-    comments_excluded: bool = False, assignment: str = "", paths: Sequence[str] = (),
+    comments_excluded: bool = False, assignment: str = "", paths: Sequence[str] = (), dismissed: str = "",
 ) -> str:
     """The prompt one reviewer reads: its subject, its assignment and its answer's shape; never a diff."""
     # The assignment is another model's text, written after it read the pull request. That is the point of an
@@ -366,6 +377,8 @@ def render_reviewer_prompt(
     blocks.append(rules_block(repository_rules))
     if answered:
         blocks.append(answered)
+    if dismissed:
+        blocks.append(dismissed)
     if comments_excluded:
         blocks.append(COMMENTS_EXCLUDED)
     blocks.append(f"""How to work:
@@ -473,6 +486,8 @@ class Report:
     lowered: List[Left] = dataclasses.field(default_factory=list)
     #: Raised findings posted as part of one on another file: often one cause, but the reader can check.
     merged: List[Left] = dataclasses.field(default_factory=list)
+    #: Raised findings that a person dismissed on this pull request. Nobody hears of them again.
+    dismissed: List[Raised] = dataclasses.field(default_factory=list)
     #: Whether the answer was a report at all. One that never was says nothing about the change.
     usable: bool = True
 
@@ -560,8 +575,14 @@ def _priority(value: Any) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
-def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tuple[Report, List[str]]:
+def read_report(
+    answer: Any, raised: Mapping[str, Raised], lookup: Lookup, dismissed: Optional[dismissals.Dismissed] = None,
+) -> Tuple[Report, List[str]]:
     """``(the report settled by the rules, what the model has to repair)``.
+
+    ``dismissed`` is what people dismissed on this pull request. A finding that
+    is one of them beyond doubt is left out whatever the report does with it;
+    for one in other words the report has to name it, and that is checked.
 
     The report is complete whatever the answer holds: what is missing or not
     backed by the code stays as the reviewer raised it. ``problems`` is empty
@@ -616,6 +637,13 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         covered = [found for found in (take(source, place) for source in dict.fromkeys(map(str, sources))) if found]
         if not covered and any(source in settled for source in map(str, sources)):
             continue  # it says again what an earlier one of the list already says
+        again = dismissed.unnamed(item) if dismissed else ""
+        if dismissed and again and not any(dismissed.why_not(source.raw, again) for source in covered):
+            problems.append(f"{place} is {again}, which a person dismissed: leave it out")
+            for source in covered:
+                settled[source.id] = place
+                report.dismissed.append(source)
+            continue
         assert priority is not None
         worst = min((source.priority if source.priority is not None else 1 for source in covered if source.blocking), default=None)
         note = problem = ""
@@ -672,6 +700,15 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         if found is None:
             continue
         why, reason = str(item.get("why") or "").strip().lower(), _squeeze(_text(item.get("reason"), MAX_REASON_CHARS))
+        if why == DISMISSED and dismissed:
+            not_that = dismissed.why_not(found.raw, item.get("dismissed"))
+            if not_that:
+                problems.append(f"{place} ({found.id}): {not_that}")
+                named.add(found.id)
+                continue  # stays as raised
+            settled[found.id] = place
+            report.dismissed.append(found)
+            continue
         evidence = _evidence(item.get("evidence"), lookup, [found.raw])
         problem = ""
         if why not in WHY or not reason:
@@ -696,6 +733,10 @@ def read_report(answer: Any, raised: Mapping[str, Raised], lookup: Lookup) -> Tu
         # finding with the reason and the lines, and softened() keeps such a head from automatic approval.
         settled[found.id] = place
         report.left.append(Left(found, why, reason, evidence))
+    for item in raised.values():
+        if dismissed and item.id not in settled and dismissed.unnamed(item.raw):
+            settled[item.id] = "the dismissed ones"
+            report.dismissed.append(item)
     forgotten = [item for item in raised.values() if item.id not in settled]
     silent = [item.id for item in forgotten if item.id not in named]
     if silent:

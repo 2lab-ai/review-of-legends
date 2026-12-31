@@ -35,6 +35,7 @@ from . import anchors
 from . import approver
 from . import contributors
 from . import dashboard_execution
+from . import dismissals
 from . import gate
 from . import made_reviewers
 from . import mentions
@@ -252,13 +253,13 @@ OVERDUE_NOTE_SECONDS = 180.0
 COMMENT_WAIT_SECONDS = 60.0
 #: Before the second try to write how an attempt ended: nothing corrects that comment later.
 LAST_WORD_RETRY_SECONDS = 5.0
-_comment_turns: dict[tuple[str, int], threading.Lock] = {}
+_comment_turns: dict[tuple[str, int, str], threading.Lock] = {}
 
 
-def comment_turn(repo: str, number: int) -> threading.Lock:
-    """Who holds it writes the live comment of this pull request: two that find none at the same time would post two."""
+def comment_turn(repo: str, number: int, comment: str = "progress") -> threading.Lock:
+    """Who holds it writes that comment of this pull request: two that find none at the same time would post two."""
     with STATE_LOCK:
-        return _comment_turns.setdefault((repo.lower(), int(number)), threading.Lock())
+        return _comment_turns.setdefault((repo.lower(), int(number), comment), threading.Lock())
 
 #: When the reviews under way should end; the scheduler tells those behind them when it is their turn.
 RUNNING = timing.Running()
@@ -400,6 +401,7 @@ def load_config(path: Path) -> dict[str, Any]:
     try:
         token_file = notify.settings(config)["token_file"]
         repo_memory.settings(config)
+        dismissals.settings(config)
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
     if token_file:
@@ -2767,6 +2769,57 @@ class GitHubClient:
             "complete": isinstance(total, int) and total <= len(nodes),
         }
 
+    def comment_history(self, node_id: str, after: str = "") -> dict[str, Any] | None:
+        """An issue comment as it is now, and its versions since the edit ``after``; None when it was deleted.
+
+        ``{"body", "before", "edits"}``: ``edits`` are ``{"id", "at", "login", "bot", "body"}``, oldest first, each with the
+        whole text it left behind (None for a version somebody removed). GitHub keeps no history of a comment nobody
+        edited; the first edit adds two entries, the text as posted and the edit. ``before`` is the text ``after``
+        left behind, None when that edit is not found within COMMENT_HISTORY_PAGES: then ``edits`` are all there are.
+        """
+        query = (
+            "query($id: ID!, $cursor: String) { node(id: $id) { ... on IssueComment { body "
+            "userContentEdits(first: 50, after: $cursor) { pageInfo { hasNextPage endCursor } "
+            "nodes { id createdAt diff editor { __typename login } } } } } }"
+        )
+        edits: list[dict[str, Any]] = []
+        body: str | None = None
+        cursor: str | None = None
+        for _ in range(COMMENT_HISTORY_PAGES):
+            answer = self.request("POST", "graphql", {"query": query, "variables": {"id": node_id, "cursor": cursor}})
+            errors = answer.get("errors") if isinstance(answer, dict) else None
+            data = answer.get("data") if isinstance(answer, dict) else None
+            node = data.get("node") if isinstance(data, dict) else None
+            if any(isinstance(item, dict) and item.get("type") == "NOT_FOUND" for item in errors or []):
+                return None
+            if errors or not isinstance(node, dict) or not isinstance(node.get("body"), str):
+                error = ServiceError(f"the history of comment {node_id} is unreadable: {str(errors or answer)[:300]}")
+                if any(isinstance(item, dict) and (item.get("type") == "RATE_LIMITED" or "rate limit" in
+                       str(item.get("message", "")).lower()) for item in errors or []):
+                    error.status_code = 403  # type: ignore[attr-defined]  # read as a rate-limit refusal
+                    error.args = (f"GitHub API rate limit: {error}",)
+                raise error
+            body = node["body"] if body is None else body
+            history = node.get("userContentEdits") or {}
+            for item in history.get("nodes") or []:
+                editor = item.get("editor") or {}
+                edit = {
+                    "id": str(item.get("id") or ""), "at": str(item.get("createdAt") or ""), "login": str(editor.get("login") or ""),
+                    "bot": editor.get("__typename") == "Bot", "body": item["diff"] if isinstance(item.get("diff"), str) else None,
+                }
+                if after and edit["id"] == after:
+                    return {"body": body, "before": edit["body"], "edits": edits[::-1]}
+                edits.append(edit)
+            page = history.get("pageInfo") or {}
+            cursor = page.get("endCursor")
+            if not page.get("hasNextPage") or not cursor:
+                break
+        return {"body": body, "before": None, "edits": edits[::-1]}
+
+    def list_comments_of_review(self, number: int, review_id: int) -> list[dict[str, Any]]:
+        """The line comments that were posted with one review."""
+        return self.request("GET", f"repos/{self.repo}/pulls/{number}/reviews/{int(review_id)}/comments?per_page=100", paginate=True)
+
     def react_to_issue_comment(self, comment_id: int, content: str) -> Any:
         return self.request(
             "POST", f"repos/{self.repo}/issues/comments/{comment_id}/reactions", {"content": content}
@@ -2927,6 +2980,9 @@ class GitHubClient:
 
 # Rows per page of a repository comment listing (?per_page=).
 COMMENT_PAGE_SIZE = 100
+
+# Pages of a comment's edit history (50 versions each) read to find the last known one.
+COMMENT_HISTORY_PAGES = 6
 
 # Pages of waiting workflow runs read for one commit (100 runs each).
 WAITING_RUN_PAGES = 10
@@ -4447,18 +4503,20 @@ def render_prompt(
     comments_excluded: bool = False,
     assignment: str = "",
     paths: Iterable[str] = (),
+    dismissed: str = "",
 ) -> str:
     """The prompt one reviewer agent reads (orchestrator.render_reviewer_prompt), in the PR author's language.
 
     ``answered`` is the block of earlier findings people answered on this pull
     request (answered_findings_section); ``comments_excluded`` (the repository's
     exclude_comments) asks for no finding about comment text; ``assignment`` and
-    ``paths`` are the orchestrator's. No prompt carries a diff: the change is
+    ``paths`` are the orchestrator's; ``dismissed`` is what people dismissed on
+    this pull request (dismissals.Dismissed.block). No prompt carries a diff: the change is
     behind the review tools.
     """
     return with_language(orchestrator.render_reviewer_prompt(
         repo, pr, agent_prompt, repository_rules=repository_rules, answered=answered,
-        comments_excluded=comments_excluded, assignment=assignment, paths=list(paths),
+        comments_excluded=comments_excluded, assignment=assignment, paths=list(paths), dismissed=dismissed,
     ), language)
 
 
@@ -4490,6 +4548,7 @@ def render_summary_prompt(
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
     left_out: list[orchestrator.Left] | None = None,
+    dismissed: str = "",
 ) -> str:
     files_payload = [
         {
@@ -4530,6 +4589,9 @@ checked them in the code; the agent review results above may still mention them.
 this pull request: do not list them as open):
 {json.dumps(checked_payload, ensure_ascii=False, indent=2)}
 """
+    if dismissed:
+        # The agents were told the same, but one of their summaries may speak of it.
+        checked_block += f"\n{dismissed}\n"
     title = pr.get("title", "")
     body = pr.get("body") or ""
     number = pr.get("number")
@@ -4589,6 +4651,7 @@ def run_executive_summary_agent(
     language: str = "",
     unposted_blockers: list[Finding] | None = None,
     left_out: list[orchestrator.Left] | None = None,
+    dismissed: str = "",
 ) -> str | None:
     summary_config = config.get("executive_summary") or {}
     if not summary_config.get("enabled", False):
@@ -4598,7 +4661,7 @@ def run_executive_summary_agent(
     summary_prompt = prompt_path.read_text(encoding="utf-8")
     prompt = render_summary_prompt(
         repo, pr, files, results, findings, summary_prompt, language=language, unposted_blockers=unposted_blockers,
-        left_out=left_out,
+        left_out=left_out, dismissed=dismissed,
     )
     artifact_dir = prepare_review_artifact_dir(run_dir, artifact_root)
     try:
@@ -5048,6 +5111,7 @@ def run_agent(
     language: str = "",
     answered: str = "",
     comments_excluded: bool = False,
+    dismissed: str = "",
     call: review_session.Run | None = None,
     tools: review_session.Connection | None = None,
     seconds: float | None = None,
@@ -5057,8 +5121,8 @@ def run_agent(
     ``prompt_text`` is the prompt review_pr read at attempt start (agent_prompt_texts:
     the dashboard override, else the prompt file); None reads the file here.
     ``language`` is the PR author's output language (with_language); ``answered``
-    the earlier findings people answered on the PR (answered_findings_section).
-    ``call`` is the orchestrator's assignment, ``tools`` the reviewer's connection
+    the earlier findings people answered on the PR (answered_findings_section),
+    ``dismissed`` those they dismissed. ``call`` is the orchestrator's assignment, ``tools`` the reviewer's connection
     to the review tools, ``seconds`` what is left for reviewers in this review.
     """
     agent_id = agent["id"]
@@ -5066,7 +5130,7 @@ def run_agent(
         prompt_text = expand_path(agent["prompt_path"], config_dir).read_text(encoding="utf-8")
     prompt = render_prompt(
         repo, pr, prompt_text, repository_rules, language=language, answered=answered, comments_excluded=comments_excluded,
-        assignment=call.instructions if call else "", paths=call.paths if call else (),
+        assignment=call.instructions if call else "", paths=call.paths if call else (), dismissed=dismissed,
     )
     timeout = int(agent.get("timeout_seconds") or config.get("agent_timeout_seconds", 900))
     options: list[str] = []
@@ -6130,6 +6194,8 @@ _THREAD_META = re.compile(r"<!-- review-of-legends-finding ([A-Za-z0-9+/=]+) -->
 # existed: "_Agent: correctness; confidence: 0.90_".
 _THREAD_AGENT = re.compile(r"_Agent: ([^;\n]+); confidence: [0-9.]+_")
 FEEDBACK_INVITATION = "React with 👍 or 👎 to rate"
+# On an inline comment that carries a P0/P1, where the checklist exists.
+DISMISS_HINT = f"_Not a problem here? Tick it in the **{dismissals.HEADING}** comment of this pull request: it will not come back._"
 _SEVERITY_RANK = {"high": 1, "medium": 2, "low": 3}
 
 
@@ -6323,17 +6389,20 @@ def line_comment_groups(findings: list[Finding], limit: int, merge_same_line: bo
     return groups[:limit]
 
 
-def render_line_comment(group: list[Finding], invite_feedback: bool = False, instructions: str = "") -> dict[str, Any]:
+def render_line_comment(
+    group: list[Finding], invite_feedback: bool = False, instructions: str = "", dismissible: bool = False
+) -> dict[str, Any]:
     """One inline comment: today's format for a lone finding, one entry per finding otherwise.
 
     With ``invite_feedback`` (the feedback tally on) the comment ends with one
     line asking for a thumbs reaction, which the next review counts (G5).
     ``instructions`` is the review's instructions key (review_instructions_key);
-    the metadata line records it for G3.
+    the metadata line records it for G3. ``dismissible``: a P0/P1 says where to dismiss it.
     """
     lead = group[0]
     bodies = [finding.body for finding in group]
-    body = _line_comment_body(group, bodies, invite_feedback, instructions)
+    dismissible = dismissible and has_p0_p1_findings(group)
+    body = _line_comment_body(group, bodies, invite_feedback, instructions, dismissible)
     if len(body) > MAX_COMMENT_CHARS:
         # Over GitHub's limit the whole review would be refused: cut the finding
         # bodies to an equal share and keep every header, entry and agent line,
@@ -6341,7 +6410,7 @@ def render_line_comment(group: list[Finding], invite_feedback: bool = False, ins
         fixed = len(body) - sum(len(text) for text in bodies)
         share = max(0, (MAX_COMMENT_CHARS - fixed) // len(group) - len(_CUT_NOTE))
         bodies = [text if len(text) <= share else cut_finding_body(text, share) for text in bodies]
-        body = _line_comment_body(group, bodies, invite_feedback, instructions)
+        body = _line_comment_body(group, bodies, invite_feedback, instructions, dismissible)
     return {"path": lead.path, "line": lead.line, "side": "RIGHT", "body": body}
 
 
@@ -6418,7 +6487,9 @@ def cut_finding_body(text: str, size: int, note: str = _CUT_NOTE) -> str:
     return cut[:min(stops)].rstrip() + note
 
 
-def _line_comment_body(group: list[Finding], bodies: list[str], invite_feedback: bool, instructions: str = "") -> str:
+def _line_comment_body(
+    group: list[Finding], bodies: list[str], invite_feedback: bool, instructions: str = "", dismissible: bool = False
+) -> str:
     lead = group[0]
     header = f"**{priority_label(lead)} - {header_title(lead)}**"
     if len(group) == 1:
@@ -6430,6 +6501,8 @@ def _line_comment_body(group: list[Finding], bodies: list[str], invite_feedback:
             parts.append(text)
             parts.append(f"_confidence: {finding.confidence:.2f}_")
         body = "\n\n".join(parts)
+    if dismissible:
+        body += f"\n\n{DISMISS_HINT}"
     if invite_feedback:
         body += f"\n\n_{FEEDBACK_INVITATION} {'this finding' if len(group) == 1 else 'these findings'}._"
     return f"{body}\n\n{thread_meta_line(group, instructions)}"
@@ -8543,6 +8616,30 @@ def review_pr(
             lifecycle = finding_lifecycle_settings(config)
             answered_kwargs: dict[str, Any] = {}  # filled below, before anyone is called
 
+            def dismissed_now() -> list[dict[str, Any]]:
+                with STATE_LOCK:
+                    return dismissals.dismissed_of(state, number)
+
+            # What people dismissed on this pull request (dismissals.py). Only the App's own comment can be told from
+            # a person's, and the ticks are found with the comments the store's commands are read from.
+            dismissed = (
+                dismissals.Dismissed(dismissed_now, titles_match)
+                if dismissals.settings(config)["enabled"] and (recorder.has_store or dry_run) and posts_as_app(client) else None)
+
+            def closed_by_people(thread: ReviewThread | None) -> bool:
+                """Whether an earlier thread is about a dismissed finding: nothing speaks of that one again."""
+                return thread is not None and dismissed is not None and any(
+                    (item["link"] and item["link"] == thread.url)
+                    or (item["path"] == thread.path and normalize_finding_title(item["title"]) in thread.titles)
+                    for item in dismissed.items.values())
+
+            def dismissed_kwargs(lead: bool = False) -> dict[str, Any]:
+                block = dismissed.block(lead) if dismissed is not None else ""
+                return {"dismissed": block} if block else {}
+
+            if dismissed is not None and dismissed.items:
+                log(f"{repo} pr #{number}: {len(dismissed.items)} finding(s) dismissed by people stay out of this review")
+
             def call_reviewer(
                 run: review_session.Run, tools: review_session.Connection, seconds: float
             ) -> dict[str, Any]:
@@ -8554,6 +8651,7 @@ def review_pr(
                     **prompt_kwargs.get(run.agent, {}),
                     **language_kwargs,
                     **answered_kwargs,
+                    **dismissed_kwargs(),
                     **scope_kwargs,
                     call=run, tools=tools, seconds=seconds,
                 )
@@ -8613,6 +8711,7 @@ def review_pr(
                 usual=usual_time,
                 memory=memory,
                 roster=roster,
+                dismissed=dismissed,
             )
             for run in session.runs:
                 show_run(run)
@@ -8721,7 +8820,9 @@ def review_pr(
                 answered_stats: dict[str, int] = {}
                 try:
                     answered_block = answered_findings_section(
-                        client.list_review_threads(number), client.bot_login(), answering_author,
+                        [node for node in client.list_review_threads(number)
+                         if not closed_by_people(parse_bot_thread(node, client.bot_login(), answering_author))],
+                        client.bot_login(), answering_author,
                         stats=answered_stats,
                     )
                 except Exception as exc:  # noqa: BLE001 - the block must never cost the review
@@ -8748,7 +8849,7 @@ def review_pr(
                     with_language(orchestrator.render_prompt(
                         repo, pr, lead_instructions, effort=str(lead_ladder.get("effort") or ""),
                         repository_rules=repository_rules, required=required_ids, memory=memory.block() if memory else "",
-                        **answered_kwargs, **scope_kwargs,
+                        **answered_kwargs, **dismissed_kwargs(lead=True), **scope_kwargs,
                     ), review_language),
                     lead_settings, artifact_root=run_dir, policy=lead_ladder,
                 )
@@ -8894,8 +8995,19 @@ def review_pr(
 
             # What the reviewers raised, before the report merges it, lowers it or leaves
             # it out: thread evidence and approval go on reading this.
+            # One that a person dismissed counts for nothing from here on, and nothing speaks of it.
+            closed = {id(item.raw) for item in report.dismissed}
+            if closed:
+                results = [without_findings(result, closed) for result in results]
+                successful_agents = [result for result in results if not agent_failed(result)]
+                for run in session.runs:  # the table of the live comment counts what each one raised
+                    if run.result is not None and run.name in progress_entries:
+                        progress_entries[run.name]["summary"] = summarize_progress_result(without_findings(run.result, closed))
             raised_agents = successful_agents
-            raised = session.raised()
+            raised = {key: item for key, item in session.raised().items() if id(item.raw) not in closed}
+            if closed:
+                log(f"{repo} pr #{number}: left out {len(closed)} finding(s) raised again that a person dismissed: "
+                    + ", ".join(sorted(item.id for item in report.dismissed)))
             # A P0/P1 of the report fails the merge check when a required agent raised it, or
             # the orchestrator itself. When a required one was not called or did not finish,
             # every P0/P1 does: the lens the repository asked for is then somewhere else in the report.
@@ -8980,6 +9092,10 @@ def review_pr(
                 pr_author=answering_author,
             )
             thread_plan, threads_note = plan_review_threads(client, number, findings, lifecycle, evidence=evidence)
+            # That a dismissed finding was not raised again does not show that it is fixed.
+            thread_plan = dataclasses.replace(
+                thread_plan, resolve=tuple(thread for thread in thread_plan.resolve if not closed_by_people(thread)),
+                for_people=tuple(thread for thread in thread_plan.for_people if not closed_by_people(thread)))
             held_back = {id(finding) for finding, _ in thread_plan.held_back + thread_plan.answered}
             comment_groups = line_comment_groups(
                 [finding for finding in findings if id(finding) not in held_back],
@@ -8999,6 +9115,7 @@ def review_pr(
                     group, invite_feedback,
                     "" if any(finding.agent in reused_agents or unkeyed.intersection(finding.sources) for finding in group)
                     else instructions_key,
+                    dismissible=dismissed is not None,
                 )
                 for group in comment_groups
             ]
@@ -9039,6 +9156,7 @@ def review_pr(
                     # Only when there are some, like the language: the call stays as it was otherwise.
                     **({"unposted_blockers": unposted} if unposted else {}),
                     **({"left_out": report.left} if report.left else {}),
+                    **dismissed_kwargs(),
                     **language_kwargs,
                 )
                 session.beside_ended("executive-summary", summary_meta)
@@ -9098,6 +9216,34 @@ def review_pr(
                     client, number, str(head_sha), base_sha, str((pr.get("base") or {}).get("ref") or ""), listed_files):
                 log(f"{repo} pr #{number}: posting COMMENT instead of APPROVE: the pull request is not the reviewed diff any more")
                 review_event = "COMMENT"
+            # What an approval needs, now or after a tick. Worked out before the POST: nothing may fail between that
+            # and the ledger entry.
+            other_blockers: dict[str, Any] = {
+                "all_agents_succeeded": all_agents_succeeded,
+                # Only a pull request whose every changed file somebody read in
+                # full is approved: a file nobody opened or one left out by the
+                # scope blocks it.
+                "not_read": not_read,
+                "patch_gaps": len(patch_gaps),
+                # Approval rests on GitHub's own per-file patches only.
+                "filled": len(filled),
+                "base_confirmed": base_confirmed,
+                "instructions": instructions,
+            }
+            approval_facts: dict[str, Any] = {
+                "base_ref": str((pr.get("base") or {}).get("ref") or ""),
+                "pr_author": str((pr.get("user") or {}).get("login", "") or ""),
+                "files_total": len(files),
+                # The approval is for this diff: a retarget or a base that moved under
+                # the same head gives another one.
+                "reviewed_diff": approver.diff_identity(listed_files),
+                # The scope came from the repository's file at the review's base: a moved base
+                # approves only where that file still says the same.
+                "scope_base": base_sha,
+            }
+            checklist = checklist_items(
+                successful_agents, report, session.raised(), allowed_lines, diff_anchors, thread_plan.held_back
+            ) if dismissed is not None else []
             # ``posting`` is the stage where the irreversible POST happens: an attempt
             # interrupted here has an unknown outcome and must never be auto-retried.
             # For an operator retry this write is load-bearing (``required``): without
@@ -9182,6 +9328,20 @@ def review_pr(
             # poll cycle to repost the review. With it goes what the required check
             # has to say: nothing else would set it for a head the ledger has.
             with STATE_LOCK:
+                if dismissed is not None:
+                    # Saved with the head it belongs to; the comment is the scheduler's to write (work_on_checklist).
+                    dismissals.record_review(
+                        state, number, head=str(head_sha), items=checklist, known=dismissed.known(), language=progress_language,
+                        review_id=posted.get("id") if isinstance(posted, dict) else None, titles_match=titles_match,
+                        now=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                        approval={
+                            **approval_facts,
+                            "reasons": approver.blockers(blocking_findings=False, required_failed=False, **other_blockers),
+                            "required": {
+                                "context": status_context, "url": required_status_target(config, recorder.run_id, pr), "state": verdict[0],
+                                "failure": status_description(verdict[1] if verdict_failures else "a dismissed P0/P1 finding is open again"),
+                            } if required_ids else None,
+                        })
                 state.setdefault("reviewed", {})[str(number)] = {
                     "head_sha": head_sha,
                     **ledger_review_times(),
@@ -9242,30 +9402,14 @@ def review_pr(
                 repo=client.repo,
                 number=number,
                 head_sha=str(head_sha),
-                base_ref=str((pr.get("base") or {}).get("ref") or ""),
-                pr_author=str((pr.get("user") or {}).get("login", "") or ""),
                 reasons=approver.blockers(
-                    all_agents_succeeded=all_agents_succeeded,
                     blocking_findings=has_p0_p1_findings(findings) or raw_results_have_p0_p1(successful_agents),
                     softened_findings=report.softened(),
                     required_failed=bool(verdict_failures),
-                    # Only a pull request whose every changed file somebody read in
-                    # full is approved: a file nobody opened or one left out by the
-                    # scope blocks it.
-                    not_read=not_read,
-                    patch_gaps=len(patch_gaps),
-                    # Approval rests on GitHub's own per-file patches only.
-                    filled=len(filled),
-                    base_confirmed=base_confirmed,
-                    instructions=instructions,
+                    **other_blockers,
                 ),
-                files_total=len(files),
-                # The approval is for this diff: a retarget or a base that moved under
-                # the same head gives another one.
-                reviewed_diff=approver.diff_identity(listed_files),
-                # The scope came from the repository's file at the review's base: a moved base
-                # approves only where that file still says the same.
-                scope_base=base_sha,
+                **approval_facts,
+                dismissed_by=sorted({str(item.get("by")) for item in dismissed.items.values()}) if dismissed is not None else (),
                 scope_holds=lambda base: same_repository_config(client, base, scope_settings, config),
                 read_stored=approval_choices,  # read on every try
                 current_pr=lambda: client.get_pr(number),
@@ -9394,6 +9538,248 @@ def attempt_raised(
             log(f"{client.repo} pr #{pr.get('number')}: WARNING saying that the attempt broke off failed: {exc}")
         if pause is not None:
             time.sleep(pause)
+
+
+def without_findings(result: dict[str, Any], closed: set[int]) -> dict[str, Any]:
+    """A reviewer's result without the raw findings whose ``id()`` is in ``closed``, the ones a person dismissed.
+
+    Its own words go with them: a summary or a verdict written with such a finding in mind speaks of it. The
+    verdict comes from the findings that stay (settle_verdict).
+    """
+    findings = result.get("findings") or []
+    kept = [raw for raw in findings if id(raw) not in closed]
+    if len(kept) == len(findings):
+        return result
+    words = {key: "" for key in ("overall_correctness", "overall_explanation") if key in result}
+    return {**result, **words, "findings": kept, "summary": "What it found is in the report." if kept else "Nothing to report."}
+
+
+def checklist_items(
+    results: list[dict[str, Any]], report: orchestrator.Report, raised: dict[str, orchestrator.Raised], allowed: dict[str, set[int]],
+    diff_anchors: anchors.DiffAnchors | None, held_back: Iterable[tuple[Finding, ReviewThread]],
+) -> list[dict[str, Any]]:
+    """The P0/P1 of a review as lines of the checklist (dismissals.make_item), each problem once.
+
+    First those that ``results`` hold after the report, with a line comment or
+    without one. Then those a reviewer raised as one and the report lowered or
+    left out: they keep the head from automatic approval (Report.softened), so a person has to be able to close them.
+    """
+    links = {(finding.path, finding.line, normalize_finding_title(finding.title)): thread.url for finding, thread in held_back}
+    found: dict[tuple[str, int, str], dict[str, Any]] = {}
+
+    def add(raw: dict[str, Any], lowered: bool, sources: Iterable[Any] = ()) -> None:
+        placed = place_finding(raw, allowed, diff_anchors)
+        path = placed.path if placed else extract_finding_path(raw)
+        line = placed.line if placed else left_out_line(raw)
+        title = display_title(finding_title(raw))
+        key = (path, line, normalize_finding_title(title))
+        quotes = [raw.get("existing_code"), *(raised[source].raw.get("existing_code") for source in sources if source in raised)]
+        code = dismissals.code_lines(*(found[key]["code"] if key in found else ()), *quotes)
+        if key in found:
+            found[key]["code"] = code
+            return
+        found[key] = dismissals.make_item(
+            path=path, line=line if 0 < line < MAX_FINDING_LINE else 0, title=title, body=str(raw.get("body") or ""),
+            priority=extract_priority(raw), code=code, link=links.get(key, ""), lowered=lowered)
+
+    for result in results:
+        for raw in result.get("findings") or []:
+            if isinstance(raw, dict) and raw_finding_is_p0_p1(raw):
+                add(raw, False, raw.get("sources") or ())
+    for left in [*report.lowered, *report.left]:
+        if left.raised.blocking:
+            add(left.raised.raw, True)
+    return list(found.values())
+
+
+#: A settlement of the approval that GitHub did not answer is tried this often in all.
+CHECKLIST_TRIES = 5
+
+
+def work_on_checklist(
+    client: Any, config: dict[str, Any], config_path: Path, number: int, full_state: dict[str, Any], state_path: Path, store: Any,
+    reviewing: Callable[[], bool] = lambda: False,
+) -> bool:
+    """Bring one pull request's checklist up to date (dismissals.py); the scheduler calls it for each entry that is ``due``.
+
+    Reads who ticked what, records it, lets the approval and the required check
+    follow, and draws the comment. False when the approval has to be tried
+    again. Raises when GitHub could not be read or written: the entry's flags
+    still say what is left to do. A review of the pull request under way
+    (``reviewing``) settles the approval itself when it ends.
+    """
+    repo, prefix = client.repo, f"{client.repo} pr #{number}"
+    author_may = dismissals.settings(config)["pr_author"]
+    with comment_turn(repo, number, "checklist"):
+        with STATE_LOCK:
+            bucket = repo_state(full_state, repo)
+            entry = dismissals.entry_of(bucket, number)
+            if entry is None:
+                return True
+            # Before the comment is read: an edit that is noticed meanwhile asks for another round.
+            entry["unread"] = False
+        if entry["comment_id"]:
+            try:
+                read_checklist(client, entry, author_may, lambda: save_state(state_path, full_state))
+            except Exception:
+                with STATE_LOCK:
+                    entry["unread"] = True
+                raise
+        recorder = dashboard_execution.DashboardRecorder(store, logger=log)
+        settled = True
+        if entry["unsettled"] and not reviewing():
+            settled = settle_checklist(client, config, config_path, number, bucket, entry, recorder)
+            with STATE_LOCK:
+                save_state(state_path, full_state)
+        if entry["review_id"]:
+            link_checklist(client, number, entry)
+        stored, readable = recorder.read_setting(approver.SETTING)
+        readable = readable and (recorder.has_store or not dashboard_execution.dashboard_configured(config))
+        approves = approver.can_approve(config, config_path.parent, repo, stored, readable, log)
+        blocked: list[str] = []
+        if approves and entry["open"]:
+            # Said before anybody ticks. When it cannot be read, no approval is promised.
+            try:
+                blocked = list(filter(None, [approval_gate_problem(client)]))
+            except Exception as exc:  # noqa: BLE001 - the list itself does not depend on it
+                log(f"{prefix}: WARNING whether an approval is possible here could not be read: {exc}")
+                approves = False
+        with STATE_LOCK:
+            body = dismissals.render(entry, approves=approves, author_may=author_may, blocked=blocked)
+            wanted = bool(entry["open"] or entry["dismissed"] or entry["comment_id"])
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if wanted and digest != entry["written"]:
+            if entry["comment_id"]:
+                client.update_issue_comment(entry["comment_id"], body)
+            else:
+                post_checklist(client, number, entry, body)
+        with STATE_LOCK:
+            # A review may have ended while the comment was written: then it shows the list of the one before.
+            entry["unwritten"] = dismissals.render(entry, approves=approves, author_may=author_may, blocked=blocked) != body
+            if wanted:
+                entry["written"] = digest
+            save_state(state_path, full_state)
+    return settled
+
+
+def read_checklist(client: Any, entry: dict[str, Any], author_may: bool, save: Callable[[], None]) -> None:
+    """Take what people did to the comment into the ledger. One that anybody but the service edited is drawn again."""
+    history = client.comment_history(entry["node_id"], entry["edit"])
+    if history is None:
+        with STATE_LOCK:  # somebody deleted it; what was dismissed stays dismissed
+            entry.update(comment_id=None, node_id="", url="", edit="", written="", unwritten=True)
+            save()
+        return
+    if not history["edits"]:
+        return
+    login = client.bot_login()
+    if not login:
+        raise ServiceError("GitHub did not say who the service is")
+    permission = functools.cache(client.collaborator_permission)
+    author = str((entry["approval"] or {}).get("pr_author") or "")
+    ticks = [(tick, dismissals.why_refused(tick, permission, author, author_may))
+             for tick in dismissals.read_ticks(history["edits"], dismissals.boxes(history["before"]), login)]
+    own = login.removesuffix("[bot]").lower()
+    by_people = any(not (edit["bot"] and edit["login"].lower() == own) for edit in history["edits"])
+    with STATE_LOCK:
+        changes = dismissals.apply_ticks(entry, ticks, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+        entry.update(edit=history["edits"][-1]["id"], **({"written": "", "unwritten": True} if by_people else {}))
+        save()
+    for change in changes:
+        log(f"{client.repo} checklist {entry['url']}: {change}")
+
+
+def settle_checklist(
+    client: Any, config: dict[str, Any], config_path: Path, number: int, bucket: dict[str, Any], entry: dict[str, Any],
+    recorder: dashboard_execution.DashboardRecorder,
+) -> bool:
+    """Approve the reviewed head once nothing on the checklist is open, take an approval back when something is again.
+
+    Everything but the findings is checked as after a review (approver.settle).
+    The required check follows through the ledger, which the watcher sends
+    (VERDICT). False when GitHub did not answer: it is tried again.
+    """
+    record = entry["approval"]
+    failures: list[Exception] = []
+    note = ""
+    if record and (not entry["open"] or entry["reopened"]):
+        base = record["scope_base"]
+
+        def scope_holds(now: str) -> bool:
+            used = review_scope.settings_for(config, client.repo, read_repository_config(client, base)[0])
+            return same_repository_config(client, now, used, config)
+
+        def approval_choices() -> tuple[Any, bool]:
+            stored, readable = recorder.read_setting(approver.SETTING)
+            return stored, readable and (recorder.has_store or not dashboard_execution.dashboard_configured(config))
+
+        note = approver.settle(
+            config=config, config_dir=config_path.parent, repo=client.repo, number=number, head_sha=entry["head"],
+            **{key: record[key] for key in ("base_ref", "pr_author", "files_total", "reviewed_diff", "scope_base")},
+            reasons=[*record["reasons"], *(["a P0/P1 finding"] if entry["open"] else [])],
+            scope_holds=scope_holds, read_stored=approval_choices, current_pr=lambda: client.get_pr(number),
+            current_files=lambda: client.list_files(number), reviewer_login=lambda: client.bot_login(),
+            approval_gate=lambda: approval_gate_problem(client), version=current_version(), log=log,
+            dismissed_by=dismissals.dismissed_by(entry), on_failure=failures.append,
+        )
+        if note:
+            log(f"{client.repo} pr #{number}: after a change of the checklist: {note}")
+    with STATE_LOCK:
+        if entry["approval"] is not record:
+            return True  # a review ended meanwhile: it settled its own head, and its flags say what is left
+        again = any(approver.may_pass(exc) for exc in failures) and entry["tries"] + 1 < CHECKLIST_TRIES
+        entry.update(note=note, unwritten=True)
+        required, reviewed = (record or {}).get("required"), bucket["reviewed"].get(str(number))
+        if required and isinstance(reviewed, dict) and reviewed.get("head_sha") == entry["head"]:
+            fails = any(not item["lowered"] for item in entry["open"])
+            if required["state"] != ("failure" if fails else "success"):
+                required["state"] = "failure" if fails else "success"
+                reviewed[VERDICT] = {
+                    "context": required["context"], "url": required["url"], "state": required["state"],
+                    "description": required["failure"] if fails else status_description(
+                        "no P0/P1 finding is open; dismissed by " + ", ".join(dismissals.dismissed_by(entry))),
+                }
+        if again:
+            entry["tries"] += 1
+        else:
+            entry.update(unsettled=False, reopened=False, tries=0)
+    return not again
+
+
+def link_checklist(client: Any, number: int, entry: dict[str, Any]) -> None:
+    """Point each open finding at its line comment. Best effort, once a review: without a link it still names its line."""
+    try:
+        posted = client.list_comments_of_review(number, entry["review_id"])
+        links: dict[tuple[str, str], str] = {}
+        for comment in posted:
+            _, titles, _ = thread_comment_meta(str(comment.get("body") or "").splitlines())
+            links.update({(str(comment.get("path") or ""), title): str(comment.get("html_url") or "") for title in titles})
+    except Exception as exc:  # noqa: BLE001 - see above
+        log(f"{client.repo} pr #{number}: WARNING the line comments of the review could not be listed; the checklist has no links: {exc}")
+        links = {}
+    with STATE_LOCK:
+        for item in entry["open"]:
+            item["link"] = links.get((item["path"], normalize_finding_title(item["title"]))) or item["link"]
+        entry.update(review_id=None, unwritten=True)
+
+
+def post_checklist(client: Any, number: int, entry: dict[str, Any], body: str) -> None:
+    """Post the comment, or take over the one a stop kept the ledger from knowing."""
+    login = client.bot_login()
+    if not login:
+        raise ServiceError(f"GitHub did not say whose comment to look for on #{number}")
+    found = own_marker_comment(client.list_issue_comments(number), dismissals.MARKER, login)
+    comment = client.create_issue_comment(number, body) if found is None else client.update_issue_comment(int(found["id"]), body)
+    comment = {**(found or {}), **(comment if isinstance(comment, dict) else {})}
+    if not comment.get("id") or not comment.get("node_id"):
+        raise ServiceError(f"GitHub did not say which comment the checklist of #{number} is")
+    edit = ""
+    if found is not None:
+        # Its earlier versions show another list: what was ticked there says nothing about this one.
+        history = client.comment_history(str(comment["node_id"]))
+        edit = history["edits"][-1]["id"] if history and history["edits"] else ""
+    with STATE_LOCK:
+        entry.update(comment_id=int(comment["id"]), node_id=str(comment["node_id"]), url=str(comment.get("html_url") or ""), edit=edit)
 
 
 def review_requested(

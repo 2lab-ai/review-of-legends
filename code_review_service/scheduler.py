@@ -39,6 +39,11 @@ that loop for the daemon only; ``once`` keeps it.
   ``MAX_REVIEWED_STATUS_POSTS_PER_TICK`` content POSTs, and one command a tick
   is always allowed. A watch that was refused for the rate limit reads no
   comments; a refusal of a comment listing, a reaction or a reply ends it.
+- **Checklists** (dismissals.py): the same listing shows when somebody ticked a
+  box in the comment that lists a pull request's P0/P1. The watcher only marks
+  it in the ledger; a thread of its own reads who ticked what, approves the
+  pull request when nothing is left open and draws the comment again, so
+  GitHub's answers there hold up neither the listings nor a command.
 
 The executor lock is held while anything runs (a review, a retry drain, a
 baseline or ledger write, the run dir sweep or prune) and released when nothing
@@ -61,6 +66,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import dashboard_execution
+from . import dismissals
 from . import gate
 from . import mentions
 from . import notify
@@ -80,6 +86,8 @@ QUEUE_NOTE_AFTER_SECONDS = 45.0
 QUEUE_NOTES_PER_WATCH = 5
 # How often the outbox of notifications is looked at.
 NOTICE_POLL_SECONDS = 10.0
+# How long a checklist rests after GitHub did not answer or the approval could not be settled.
+CHECKLIST_REST_SECONDS = 30.0
 # How often an idle thread re-checks the pause sentinel and a busy lock.
 PAUSE_POLL_SECONDS = 5.0
 # How often the watcher prunes run dirs past their retention (never strips clones).
@@ -341,6 +349,8 @@ class ReviewScheduler:
         # a row GitHub's copy differed from that same revision); at
         # MAX_SNAPSHOT_MISMATCHES it is passed over. A new listed revision restarts it.
         self._snapshot_mismatches: Dict[Tuple[str, str, int], Tuple[Tuple[str, str, str], int]] = {}
+        # (repo, number) -> the monotonic time before which its checklist is left alone; the checklist thread's only.
+        self._checklist_rests: Dict[Key, float] = {}
         self._rate_limited = False
         self._config_error: Optional[str] = None
         # The startup sweep prunes too; the watcher's first prune is an hour later.
@@ -404,6 +414,7 @@ class ReviewScheduler:
         self._started = True
         self._spawn(self._dispatcher, "dispatch")
         self._spawn(self._notice_loop, "notices")
+        self._spawn(self._checklist_loop, "checklists")
         if self.store is not None:
             self._start_retry_thread()
 
@@ -437,6 +448,77 @@ class ReviewScheduler:
                 if self._stopping:
                     return
                 self._cond.wait(NOTICE_POLL_SECONDS)
+
+    def _checklist_loop(self) -> None:
+        """Work on the checklists that need it, one after the other; the watcher's lease ending wakes it."""
+        while True:
+            worked = False
+            try:
+                worked = self._work_on_checklists()
+            except Exception as exc:  # noqa: BLE001 - the ledger's flags still say what is left to do
+                _log("WARNING working on the checklists failed: %s" % (exc,))
+            with self._cond:
+                if self._stopping:
+                    return
+                if not worked:
+                    self._cond.wait(PAUSE_POLL_SECONDS)
+
+    def _due_checklists(self) -> List[Tuple[str, int]]:
+        """``(repository, pull request)`` of each entry with something left to do and no rest ahead of it."""
+        if self.state is None or not dismissals.settings(self.config)["enabled"]:
+            return []
+        repositories = self._repositories()
+        now = self._monotonic()
+        with self._cond:
+            reviewing = set(self._in_flight)
+        with svc.STATE_LOCK:
+            entries = [(repo, int(number), dict(entry)) for repo in repositories
+                       for number, entry in (svc.repo_state(self.state, repo).get(dismissals.KEY) or {}).items()]
+        return [(repo, number) for repo, number, entry in entries
+                if dismissals.due(entry, (repo.lower(), number) in reviewing)
+                and self._checklist_rests.get((repo.lower(), number), now) <= now]
+
+    def _work_on_checklists(self) -> bool:
+        """One round over those that are due; whether there was any it could work on."""
+        worked = False
+        for repo, number in self._due_checklists():
+            with self._cond:
+                if not self._lease_locked("checklists"):
+                    return False  # paused, or a once holds the lock: the ledger keeps what is due
+            key = (repo.lower(), number)
+
+            def reviewing() -> bool:
+                with self._cond:
+                    return key in self._in_flight
+
+            worked = True
+            rest = 0.0
+            try:
+                if not svc.work_on_checklist(
+                        self._client_factory(repo), self.config, self.config_path, number, self.state, self.state_path, self.store,
+                        reviewing):
+                    rest = CHECKLIST_REST_SECONDS
+            except Exception as exc:  # noqa: BLE001 - one pull request never stops the others
+                rest = self.slow_interval if _rate_limit_refusal(exc) else CHECKLIST_REST_SECONDS
+                _log("%s pr #%d: WARNING the checklist could not be brought up to date; tried again in %gs: %s"
+                     % (repo, number, rest, exc))
+            finally:
+                with self._cond:
+                    self._unlease_locked()
+            if rest:
+                self._checklist_rests[key] = self._monotonic() + rest
+            else:
+                self._checklist_rests.pop(key, None)
+        return worked
+
+    def _forget_closed_checklists(self) -> None:
+        """Drop the checklists of pull requests closed long ago; the caller holds a lease."""
+        now = dt.datetime.now(dt.timezone.utc)
+        with svc.STATE_LOCK:
+            gone = [(repo, number) for repo in self._repositories() for number in dismissals.forget_closed(
+                svc.repo_state(self.state, repo), lambda number, repo=repo: (repo.lower(), number) in self._open_prs, now)]
+            if gone:
+                svc.save_state(self.state_path, self.state)
 
     def _notices_halted(self) -> bool:
         """Whether no further message may begin: the service stops, or a deploy would not wait for it."""
@@ -645,6 +727,7 @@ class ReviewScheduler:
         try:
             self._prune(self._run_dir_in_flight, self._run_dir_closed)
             self._forget_closed_prs()
+            self._forget_closed_checklists()
         except Exception as exc:  # noqa: BLE001 - housekeeping never stops reviews
             _log("WARNING run dir prune failed: %s" % (exc,))
         finally:
@@ -1526,6 +1609,9 @@ class ReviewScheduler:
                 request = None if handled else mentions.request_from(comment, kind, bot_login)
                 if request is None:
                     with svc.STATE_LOCK:
+                        if kind == mentions.ISSUE:
+                            # Somebody ticked a box, say: saved with the cursor, and read by the checklist thread.
+                            dismissals.note_comment(svc.repo_state(self.state, repo), comment)
                         mentions.advance(cursor, comment)
                         unsaved = True
                     continue

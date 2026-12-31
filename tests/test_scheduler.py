@@ -2099,7 +2099,7 @@ class StoreReopenTest(SchedulerTestCase):
             return offered["store"]
 
         scheduler = self.started(self.make(store=None, store_opener=opener, monotonic=lambda: clock["t"]))
-        self.assertEqual([thread.name for thread in scheduler._threads], ["dispatch", "notices"])
+        self.assertEqual([thread.name for thread in scheduler._threads], ["dispatch", "notices", "checklists"])
         self.listing.prs[REPO] = []
         scheduler.tick()
         self.assertEqual(offered["calls"], 0, "re-opened before poll_interval_seconds")
