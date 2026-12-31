@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import dismissals, made_reviewers, orchestrator, repo_memory, review_mcp, review_tools, timing
+from . import dismissals, made_reviewers, orchestrator, replies, repo_memory, review_mcp, review_tools, timing
 
 #: Kept for the orchestrator to check the answers and write the report once the reviewers are done.
 REPORT_RESERVE_SECONDS = 600
@@ -135,6 +135,9 @@ class ReviewSession:
         self.memory = memory
         self.roster = roster
         self.dismissed = dismissed
+        #: What people wrote back and nobody answered yet: asked again for each report, for people dismiss findings
+        #: meanwhile. Set before the orchestrator connects.
+        self.waiting: Callable[[], Dict[str, replies.Waiting]] = dict
         self.agents = self._offered()
         self.coverage = review_tools.Coverage()
         self.runs: List[Run] = []
@@ -203,7 +206,8 @@ class ReviewSession:
         )
         self._own_reader = reader
         definitions = reader.definitions + orchestrator.tool_definitions(
-            list(self.agents), more=self.roster is not None and self.roster.can_make, dismissible=self.dismissed is not None)
+            list(self.agents), more=self.roster is not None and self.roster.can_make, dismissible=self.dismissed is not None,
+            waiting=list(self.waiting()))
         if self.roster is not None:
             definitions = definitions + self.roster.definitions()
         if self.memory is not None:
@@ -594,7 +598,7 @@ class ReviewSession:
             if self.dismissed is not None:
                 self.dismissed.refresh()  # a review takes long, and people tick meanwhile
             try:
-                report, problems = orchestrator.read_report(args, self.raised(), self._look_up, self.dismissed)
+                report, problems = orchestrator.read_report(args, self.raised(), self._look_up, self.dismissed, self.waiting())
             except (review_tools.GitTimeout, OSError):
                 return "the repository could not be read to check your quotes; submit the same report again", True
             if unread and not self._told_unread:

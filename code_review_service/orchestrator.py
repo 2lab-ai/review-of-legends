@@ -19,6 +19,7 @@ The report is a model's answer, so this module does not take its word for it:
   were raised, and one of the orchestrator's own is not posted;
 - a finding that a person dismissed on this pull request is left out without a
   word, once it is shown to be that one (dismissals.py);
+- its answers to what people wrote back are checked too (replies.py);
 - what is wrong goes back to the model, which repairs it; after
   ``MAX_REPAIRS`` rounds the report is settled by these rules instead.
 
@@ -34,7 +35,7 @@ import json
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from . import dismissals, timing
+from . import dismissals, replies, timing
 
 ID = "orchestrator"
 SETTING = "orchestrator"
@@ -101,11 +102,12 @@ _EVIDENCE = {
 }
 
 
-def tool_definitions(agent_ids: Sequence[str], more: bool = False, dismissible: bool = False) -> List[Dict[str, Any]]:
+def tool_definitions(agent_ids: Sequence[str], more: bool = False, dismissible: bool = False,
+                     waiting: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """The orchestrator's own tools, beside the review tools every reviewer has.
 
     ``more``: it can make reviewers of its own, so the list of those it may call is open. ``dismissible``: people
-    can dismiss findings of this pull request, also while the review runs.
+    can dismiss findings of this pull request, also while the review runs. ``waiting``: the replies it has to answer.
     """
     tools: List[Dict[str, Any]] = [
         {
@@ -198,9 +200,11 @@ def tool_definitions(agent_ids: Sequence[str], more: bool = False, dismissible: 
                             "required": ["id", "why", "reason"],
                         },
                     },
+                    **({"replies": replies.schema(waiting, _EVIDENCE)} if waiting else {}),
                     **timing.SCHEMA_PROPERTIES,
                 },
-                "required": ["summary", "reviewer_choice", "findings", "not_posted", *timing.SCHEMA_PROPERTIES],
+                "required": ["summary", "reviewer_choice", "findings", "not_posted", *(["replies"] if waiting else []),
+                             *timing.SCHEMA_PROPERTIES],
             },
         },
     ]
@@ -304,11 +308,12 @@ def rules_block(repository_rules: str) -> str:
 def render_prompt(
     repo: str, pr: Mapping[str, Any], instructions: str, *, effort: str = DEFAULT_EFFORT, repository_rules: str = "",
     answered: str = "", comments_excluded: bool = False, required: Sequence[str] = (), memory: str = "", dismissed: str = "",
+    waiting: str = "",
 ) -> str:
     """The orchestrator's prompt. It names no changed line: the change is behind the tools.
 
     ``memory`` is what it knows about the repository from before (repo_memory.Memory.block), ``dismissed`` what
-    people dismissed on this pull request (dismissals.Dismissed.block).
+    people dismissed on this pull request (dismissals.Dismissed.block), ``waiting`` the replies to answer (replies.block).
     """
     blocks = [
         "You lead the review of one pull request in an automated review system.",
@@ -323,6 +328,8 @@ def render_prompt(
         blocks.append(answered)
     if dismissed:
         blocks.append(dismissed)
+    if waiting:
+        blocks.append(waiting)
     if comments_excluded:
         blocks.append(COMMENTS_EXCLUDED)
     if required:
@@ -488,6 +495,8 @@ class Report:
     merged: List[Left] = dataclasses.field(default_factory=list)
     #: Raised findings that a person dismissed on this pull request. Nobody hears of them again.
     dismissed: List[Raised] = dataclasses.field(default_factory=list)
+    #: The answers to what people wrote back, those that hold.
+    answers: List[replies.Answer] = dataclasses.field(default_factory=list)
     #: Whether the answer was a report at all. One that never was says nothing about the change.
     usable: bool = True
 
@@ -577,12 +586,14 @@ def _priority(value: Any) -> Optional[int]:
 
 def read_report(
     answer: Any, raised: Mapping[str, Raised], lookup: Lookup, dismissed: Optional[dismissals.Dismissed] = None,
+    waiting: Optional[Mapping[str, replies.Waiting]] = None,
 ) -> Tuple[Report, List[str]]:
     """``(the report settled by the rules, what the model has to repair)``.
 
     ``dismissed`` is what people dismissed on this pull request. A finding that
     is one of them beyond doubt is left out whatever the report does with it;
     for one in other words the report has to name it, and that is checked.
+    ``waiting`` are the replies of people that the report has to answer.
 
     The report is complete whatever the answer holds: what is missing or not
     backed by the code stays as the reviewer raised it. ``problems`` is empty
@@ -744,6 +755,13 @@ def read_report(
     for item in forgotten:
         report.as_raised.append(item.id)
         report.findings.append({**item.raw, "sources": [item.id]})
+    if waiting:
+        # Last: whether a P0/P1 is still reported is known only now. One that was lowered was looked at as well.
+        blocking = {_path_of(finding) for finding in report.findings if finding.get("priority") in (0, 1) or finding.get("severity") == "high"}
+        blocking |= {_path_of(item.raised.raw) for item in report.lowered}
+        report.answers, unanswered = replies.read(
+            answer.get("replies"), waiting, lambda given: _evidence(given, lookup), _holds_now, lambda path: path in blocking)
+        problems += unanswered
     return report, problems
 
 
