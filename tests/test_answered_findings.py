@@ -715,7 +715,7 @@ class ReviewPrAnsweredTest(unittest.TestCase):
 
     def test_skip_open_duplicates_off_reads_nothing_before_the_agents(self) -> None:
         client = _LifecycleClient([_answered("T1", line=2, resolved=True)])
-        posted, captured = self._review(client, lifecycle={"skip_open_duplicates": False})
+        posted, captured = self._review(client, lifecycle={"skip_open_duplicates": False, "answer_replies": False})
         self.assertTrue(posted)
         for kwargs in captured.values():
             self.assertNotIn("answered", kwargs)

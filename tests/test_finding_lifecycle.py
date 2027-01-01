@@ -33,7 +33,7 @@ from code_review_service.service import Finding
 from tests.orchestration import everyone_reviews as setUpModule, reviews_end as tearDownModule  # noqa: F401
 
 ALL_ON = {"merge_same_line": True, "skip_open_duplicates": True, "resolve_outdated_threads": True,
-          "feedback_tally": True}
+          "feedback_tally": True, "answer_replies": True}
 BOT = "review-of-legends[bot]"
 # The instructions key review_pr computes (review_instructions_key); _review patches it to this.
 INSTR = "instr-test-key"
@@ -1360,7 +1360,7 @@ class ReviewPrLifecycleTest(unittest.TestCase):
 
     def test_every_switch_off_is_todays_behavior(self) -> None:
         off = {"merge_same_line": False, "skip_open_duplicates": False, "resolve_outdated_threads": False,
-               "feedback_tally": False}
+               "feedback_tally": False, "answer_replies": False}
         client = _LifecycleClient([_thread("T1", line=2), _thread("T2", outdated=True)])
         self.assertTrue(_review(client, SAME_LINE, lifecycle=off))
         self.assertNotIn("list_review_threads", client.calls, "no listing when nothing needs it")

@@ -114,7 +114,7 @@ configurable review agents, and posts one GitHub PR review containing a summary 
 ### Finding lifecycle
 
 A pull request is reviewed again on every push, so the review decides what its inline comments
-add to the threads already on the PR. Four switches in `config/reviewer.json` under
+add to the threads already on the PR. Five switches in `config/reviewer.json` under
 `finding_lifecycle`, each `true` unless set to `false` (an absent block or key is on):
 
 - **`merge_same_line`** — findings that land on the same `path:line` in one review become one
@@ -264,6 +264,34 @@ add to the threads already on the PR. Four switches in `config/reviewer.json` un
   **Feedback on earlier findings** (`👍 U · 👎 D on N earlier findings`, then one line per agent;
   a merged comment credits every agent it lists). Other reactions are ignored. Nothing is stored
   outside GitHub yet: the tally is per pull request.
+- **`answer_replies`** — with a GitHub App, whoever writes back on a finding gets an answer in that thread with
+  the next review. Before the agents start, the service looks for the open threads of its findings in which a
+  person had the last word (the pull request's author, or an `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`,
+  as above; never a bot, and not a command to the bot). The orchestrator reads what they wrote, opens the code
+  it is about and hands in one answer each with its report. After the review is posted, each answer goes into
+  its thread with the reviewed commit and the lines it rests on. It says one of four things:
+  - **Closed:** the reply is right, or it declines a P2/P3 with a reason;
+  - **Fixed:** the code no longer has the problem;
+  - **Still open:** the problem is still there, with the reason, and where to dismiss it (*Dismissing a P0/P1*);
+  - an answer to a question.
+
+  The service checks the answers in code. A P0/P1 is closed or called fixed only with lines quoted from the
+  repository as it is after the change, and nothing is closed that the report still posts as a P0/P1. A P0/P1 that
+  is not closed has to be in the report as a P0/P1 on the same file, so a thread never says "still open" on a
+  review that lists nothing. A report that holds is sent back at most twice for its answers; then it is posted, and
+  an answer that is still wrong is not.
+
+  Later reviews are told of a finding that an answer closed, also with `skip_open_duplicates` off. One whose reply
+  was accepted is settled there like a declined P2. One that was seen fixed may be reported again when the diff
+  shows the problem. Neither holds for a comment that carries several findings, for the answer does not say which
+  one it is about, nor for an answer somebody edited.
+
+  An answer closes no thread and gives no approval by itself. The answers go out last, after the approval. Right
+  before each one the thread, the pull request and the dismissals are read again: one that went on, was edited or
+  was dismissed gets none, and none is posted once the pull request moved off the reviewed head or base. One
+  review answers at most 20 replies, those on the worst findings first and as many as fit into 32,000 characters
+  of the prompt. Whatever gets no answer waits for the next review. A resolved thread gets none. A reply starts no
+  review: without a new commit it is answered after `@review-of-legends review`.
 
 The three sections take only what the rest of the review body leaves under 60,000 characters:
 entries that do not fit are counted in `…and N more`, and a section whose heading does not fit is
@@ -275,8 +303,8 @@ header) are considered: threads opened by people or other bots, and bot threads 
 answered (a person holding the bare login included), are never touched. Without a GitHub App the
 service posts as a person, nothing tells which of that person's comments it wrote, so the lifecycle
 claims no thread at all and reviews post as before. Nothing asks a model
-whether a finding was fixed, no reply is posted on a thread, and a resolved thread is never
-reopened. If listing or reading the threads fails, the review is posted as before (no repeat check, nothing
+whether an earlier thread may be resolved (`answer_replies` answers people and resolves nothing), and a
+resolved thread is never reopened. If listing or reading the threads fails, the review is posted as before (no repeat check, nothing
 resolved) and the progress comment says so; a review POST that fails or whose outcome is unknown
 resolves nothing. Inline comment titles also lose the priority an agent wrote into them
 (`[P2] …`, `P2 - …`, `P2: …`; a separator followed by a space, so `P1 -> P2 …` stays a title), so
