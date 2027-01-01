@@ -26,6 +26,8 @@ configurable review agents, and posts one GitHub PR review containing a summary 
   `side: RIGHT` on added lines. Findings on one line share a comment, a finding the bot already has
   an open thread for is not posted again, and outdated bot threads are resolved (see *Finding
   lifecycle*).
+- A person can dismiss a P0/P1 with a checkbox: it does not come back on that pull request, and once none is
+  open the pull request is approved at once (see *Dismissing a P0/P1*).
 - A finding's line comes from the code it quotes, not from the line number the agent counted (see
   *Placing findings*).
 - After a posted review passes, a second GitHub account approves the PR at the reviewed commit,
@@ -280,6 +282,79 @@ resolves nothing. Inline comment titles also lose the priority an agent wrote in
 (`[P2] …`, `P2 - …`, `P2: …`; a separator followed by a space, so `P1 -> P2 …` stays a title), so
 the header names the priority once; a finding with no numeric priority keeps its title as written,
 since its header shows the severity (`**LOW - P0: …**`).
+
+### Dismissing a P0/P1
+
+**In short:** every P0/P1 has a checkbox in one comment on the pull request. Tick it and the finding is
+closed: no later review of that pull request raises or mentions it, and once none is left the pull request
+is approved, without a new commit.
+
+The comment is called **Blocking findings**. The service posts it after the first review that found a P0/P1
+and then keeps that one comment up to date; a pull request that never had one gets none. It lists:
+
+- the P0/P1 of the last review, each with a link to its line comment;
+- those a reviewer raised as a P0/P1 and the orchestrator lowered or left out. They fail no check, but they
+  keep the head from *Auto-approve* until a person has looked, and the tick is that look;
+- folded away, what was dismissed and by whom. Unticking opens it again and takes the approval back.
+
+**Who can.** Anyone with write access to the repository, the pull request's author included. GitHub lets
+nobody else edit the bot's comment. Because an approval rests on it, the service still asks GitHub for the
+permission of whoever ticked when it reads the tick (`collaborators/<login>/permission`: `admin` or `write`).
+A bot's tick never counts. A tick that does not count is undone, and the line says why.
+
+An author can therefore clear the P0/P1 on their own pull request and be approved without a second person.
+Where that is not wanted, set `dismissals.pr_author` to `false`.
+
+**What happens after a tick:**
+
+1. The watcher sees that the comment was edited, within `watch_interval_seconds` (20 s): it lists the
+   repository's comments anyway, for the commands (*Talking to the bot*). There is no webhook.
+2. A thread of its own reads the comment's edit history. GitHub keeps the text of every version with its
+   editor, so each tick goes to the person who made it, also when several people tick or when the service
+   wrote the comment in the same second. A version that somebody removed from the history leaves a gap: a tick
+   made in it counts for nobody, and the box is shown open again.
+3. The dismissal is saved in `state.json`. The comment only shows what is saved there, so drawing it again
+   loses no tick, and a deleted comment is posted again with the next change or review.
+4. With nothing left open, the approver account approves the reviewed head under the same conditions as after a
+   review (*Auto-approve*): the head, the base and the diff are the reviewed ones, every file was reviewed, the
+   switch is on. When one of them does not hold, the comment says which, before anybody ticks if it is known by
+   then: a changed file the review left out (documentation, by default) or a branch with classic protection keeps
+   a pull request from being approved, whatever is ticked. The approval names who dismissed.
+5. `review-of-legends/required/<base>` turns to success with the next watch, once no finding that fails it is open
+   (those of a required agent, see *Configure agents*) and while the pull request still has the reviewed diff.
+
+A tick made while a review runs is saved at once and reaches that review's report; the approval waits for the
+review to end, and no review of a pull request starts while its approval is being settled. A commit that is
+reviewed again is approved only on that new review: when it ends without being posted, ticks are kept and nothing
+is approved until one is. The same holds when GitHub did not confirm that it has the review. When GitHub does not
+answer, the approval, or taking it back, is tried again after 30 seconds, then after twice as long each time, up to
+30 minutes.
+
+**The same issue in other words.** The next reviews are told what was dismissed (title, place and the start of
+the text) and leave it out. When a reviewer raises it all the same, the orchestrator names the dismissal it is,
+and the service checks that. It compares three things: the file (its whole path), the quoted code (a line of at
+least 8 characters in common) and the title (at least two words and half of the shorter title's words in common, as
+in *Finding lifecycle*). A finding of several reviewers is compared with each one's own file, code and title, and
+with its wordings in earlier reviews.
+
+- **Two of the three agree** and the orchestrator says it is the same: it is left out.
+- **All three agree:** it is left out whatever the orchestrator says.
+- **Otherwise** it is a new finding and is posted. So a second problem on a dismissed line is not lost, and a
+  finding whose code was rewritten *and* that is worded anew has to be ticked once more.
+
+Line numbers play no part. A finding left out this way appears nowhere on the pull request; the daemon's log
+names it. What its reviewer wrote around it (summary and verdict) is left out with it.
+
+**Where it is kept.** `state.json`, under the repository's `blockers`, per pull request, until the pull request has
+been closed for 90 days: a reopened one still knows its dismissals. The comment shows as many dismissed findings as
+fit, the newest first (about 200), and counts the rest; those stay dismissed and cannot be opened again there.
+
+**What it needs.** The GitHub App, whose comments can be told from a person's, and the dashboard store, like the
+commands. The daemon reads the ticks; without one, `rol once` posts the comment and reads the ticks when it visits
+the pull request. `dismissals.enabled: false` turns it off: no comment and no checkboxes from then on. A comment
+that is there already stays as it is and its boxes do nothing, so delete it or say so on the pull request. The App's
+own review (`approval.enabled`) never approves a pull request on which something was dismissed: unticking could not
+take that approval back. Only the approver account approves there.
 
 ### Placing findings
 
@@ -891,7 +966,8 @@ A review **passes** when all of these hold:
 
 - every agent the orchestrator called returned a result (no quorum shortfall);
 - no P0/P1 finding, read from the raw agent results, so one that maps to no added line still blocks,
-  and so does one the orchestrator lowered or left out (*The orchestrator*);
+  and so does one the orchestrator lowered or left out (*The orchestrator*). One that a person dismissed does
+  not count, and dismissing the last one approves the reviewed head at once (*Dismissing a P0/P1*);
 - no required agent failed its verdict;
 - **every changed file of the pull request was reviewed**: somebody opened each one in full. Any
   file on the review's "not read in full" list blocks approval, whatever the reason: opened by nobody,
@@ -1017,7 +1093,8 @@ How the key is used: the service starts `gh` (`gh_bin`) with the key in `GH_TOKE
 private `GH_CONFIG_DIR` and `HOME`, and only `PATH` from its own environment. The host's own `gh`
 login is never read or changed. The key never reaches an agent, a prompt, a log line or a comment.
 
-**Risk.** The agents that decide whether a review passes read the PR's title, body and diff,
+**Risk.** Anyone with write access, the author included, can dismiss a P0/P1 and so bring about the approval
+(*Dismissing a P0/P1*). The agents that decide whether a review passes read the PR's title, body and diff,
 which the PR's author controls, so a prompt-injected PR that passes the review is approved too.
 On a public repository, keep the contributor gate on (see *Contributor gate*). Switch
 auto-approve off where an approval must come from a person, and keep a ruleset that dismisses

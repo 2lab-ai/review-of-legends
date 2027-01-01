@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import made_reviewers, orchestrator, repo_memory, review_mcp, review_tools, timing
+from . import dismissals, made_reviewers, orchestrator, repo_memory, review_mcp, review_tools, timing
 
 #: Kept for the orchestrator to check the answers and write the report once the reviewers are done.
 REPORT_RESERVE_SECONDS = 600
@@ -100,8 +100,9 @@ class ReviewSession:
     diff under review and ``usual`` how long past reviews of that size took
     (timing.py). ``memory`` is what the orchestrator knows about the repository
     and stages for later (repo_memory.py), ``roster`` has the reviewers of this
-    repository beside ``agents`` and makes more (made_reviewers.py); None
-    switches either off.
+    repository beside ``agents`` and makes more (made_reviewers.py),
+    ``dismissed`` what people dismissed on this pull request (dismissals.py);
+    None switches any of them off.
     """
 
     def __init__(
@@ -127,11 +128,13 @@ class ReviewSession:
         usual: Optional[timing.Range] = None,
         memory: Optional[repo_memory.Memory] = None,
         roster: Optional[made_reviewers.Roster] = None,
+        dismissed: Optional[dismissals.Dismissed] = None,
     ) -> None:
         self.change = change
         self._configured = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
         self.memory = memory
         self.roster = roster
+        self.dismissed = dismissed
         self.agents = self._offered()
         self.coverage = review_tools.Coverage()
         self.runs: List[Run] = []
@@ -199,7 +202,8 @@ class ReviewSession:
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
         )
         self._own_reader = reader
-        definitions = reader.definitions + orchestrator.tool_definitions(list(self.agents), more=self.roster is not None and self.roster.can_make)
+        definitions = reader.definitions + orchestrator.tool_definitions(
+            list(self.agents), more=self.roster is not None and self.roster.can_make, dismissible=self.dismissed is not None)
         if self.roster is not None:
             definitions = definitions + self.roster.definitions()
         if self.memory is not None:
@@ -587,8 +591,10 @@ class ReviewSession:
             unread = self._unread()
             if self._in_review and len(unread) == len(self._in_review) and not self._opened():
                 return "nobody has opened the change: diff it before you report on it", True
+            if self.dismissed is not None:
+                self.dismissed.refresh()  # a review takes long, and people tick meanwhile
             try:
-                report, problems = orchestrator.read_report(args, self.raised(), self._look_up)
+                report, problems = orchestrator.read_report(args, self.raised(), self._look_up, self.dismissed)
             except (review_tools.GitTimeout, OSError):
                 return "the repository could not be read to check your quotes; submit the same report again", True
             if unread and not self._told_unread:
@@ -603,6 +609,10 @@ class ReviewSession:
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
                     "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
                     "not finish"]
+            # Also when nothing is posted: a P0/P1 that it left out for another reason may be one of them.
+            news = self.dismissed.news() if self.dismissed is not None and (report.findings or report.softened()) else ""
+            if news:
+                problems = problems + [news]
             unclear = self._take_explanation(args)
             # An answer that is no report is never settled by the rules: with nothing raised it would pass for a clean one.
             if problems and (self.repairs < orchestrator.MAX_REPAIRS or not report.usable):

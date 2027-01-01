@@ -345,6 +345,13 @@ class ScopeSettings:
     exclude_comments: bool = False  # the agents are asked not to review comment text (render_prompt)
 
 
+def fingerprint(settings: ScopeSettings) -> str:
+    """The same text for the same scope, in every process: what a review keeps of the scope it used."""
+    return json.dumps([
+        sorted(settings.exclude_categories), *([glob.pattern for glob in globs] for globs in (settings.include, settings.exclude, settings.generated)),
+        settings.exclude_comments])
+
+
 @dataclasses.dataclass(frozen=True)
 class Scope:
     """The files the agents read and the ones left out, each in GitHub's order."""
