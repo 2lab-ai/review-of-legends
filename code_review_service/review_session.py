@@ -609,7 +609,8 @@ class ReviewSession:
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
                     "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
                     "not finish"]
-            news = self.dismissed.news() if self.dismissed is not None and report.findings else ""
+            # Also when nothing is posted: a P0/P1 that it left out for another reason may be one of them.
+            news = self.dismissed.news() if self.dismissed is not None and (report.findings or report.softened()) else ""
             if news:
                 problems = problems + [news]
             unclear = self._take_explanation(args)

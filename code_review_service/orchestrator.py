@@ -595,6 +595,12 @@ def read_report(
         problems.append("summary is missing")
     settled: Dict[str, str] = {}  # raised id -> where the report put it
     named = set()  # raised ids a problem already speaks of
+    # First, whatever the report does with them: one that is dismissed beyond doubt is settled by that.
+    closed = {item.id: dismissed.unnamed(item.raw) for item in raised.values()} if dismissed else {}
+    closed = {key: name for key, name in closed.items() if name}
+    for key in closed:
+        settled[key] = "the dismissed ones"
+        report.dismissed.append(raised[key])
 
     def take(source: Any, place: str) -> Optional[Raised]:
         """The raised finding behind an id, once; anything else is a problem."""
@@ -616,6 +622,14 @@ def read_report(
             problems.append(f"{place} must be an object")
             report.usable = False  # it says something, and nobody can tell what
             continue
+        sources = list(dict.fromkeys(map(str, item["sources"]))) if isinstance(item.get("sources"), list) else []
+        gone = [source for source in sources if source in closed]
+        sources = [source for source in sources if source not in closed]
+        if gone:
+            problems.append(f"{place} is {closed[gone[0]]}, which a person dismissed: leave it out" if not sources else
+                            f"{place} also covers {', '.join(gone)}, which a person dismissed: leave that part out")
+            if not sources:
+                continue
         title = _PRIORITY_PREFIX.sub("", _squeeze(_text(item.get("title"), 300)))
         body, path = _text(item.get("body")), _text(item.get("path"), 1000)
         scenario = _text(item.get("failure_scenario"), 2000)
@@ -633,17 +647,20 @@ def read_report(
                 if not any(source in raised for source in map(str, given if isinstance(given, list) else [])):
                     report.usable = False  # no reviewer raised it: dropping it would lose it without a word
                 continue  # its sources stay as raised
-        sources = item.get("sources") if isinstance(item.get("sources"), list) else []
-        covered = [found for found in (take(source, place) for source in dict.fromkeys(map(str, sources))) if found]
-        if not covered and any(source in settled for source in map(str, sources)):
+        covered = [found for found in (take(source, place) for source in sources) if found]
+        if not covered and any(source in settled for source in sources):
             continue  # it says again what an earlier one of the list already says
         again = dismissed.unnamed(item) if dismissed else ""
-        if dismissed and again and not any(dismissed.why_not(source.raw, again) for source in covered):
+        if again and not covered:
             problems.append(f"{place} is {again}, which a person dismissed: leave it out")
-            for source in covered:
-                settled[source.id] = place
-                report.dismissed.append(source)
             continue
+        if again:
+            # The report's words are those of a dismissed one, the reviewers' are not: it has to say which it is.
+            names = ", ".join(source.id for source in covered)
+            problems.append(f"{place} reads like {again}, which a person dismissed. When {names} is that one, put it in not_posted "
+                            f"with why \"{DISMISSED}\"; when it is another problem, say what is different")
+            named.update(source.id for source in covered)
+            continue  # its sources stay as raised
         assert priority is not None
         worst = min((source.priority if source.priority is not None else 1 for source in covered if source.blocking), default=None)
         note = problem = ""
@@ -696,6 +713,8 @@ def read_report(
         if not isinstance(item, dict):
             problems.append(f"{place} must be an object")
             continue
+        if item.get("id") in closed:
+            continue
         found = take(item.get("id"), place)
         if found is None:
             continue
@@ -733,10 +752,6 @@ def read_report(
         # finding with the reason and the lines, and softened() keeps such a head from automatic approval.
         settled[found.id] = place
         report.left.append(Left(found, why, reason, evidence))
-    for item in raised.values():
-        if dismissed and item.id not in settled and dismissed.unnamed(item.raw):
-            settled[item.id] = "the dismissed ones"
-            report.dismissed.append(item)
     forgotten = [item for item in raised.values() if item.id not in settled]
     silent = [item.id for item in forgotten if item.id not in named]
     if silent:

@@ -7,6 +7,7 @@ opened the change.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import tempfile
@@ -122,8 +123,9 @@ class Review(unittest.TestCase):
             return found
         return say(json.dumps({"summary": f"{agent} looked", "overall_correctness": "patch is correct", "findings": found}))
 
-    def review(self, required=("correctness",), reuse=None, bucket=None, then=None, **config_more):
-        """``bucket``: the repository's part of the ledger; ``then(config, config_path)`` runs before the files go."""
+    def review(self, required=("correctness",), reuse=None, bucket=None, then=None, force=False, raises=None, **config_more):
+        """``bucket``: the repository's part of the ledger; ``then(config, config_path)`` runs before the files go; ``raises``: what the
+        review ends with."""
         self.client = self.new_client()
         self.store = FakeStore()
         self.logged: list = []
@@ -156,8 +158,10 @@ class Review(unittest.TestCase):
                 reuse = reuse(head, base)
             with mock.patch.object(svc, "clone_pr_source", lambda repo, n, h, run_dir, **kw: git(root, "clone", "-q", str(origin), str(run_dir))), \
                  mock.patch.object(svc, "log", self.logged.append):
-                posted = svc.review_pr(self.client, config, config_path, pr, {"reviewed": {}} if bucket is None else bucket, reuse_results=reuse,
-                                       recorder=dx.DashboardRecorder(self.store, logger=lambda message: None))
+                posted = None
+                with self.assertRaises(raises) if raises else contextlib.nullcontext():
+                    posted = svc.review_pr(self.client, config, config_path, pr, {"reviewed": {}} if bucket is None else bucket, reuse_results=reuse,
+                                           recorder=dx.DashboardRecorder(self.store, logger=lambda message: None), force=force)
                 if then is not None:
                     then(config, config_path)
             traces = list((root / "work").rglob("tools.jsonl"))

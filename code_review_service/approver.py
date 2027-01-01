@@ -525,7 +525,8 @@ def _mine_approved(reviews: List[Dict[str, Any]], login: str) -> List[Dict[str, 
 
 
 def _dismiss_all(
-    gh_bin: str, token: str, repo: str, number: int, reviews: List[Dict[str, Any]], message: str, **kwargs: Any
+    gh_bin: str, token: str, repo: str, number: int, reviews: List[Dict[str, Any]], message: str,
+    on_failure: Callable[[Exception], None] = lambda exc: None, **kwargs: Any
 ) -> Tuple[int, List[str]]:
     """Dismiss ``reviews``: how many, and each failure by its HTTP status (never the response text)."""
     dismissed, failures = 0, []
@@ -534,6 +535,7 @@ def _dismiss_all(
             dismiss(gh_bin, token, repo, number, int(review["id"]), message, **kwargs)
             dismissed += 1
         except ApproverError as exc:
+            on_failure(exc)
             failures.append(_failure(exc))
     return dismissed, failures
 
@@ -697,7 +699,8 @@ def settle(
     repository's own file); when the pull request's base moved since,
     ``scope_holds(new base)`` must say that scope still applies there.
     ``dismissed_by`` goes into the approval's text (approval_body).
-    ``on_failure`` gets the exception that ended this without a decision.
+    ``on_failure`` gets each exception that kept this from a decision or from
+    carrying it out: an approval that could not be taken back is one too.
     """
     prefix = f"{repo} pr #{number}"
     wrote: Dict[str, bool] = {"approval": False}  # an approval POST was sent on this try
@@ -709,7 +712,7 @@ def settle(
             config, config_dir, repo, number, head_sha, base_ref, pr_author, reasons, files_total, reviewed_diff,
             choices, current_pr, current_files, reviewer_login, approval_gate, version, log, readable,
             runner, prefix, scope_base, scope_holds, wrote=wrote, identity=identity,
-            dismissed=dismissed, dismissed_by=dismissed_by,
+            dismissed=dismissed, dismissed_by=dismissed_by, on_failure=on_failure,
         )
 
     def suffix() -> str:
@@ -729,6 +732,7 @@ def settle(
                 note = str(unknown)
                 dismissed.extend(unknown.dismissed)
             except Exception as exc:  # noqa: BLE001 - nothing stands: try again, unless a write may have landed
+                on_failure(exc)
                 log(f"{prefix}: WARNING settling the approval again failed ({_failure(exc)})")
                 if wrote["approval"]:
                     # Every check passed, scope included, and the approval POST was sent: it is not
@@ -745,6 +749,7 @@ def settle(
                     # The retries end before a try could list the reviews again.
                     return (note + " An approval of this head GitHub listed late may still stand: check the pull "
                             "request's reviews." + suffix())
+        on_failure(_ScopeUnknown(note, dismissed))
         return note + suffix()
     except ApproverError as exc:
         on_failure(exc)
@@ -784,6 +789,7 @@ def _settle(
     identity: Dict[str, str],
     dismissed: Optional[List[int]] = None,
     dismissed_by: Sequence[str] = (),
+    on_failure: Callable[[Exception], None] = lambda exc: None,
 ) -> str:
     """settle, one try. A scope that cannot be checked takes the head's approval back, then raises
     _ScopeUnknown to try again, unless the dismissal failed or GitHub rate-limits. On a retry
@@ -831,11 +837,12 @@ def _settle(
         try:
             listed = list_reviews(gh_bin, token, repo, number, **kwargs)
         except ApproverError as exc:
+            on_failure(exc)
             log(f"{prefix}: WARNING the reviews of the pull request could not be listed ({_failure(exc)})")
             return may_still_stand(f"the pull request's reviews could not be listed ({_failure(exc)})")
         mine = [review for review in _mine_approved(listed, login) if standing(review)]
         count, failures = _dismiss_all(gh_bin, token, repo, number, mine,
-                                       f"Review of Legends: {note.replace('Not approved: ', '')}", **kwargs)
+                                       f"Review of Legends: {note.replace('Not approved: ', '')}", on_failure, **kwargs)
         if failures:
             log(f"{prefix}: WARNING could not dismiss an approval by {login} of {head_sha[:12]} ({failures[0]})")
             return may_still_stand(f"the dismissal failed ({failures[0]})")
@@ -892,7 +899,7 @@ def _settle(
             return ""
         mine = _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
         message = f"Review of Legends: {head_sha[:12]} did not pass ({'; '.join(reasons)})."
-        count, failures = _dismiss_all(gh_bin, token, repo, number, mine, message, **kwargs)
+        count, failures = _dismiss_all(gh_bin, token, repo, number, mine, message, on_failure, **kwargs)
         if count:
             log(f"{prefix}: dismissed {count} approval(s) by {login}: {head_sha[:12]} did not pass")
         if failures:
@@ -981,6 +988,7 @@ def _settle(
             found = [review for review in _mine_approved(list_reviews(gh_bin, token, repo, number, **kwargs), login)
                      if standing(review)]
         except ApproverError as again:
+            on_failure(again)
             log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome "
                 f"({_failure(exc)}; listing: {_failure(again)})")
             return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({_failure(exc)}); check the "
@@ -988,6 +996,7 @@ def _settle(
         if not found:
             # GitHub may not list it yet: still unknown. A review of the next head
             # dismisses it if it landed (withdraw_stale).
+            on_failure(exc)
             log(f"{prefix}: WARNING the approval of {head_sha[:12]} has an unknown outcome ({_failure(exc)}); "
                 "not listed yet")
             return (f"The approval of {head_sha[:12]} by {login} has an unknown outcome ({_failure(exc)}); it is not "
@@ -1016,6 +1025,7 @@ def _settle(
             dismiss(gh_bin, token, repo, number, posted_id,
                     f"Review of Legends: {why} while {head_sha[:12]} was being approved.", **kwargs)
         except ApproverError as exc:
+            on_failure(exc)
             log(f"{prefix}: WARNING approved {head_sha[:12]}, then {why}, and could not withdraw it ({_failure(exc)})")
             return (f"Approved {head_sha[:12]} by {login}, then {why}; the approval could not be withdrawn "
                     f"({_failure(exc)}): dismiss it by hand.")

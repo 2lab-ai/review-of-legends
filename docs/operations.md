@@ -311,7 +311,8 @@ Where that is not wanted, set `dismissals.pr_author` to `false`.
    repository's comments anyway, for the commands (*Talking to the bot*). There is no webhook.
 2. A thread of its own reads the comment's edit history. GitHub keeps the text of every version with its
    editor, so each tick goes to the person who made it, also when several people tick or when the service
-   wrote the comment in the same second.
+   wrote the comment in the same second. A version that somebody removed from the history leaves a gap: a tick
+   made in it counts for nobody, and the box is shown open again.
 3. The dismissal is saved in `state.json`. The comment only shows what is saved there, so drawing it again
    loses no tick, and a deleted comment is posted again with the next change or review.
 4. With nothing left open, the approver account approves the reviewed head under the same conditions as after a
@@ -319,16 +320,22 @@ Where that is not wanted, set `dismissals.pr_author` to `false`.
    switch is on. When one of them does not hold, the comment says which, before anybody ticks if it is known by
    then: a changed file the review left out (documentation, by default) or a branch with classic protection keeps
    a pull request from being approved, whatever is ticked. The approval names who dismissed.
-5. `review-of-legends/required/<base>` turns to success with the next watch, once no P0/P1 of the report is open.
+5. `review-of-legends/required/<base>` turns to success with the next watch, once no finding that fails it is open
+   (those of a required agent, see *Configure agents*) and while the pull request still has the reviewed diff.
 
 A tick made while a review runs is saved at once and reaches that review's report; the approval waits for the
-review to end. When GitHub does not answer, the approval is tried again every 30 seconds, five times in all.
+review to end, and no review of a pull request starts while its approval is being settled. A commit that is
+reviewed again is approved only on that new review: when it ends without being posted, ticks are kept and nothing
+is approved until one is. The same holds when GitHub did not confirm that it has the review. When GitHub does not
+answer, the approval, or taking it back, is tried again after 30 seconds, then after twice as long each time, up to
+30 minutes.
 
 **The same issue in other words.** The next reviews are told what was dismissed (title, place and the start of
 the text) and leave it out. When a reviewer raises it all the same, the orchestrator names the dismissal it is,
-and the service checks that. It compares three things: the file, the quoted code (a line of at least 8
-characters in common) and the title (at least two words and half of the shorter title's words in common, as in
-*Finding lifecycle*).
+and the service checks that. It compares three things: the file (its whole path), the quoted code (a line of at
+least 8 characters in common) and the title (at least two words and half of the shorter title's words in common, as
+in *Finding lifecycle*). A finding of several reviewers is compared with each one's own file, code and title, and
+with its wordings in earlier reviews.
 
 - **Two of the three agree** and the orchestrator says it is the same: it is left out.
 - **All three agree:** it is left out whatever the orchestrator says.
@@ -339,11 +346,15 @@ Line numbers play no part. A finding left out this way appears nowhere on the pu
 names it. What its reviewer wrote around it (summary and verdict) is left out with it.
 
 **Where it is kept.** `state.json`, under the repository's `blockers`, per pull request, until the pull request has
-been closed for 90 days: a reopened one still knows its dismissals.
+been closed for 90 days: a reopened one still knows its dismissals. The comment shows as many dismissed findings as
+fit, the newest first (about 200), and counts the rest; those stay dismissed and cannot be opened again there.
 
 **What it needs.** The GitHub App, whose comments can be told from a person's, and the dashboard store, like the
-commands. `dismissals.enabled: false` turns it off: no comment, no checkboxes. A tick does not change the App's
-own review (`approval.enabled`): only the approver account approves after a tick.
+commands. The daemon reads the ticks; without one, `rol once` posts the comment and reads the ticks when it visits
+the pull request. `dismissals.enabled: false` turns it off: no comment and no checkboxes from then on. A comment
+that is there already stays as it is and its boxes do nothing, so delete it or say so on the pull request. The App's
+own review (`approval.enabled`) never approves a pull request on which something was dismissed: unticking could not
+take that approval back. Only the approver account approves there.
 
 ### Placing findings
 
