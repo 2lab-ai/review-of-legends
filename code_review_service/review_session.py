@@ -26,6 +26,8 @@ REPORT_RESERVE_SECONDS = 600
 #: A reviewer with less time than this would only be cut off.
 MIN_REVIEWER_SECONDS = 120
 MAX_FILES_NAMED = 100
+#: How often a report that holds is sent back for its answers to people.
+MAX_ANSWER_REPAIRS = 2
 _FINDING_FIELDS = ("path", "line", "existing_code", "priority", "title", "body", "failure_scenario", "assumes", "confidence")
 
 
@@ -102,7 +104,8 @@ class ReviewSession:
     and stages for later (repo_memory.py), ``roster`` has the reviewers of this
     repository beside ``agents`` and makes more (made_reviewers.py),
     ``dismissed`` what people dismissed on this pull request (dismissals.py);
-    None switches any of them off.
+    None switches any of them off. ``titles_match`` says whether two titles are
+    about one finding (service.titles_match).
     """
 
     def __init__(
@@ -129,15 +132,22 @@ class ReviewSession:
         memory: Optional[repo_memory.Memory] = None,
         roster: Optional[made_reviewers.Roster] = None,
         dismissed: Optional[dismissals.Dismissed] = None,
+        titles_match: Callable[[str, str], bool] = lambda title, other: title == other,
     ) -> None:
         self.change = change
         self._configured = {str(agent["id"]): str(agent.get("about") or "") for agent in agents}
         self.memory = memory
         self.roster = roster
         self.dismissed = dismissed
+        self.titles_match = titles_match
         #: What people wrote back and nobody answered yet: asked again for each report, for people dismiss findings
         #: meanwhile. Set before the orchestrator connects.
         self.waiting: Callable[[], Dict[str, replies.Waiting]] = dict
+        #: The file and title under which a finding of the report is posted as a P0/P1, None for any other.
+        self.published: Callable[[Dict[str, Any]], Optional[Tuple[str, str]]] = lambda raw: None
+        self._offered_replies: FrozenSet[str] = frozenset()
+        self._holds: Optional[orchestrator.Report] = None  # a report that was fine but for its answers to people
+        self._answer_repairs = 0
         self.agents = self._offered()
         self.coverage = review_tools.Coverage()
         self.runs: List[Run] = []
@@ -205,9 +215,10 @@ class ReviewSession:
             self.change, orchestrator.ID, coverage=self.coverage, outside=self._outside, max_diff_chars=self._max_diff_chars,
         )
         self._own_reader = reader
+        self._offered_replies = frozenset(self.waiting())
         definitions = reader.definitions + orchestrator.tool_definitions(
             list(self.agents), more=self.roster is not None and self.roster.can_make, dismissible=self.dismissed is not None,
-            waiting=list(self.waiting()))
+            waiting=sorted(self._offered_replies))
         if self.roster is not None:
             definitions = definitions + self.roster.definitions()
         if self.memory is not None:
@@ -598,7 +609,7 @@ class ReviewSession:
             if self.dismissed is not None:
                 self.dismissed.refresh()  # a review takes long, and people tick meanwhile
             try:
-                report, problems = orchestrator.read_report(args, self.raised(), self._look_up, self.dismissed, self.waiting())
+                report, problems = orchestrator.read_report(args, self.raised(), self._look_up, self.dismissed)
             except (review_tools.GitTimeout, OSError):
                 return "the repository could not be read to check your quotes; submit the same report again", True
             if unread and not self._told_unread:
@@ -613,7 +624,8 @@ class ReviewSession:
                     f"{', '.join(failed)} failed: what they were asked to look at was not looked at. Call the reviewer "
                     "again on the same files or do it yourself, then submit again. The review will say which reviewer did "
                     "not finish"]
-            news = self.dismissed.news() if self.dismissed is not None and report.findings else ""
+            # Also when nothing is posted: a P0/P1 that it left out for another reason may be one of them.
+            news = self.dismissed.news() if self.dismissed is not None and (report.findings or report.softened()) else ""
             if news:
                 problems = problems + [news]
             unclear = self._take_explanation(args)
@@ -623,6 +635,14 @@ class ReviewSession:
                 return orchestrator.repair_message(problems), True
             if problems:
                 self._log("the report was settled by the rules, still wrong: " + "; ".join(problems)[:500])
+            wrong = self._answers_to_people(args, report)
+            if wrong and self._answer_repairs < MAX_ANSWER_REPAIRS:
+                self._answer_repairs += 1
+                self._holds = report
+                return orchestrator.repair_message(wrong, "The report holds, but these answers to people do not. Repair them, and the "
+                                                          "findings where they contradict each other, and submit the whole report again:"), True
+            if wrong:
+                self._log("answers to people that do not hold wait for the next review: " + "; ".join(wrong)[:500])
             self.report = report
             if unclear:
                 # The report stands from here on, whatever becomes of this question.
@@ -633,6 +653,25 @@ class ReviewSession:
                     "call is ignored.\n" + "\n".join(f"- {problem}" for problem in unclear)
                     + f"\n\nWhat was measured:\n{timing.metrics_text(self.measured())}"), True
         return "accepted", False
+
+    def _answers_to_people(self, args: Dict[str, Any], report: orchestrator.Report) -> List[str]:
+        """Put the answers that hold into ``report``; what is wrong with the others. They never cost the report."""
+        waiting = self.waiting()
+        if not waiting:
+            return []
+        try:
+            report.answers, wrong = orchestrator.read_answers(
+                args, report, self._look_up, waiting, self._offered_replies, self.published, self.titles_match)
+        except (review_tools.GitTimeout, OSError) as exc:
+            self._log(f"the answers to people could not be checked and wait for the next review: {exc}")
+            return []
+        return wrong
+
+    def settle_for_what_holds(self) -> None:
+        """The run is over: a report that only waited for better answers to people is the report."""
+        with self._lock:
+            if self.report is None:
+                self.report = self._holds
 
     def _explain(self, args: Dict[str, Any]) -> Tuple[str, bool]:
         """A call after the accepted report: at most the words about its time are taken from it."""
